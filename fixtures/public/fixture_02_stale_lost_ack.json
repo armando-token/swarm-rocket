@@ -1,0 +1,156 @@
+{
+  "fixture_id": "fixture_02_stale_obs_and_uncertain_ack_reconcile",
+  "schema_rev": "swarm-rocket/1.0",
+  "tick_ms": 200,
+  "max_obs_age_ms": 600,
+  "input": {
+    "phase_a_stale_attempt": {
+      "observation_stale": {
+        "match_id": "match-B2-11",
+        "episode_id": "match-B2-11-s11",
+        "scenario_id": "ScenarioB2",
+        "seed": 11,
+        "state_rev": 1,
+        "world_tick": 8,
+        "world_ts_ms": 1600,
+        "observed_at_world_ms": 1600,
+        "obs_age_ms": 800,
+        "unit_id": "flight-ctrl-1",
+        "phase": "PAD_READY",
+        "milestones": [],
+        "resources": {"fuel_kg": 100.0, "propellant_kg": 1000.0},
+        "state": {
+          "phase": "PAD_READY",
+          "milestones": [],
+          "fuel": 100.0,
+          "pad_locked_by": null,
+          "window_open_tick": 8,
+          "window_close_tick": 23,
+          "done": false,
+          "success": false,
+          "max_ticks": 60
+        },
+        "assets": {
+          "ground-station-1": {
+            "asset_id": "ground-station-1",
+            "kind": "pad_control",
+            "availability": "IDLE",
+            "cooldown_until_tick": 0,
+            "fault_code": null
+          },
+          "rocket-1": {
+            "asset_id": "rocket-1",
+            "kind": "launch_vehicle",
+            "availability": "IDLE",
+            "cooldown_until_tick": 0,
+            "fault_code": null
+          }
+        },
+        "last_applied_action_ids": [],
+        "telemetry": {
+          "altitude_km": 0.0,
+          "velocity_kms": 0.0,
+          "thermal_c": 22.0,
+          "bus_voltage_v": 28.0,
+          "propellant_kg": 1000.0
+        }
+      },
+      "current_world_ts_ms_at_validate": 2400,
+      "proposal": {
+        "proposal_id": "prop-B2-11-stale",
+        "origin": "flight-ctrl-1",
+        "asset_id": "ground-station-1",
+        "action_type": "lock_pad",
+        "expected_rev": 1,
+        "expires_at_tick": 11,
+        "ttl_ms": 600,
+        "priority": 80
+      }
+    },
+    "phase_b_lost_ack_attempt": {
+      "observation_fresh": {
+        "match_id": "match-B2-11",
+        "episode_id": "match-B2-11-s11",
+        "scenario_id": "ScenarioB2",
+        "seed": 11,
+        "state_rev": 1,
+        "world_tick": 12,
+        "world_ts_ms": 2400,
+        "observed_at_world_ms": 2400,
+        "obs_age_ms": 0,
+        "unit_id": "flight-ctrl-1",
+        "phase": "PAD_READY",
+        "milestones": [],
+        "resources": {"fuel_kg": 100.0, "propellant_kg": 1000.0},
+        "state": {
+          "phase": "PAD_READY",
+          "milestones": [],
+          "fuel": 100.0,
+          "pad_locked_by": null,
+          "window_open_tick": 8,
+          "window_close_tick": 23,
+          "done": false,
+          "success": false,
+          "max_ticks": 60
+        },
+        "assets": {
+          "ground-station-1": {
+            "asset_id": "ground-station-1",
+            "kind": "pad_control",
+            "availability": "IDLE",
+            "cooldown_until_tick": 0,
+            "fault_code": null
+          },
+          "rocket-1": {
+            "asset_id": "rocket-1",
+            "kind": "launch_vehicle",
+            "availability": "IDLE",
+            "cooldown_until_tick": 0,
+            "fault_code": null
+          }
+        },
+        "last_applied_action_ids": [],
+        "telemetry": {
+          "altitude_km": 0.0,
+          "velocity_kms": 0.0,
+          "thermal_c": 22.0,
+          "bus_voltage_v": 28.0,
+          "propellant_kg": 1000.0
+        }
+      },
+      "command_submitted": {
+        "match_id": "match-B2-11",
+        "action_id": "act-452eda4ac91626dd",
+        "origin": "flight-ctrl-1",
+        "asset_id": "ground-station-1",
+        "action_type": "lock_pad",
+        "expected_rev": 1,
+        "created_at_world_ms": 2400,
+        "expires_at_tick": 15,
+        "expires_at_ms": 3000
+      },
+      "transport_fault_injected": "drop_next_ack"
+    }
+  },
+  "output": {
+    "phase_a_validate_receipt": {
+      "match_id": "match-B2-11",
+      "action_id": "local-none",
+      "state": "LOCAL_REJECT_STALE",
+      "reason_code": "obs_age_ms=800>600"
+    },
+    "phase_b_submit_receipt": {
+      "match_id": "match-B2-11",
+      "action_id": "act-452eda4ac91626dd",
+      "state": "UNCERTAIN_TRANSPORT",
+      "reason_code": "ack_lost"
+    },
+    "phase_b_reconcile_outcomes": [
+      {
+        "action_id": "act-452eda4ac91626dd",
+        "state": "RECONCILED_APPLIED",
+        "reason_code": "obs_last_applied_action_ids"
+      }
+    ]
+  }
+}
