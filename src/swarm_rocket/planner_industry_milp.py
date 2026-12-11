@@ -1292,7 +1292,7 @@ class RHCMILPPolicy:
         max_stale_ticks: int = 0,
         ttl_ms: int = 2000,
         horizon_cap: int = 6,
-        time_limit_ms: float = 50.0,
+        time_limit_ms: Optional[float] = None,
         max_deterministic_work: int = 2000,
         allow_tentative: bool = False,
         daemon: Optional[ResidentMILPDaemon] = None,
@@ -1304,11 +1304,19 @@ class RHCMILPPolicy:
         self.max_stale_ticks = max_stale_ticks
         self.ttl_ms = ttl_ms
         self.horizon_cap = horizon_cap
-        self.time_limit_ms = time_limit_ms
+        self._explicit_time_limit_ms: Optional[float] = (
+            float(time_limit_ms) if time_limit_ms is not None else None
+        )
+        eff_time = (
+            self._explicit_time_limit_ms
+            if self._explicit_time_limit_ms is not None
+            else min(200.0, max(50.0, 0.25 * float(tick_ms)))
+        )
+        self.time_limit_ms: float = eff_time
         self.max_deterministic_work = max(1, int(max_deterministic_work))
         self.allow_tentative = allow_tentative
         self.daemon = daemon or ResidentMILPDaemon(
-            time_limit_ms=time_limit_ms,
+            time_limit_ms=eff_time,
             horizon_cap=horizon_cap,
             tick_ms=tick_ms,
         )
@@ -1367,10 +1375,17 @@ class RHCMILPPolicy:
         if not self.daemon.is_warmed_up:
             self.daemon.warmup()
 
+    def _effective_time_limit_ms(self) -> float:
+        if self._explicit_time_limit_ms is not None:
+            return self._explicit_time_limit_ms
+        return min(200.0, max(50.0, 0.25 * float(self.tick_ms)))
+
     def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
         t0 = time.perf_counter()
         prop: Optional[ActionProposal] = None
         plan_res: Optional[PlanResult] = None
+        eff_time_ms = self._effective_time_limit_ms()
+        self.time_limit_ms = eff_time_ms
 
         if self.recipes is not None and self.domain == "industry":
             max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 20)))
@@ -1380,7 +1395,7 @@ class RHCMILPPolicy:
                 deadline_tick=max_ticks,
             )
             budget = Budget(
-                time_budget_ms=self.time_limit_ms,
+                time_budget_ms=eff_time_ms,
                 horizon_cap=self.horizon_cap,
                 max_stale_ticks=self.max_stale_ticks,
                 allow_tentative=self.allow_tentative,
@@ -1424,7 +1439,7 @@ class RHCMILPPolicy:
                 res_c = self.daemon.solve_scenario_c(
                     obs,
                     max_stale_ticks=self.max_stale_ticks,
-                    time_budget_ms=self.time_limit_ms,
+                    time_budget_ms=eff_time_ms,
                     allow_tentative=self.allow_tentative,
                     horizon_cap=self.horizon_cap,
                     solar_output_override=self._inferred_solar_output,
@@ -1470,7 +1485,7 @@ class RHCMILPPolicy:
                 deadline_tick=max_ticks,
             )
             budget = Budget(
-                time_budget_ms=self.time_limit_ms,
+                time_budget_ms=eff_time_ms,
                 horizon_cap=self.horizon_cap,
                 max_stale_ticks=self.max_stale_ticks,
                 allow_tentative=self.allow_tentative,
