@@ -154,17 +154,55 @@ def test_p6_run_e4_e5_smoke_only_and_rollback_drill(tmp_path: Path) -> None:
     assert elapsed < 10.0, f"Rollback drill exceeded 10s: {elapsed:.2f}s"
 
 
+def _init_temp_git_repo(repo_dir: Path, tag_freeze: bool = False, dirty: bool = False) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("clean\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+    if tag_freeze:
+        subprocess.run(["git", "-C", str(repo_dir), "tag", "freeze-eval-v1"], check=True, capture_output=True)
+    if dirty:
+        (repo_dir / "README.md").write_text("dirty\n", encoding="utf-8")
+
+
 def test_p6_strict_e5_enforces_clean_git_and_freeze_tag_and_cleans_up(tmp_path: Path) -> None:
     script = SWARM_ROCKET_ROOT / "scripts" / "run_e4_e5.sh"
-    out_dir = tmp_path / "strict_fail_out"
-    # In dev (or without freeze-eval-v1 tag), strict mode without --smoke-only must fail fast
-    proc = subprocess.run(
-        ["bash", str(script), "--out", str(out_dir)],
+
+    # 1. Pre-flight must reject dirty repo (even if freeze-eval-v1 tag exists) without unsealing holdout
+    dirty_repo = tmp_path / "dirty_repo"
+    _init_temp_git_repo(dirty_repo, tag_freeze=True, dirty=True)
+    dirty_out = tmp_path / "dirty_out"
+    p_dirty = subprocess.run(
+        ["bash", str(script), "--repo-dir", str(dirty_repo), "--suites", "e5_ensemble", "--out", str(dirty_out)],
         cwd=str(SWARM_ROCKET_ROOT),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=15,
     )
+    assert p_dirty.returncode != 0
+    assert "dirty" in p_dirty.stderr.lower()
+    assert not Path("/tmp/holdout_ro").exists()
+
+    # 2. Pre-flight must reject clean repo missing freeze-eval-v1 tag without unsealing holdout
+    untagged_repo = tmp_path / "untagged_repo"
+    _init_temp_git_repo(untagged_repo, tag_freeze=False, dirty=False)
+    untagged_out = tmp_path / "untagged_out"
+    p_untagged = subprocess.run(
+        ["bash", str(script), "--repo-dir", str(untagged_repo), "--suites", "e5_ensemble", "--out", str(untagged_out)],
+        cwd=str(SWARM_ROCKET_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_untagged.returncode != 0
+    assert "freeze-eval-v1" in p_untagged.stderr
+    assert not Path("/tmp/holdout_ro").exists()
+
+    # 3. Clean + tagged strict E5 execution on SWARM_ROCKET_ROOT (targeted --suites e5_ensemble)
+    strict_out = tmp_path / "strict_e5_out"
     has_tag = (
         subprocess.run(
             ["git", "-C", str(SWARM_ROCKET_ROOT), "rev-parse", "--verify", "freeze-eval-v1^{commit}"],
@@ -181,7 +219,30 @@ def test_p6_strict_e5_enforces_clean_git_and_freeze_tag_and_cleans_up(tmp_path: 
         ).stdout.strip()
         == ""
     )
-    if not (has_tag and is_clean):
+    proc = subprocess.run(
+        ["bash", str(script), "--suites", "e5_ensemble", "--out", str(strict_out), "--workers", "4"],
+        cwd=str(SWARM_ROCKET_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if is_clean and has_tag:
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert (strict_out / "RESULTS.sha256").exists()
+        assert (strict_out / "scoreboard.md").exists()
+        assert (strict_out / "e5_ensemble" / "episodes.jsonl").exists()
+        sb_text = (strict_out / "scoreboard.md").read_text(encoding="utf-8")
+        assert "warm_p95_ms" in sb_text
+        assert "nan" not in sb_text.lower()
+        sha_check = subprocess.run(
+            ["sha256sum", "-c", "RESULTS.sha256"],
+            cwd=str(strict_out),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert sha_check.returncode == 0, sha_check.stderr
+    else:
         assert proc.returncode != 0
     assert not Path("/tmp/holdout_ro").exists()
 

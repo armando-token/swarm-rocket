@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # P6-PartB: E4 Software Factory + Hidden Verification + E5 Blind Evaluation + Rollback Drill
-# - Unseals holdout into /tmp/holdout_ro (read-only) with EXIT trap cleanup
+# - Unseals holdout into /tmp/holdout_ro (read-only) with EXIT/INT/TERM trap + pre-cleanup
 # - Supports --smoke-only (dev smoke with --allow-dirty) vs strict E5 (--verify-clean-git + freeze-eval-v1)
+# - Supports --suites <csv> (default: e1_policy,e2_topology,e3_advisor,e5_ensemble)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -12,6 +13,7 @@ SEALED_DIR="/home/user/swarm-rocket-eval-sealed"
 SMOKE_ONLY=0
 WORKERS=4
 OUT_DIR=""
+SUITES_CSV="e1_policy,e2_topology,e3_advisor,e5_ensemble"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,6 +30,16 @@ while [[ $# -gt 0 ]]; do
       WORKERS="${2:-4}"
       shift 2
       ;;
+    --suites)
+      SUITES_CSV="${2:-}"
+      [[ -n "$SUITES_CSV" ]] || { echo "ERROR: --suites requires a CSV list" >&2; exit 2; }
+      shift 2
+      ;;
+    --repo-dir)
+      REPO_DIR="${2:-}"
+      [[ -n "$REPO_DIR" ]] || { echo "ERROR: --repo-dir requires a directory path" >&2; exit 2; }
+      shift 2
+      ;;
     --lab-dir)
       LAB_DIR="${2:-}"
       [[ -n "$LAB_DIR" ]] || { echo "ERROR: --lab-dir requires a directory path" >&2; exit 2; }
@@ -39,7 +51,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--smoke-only] [--out DIR] [--workers N] [--lab-dir DIR] [--sealed-dir DIR]"
+      echo "Usage: $0 [--smoke-only] [--suites CSV] [--out DIR] [--workers N] [--repo-dir DIR] [--lab-dir DIR] [--sealed-dir DIR]"
       exit 0
       ;;
     *)
@@ -58,12 +70,7 @@ if [[ -z "$OUT_DIR" ]]; then
 fi
 
 HOLDOUT_RO="/tmp/holdout_ro"
-trap 'chmod -R u+w /tmp/holdout_ro 2>/dev/null || true; rm -rf /tmp/holdout_ro' EXIT
-
-cleanup_stale_holdout() {
-  chmod -R u+w "$HOLDOUT_RO" 2>/dev/null || true
-  rm -rf "$HOLDOUT_RO"
-}
+trap 'chmod -R u+w /tmp/holdout_ro 2>/dev/null || true; rm -rf /tmp/holdout_ro' EXIT INT TERM
 
 cd "$REPO_DIR"
 mkdir -p "$OUT_DIR"
@@ -120,9 +127,11 @@ if [[ -f "$LAB_DIR/traces/e4_summary.md" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Unseal Sealed Holdout into Read-Only /tmp/holdout_ro
+# 3. Pre-clean & Unseal Sealed Holdout into Read-Only /tmp/holdout_ro
 # ---------------------------------------------------------------------------
-cleanup_stale_holdout
+chmod -R u+w /tmp/holdout_ro 2>/dev/null || true
+rm -rf /tmp/holdout_ro
+
 if [[ -f "$SEALED_DIR/holdout_sealed.tar.gz.age" ]] && command -v age >/dev/null 2>&1; then
   ARCHIVE_PATH="$SEALED_DIR/holdout_sealed.tar.gz.age"
 else
@@ -146,7 +155,7 @@ print(f"UNSEALED_RO_OK:{dest}")
 PY
 
 # ---------------------------------------------------------------------------
-# 4. Run Blind Evaluation (Smoke Mode vs Strict E5 Suite)
+# 4. Run Blind Evaluation (Smoke Mode vs Strict E5 Suites)
 # ---------------------------------------------------------------------------
 VARIANTS_5="V1_RULES_FSM,V2_RHC_ASTAR,V3_SWARM_COORD,V4A_HYBRID_ADV_OFF,V4B_HYBRID_ADV_ON"
 
@@ -177,64 +186,87 @@ if [[ "$SMOKE_ONLY" -eq 1 ]]; then
   uv run python -m swarm_eval.dashboard_min "$OUT_DIR/holdout_smoke/episodes.jsonl" V1_RULES_FSM \
     > "$OUT_DIR/holdout_smoke/scoreboard.md"
 else
-  echo "[run_e4_e5] Running strict E5 suite (e1_policy, e2_topology, e3_advisor, e5_ensemble)..."
-  mkdir -p "$OUT_DIR/e1_policy" "$OUT_DIR/e2_topology" "$OUT_DIR/e3_advisor" "$OUT_DIR/e5_ensemble"
+  echo "[run_e4_e5] Running strict E5 suites ($SUITES_CSV)..."
+  IFS=',' read -r -a STRICT_SUITES <<< "$SUITES_CSV"
+  PRIMARY_SUITE=""
 
-  uv run python -m swarm_eval.runner \
-    --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
-    --suite e1_policy \
-    --variants V1_RULES_FSM,V2_RHC_ASTAR \
-    --holdout-dir "$HOLDOUT_RO" \
-    --verify-clean-git \
-    --randomize-order \
-    --separate-cache-phases \
-    --pace-control \
-    --workers "$WORKERS" \
-    --out "$OUT_DIR/e1_policy"
-  uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e1_policy/episodes.jsonl" V1_RULES_FSM \
-    > "$OUT_DIR/e1_policy/scoreboard.md"
+  for suite_name in "${STRICT_SUITES[@]}"; do
+    suite_name="${suite_name// /}"
+    [[ -n "$suite_name" ]] || continue
+    mkdir -p "$OUT_DIR/$suite_name"
+    case "$suite_name" in
+      e1_policy)
+        uv run python -m swarm_eval.runner \
+          --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
+          --suite e1_policy \
+          --variants V1_RULES_FSM,V2_RHC_ASTAR \
+          --holdout-dir "$HOLDOUT_RO" \
+          --verify-clean-git \
+          --randomize-order \
+          --separate-cache-phases \
+          --pace-control \
+          --workers "$WORKERS" \
+          --out "$OUT_DIR/e1_policy"
+        uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e1_policy/episodes.jsonl" V1_RULES_FSM \
+          > "$OUT_DIR/e1_policy/scoreboard.md"
+        ;;
+      e2_topology)
+        uv run python -m swarm_eval.runner \
+          --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
+          --suite e2_topology \
+          --variants V1_RULES_FSM,V3_SWARM_COORD \
+          --holdout-dir "$HOLDOUT_RO" \
+          --verify-clean-git \
+          --randomize-order \
+          --workers "$WORKERS" \
+          --out "$OUT_DIR/e2_topology"
+        uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e2_topology/episodes.jsonl" V1_RULES_FSM \
+          > "$OUT_DIR/e2_topology/scoreboard.md"
+        ;;
+      e3_advisor)
+        uv run python -m swarm_eval.runner \
+          --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
+          --suite e3_advisor \
+          --variants V4A_HYBRID_ADV_OFF,V4B_HYBRID_ADV_ON \
+          --holdout-dir "$HOLDOUT_RO" \
+          --verify-clean-git \
+          --randomize-order \
+          --workers "$WORKERS" \
+          --out "$OUT_DIR/e3_advisor"
+        uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e3_advisor/episodes.jsonl" V4A_HYBRID_ADV_OFF \
+          > "$OUT_DIR/e3_advisor/scoreboard.md"
+        ;;
+      e5_ensemble)
+        uv run python -m swarm_eval.runner \
+          --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
+          --suite e5_ensemble \
+          --variants "$VARIANTS_5" \
+          --holdout-dir "$HOLDOUT_RO" \
+          --verify-clean-git \
+          --randomize-order \
+          --separate-cache-phases \
+          --aa-control \
+          --pace-control \
+          --workers "$WORKERS" \
+          --out "$OUT_DIR/e5_ensemble"
+        uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e5_ensemble/episodes.jsonl" "V1_RULES_FSM#AA1" \
+          > "$OUT_DIR/e5_ensemble/scoreboard.md"
+        PRIMARY_SUITE="e5_ensemble"
+        ;;
+      *)
+        echo "ERROR: Unknown strict E5 suite '$suite_name'" >&2
+        exit 2
+        ;;
+    esac
+    if [[ -z "$PRIMARY_SUITE" ]]; then
+      PRIMARY_SUITE="$suite_name"
+    fi
+  done
 
-  uv run python -m swarm_eval.runner \
-    --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
-    --suite e2_topology \
-    --variants V1_RULES_FSM,V3_SWARM_COORD \
-    --holdout-dir "$HOLDOUT_RO" \
-    --verify-clean-git \
-    --randomize-order \
-    --workers "$WORKERS" \
-    --out "$OUT_DIR/e2_topology"
-  uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e2_topology/episodes.jsonl" V1_RULES_FSM \
-    > "$OUT_DIR/e2_topology/scoreboard.md"
-
-  uv run python -m swarm_eval.runner \
-    --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
-    --suite e3_advisor \
-    --variants V4A_HYBRID_ADV_OFF,V4B_HYBRID_ADV_ON \
-    --holdout-dir "$HOLDOUT_RO" \
-    --verify-clean-git \
-    --randomize-order \
-    --workers "$WORKERS" \
-    --out "$OUT_DIR/e3_advisor"
-  uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e3_advisor/episodes.jsonl" V4A_HYBRID_ADV_OFF \
-    > "$OUT_DIR/e3_advisor/scoreboard.md"
-
-  uv run python -m swarm_eval.runner \
-    --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
-    --suite e5_ensemble \
-    --variants "$VARIANTS_5" \
-    --holdout-dir "$HOLDOUT_RO" \
-    --verify-clean-git \
-    --randomize-order \
-    --separate-cache-phases \
-    --aa-control \
-    --pace-control \
-    --workers "$WORKERS" \
-    --out "$OUT_DIR/e5_ensemble"
-  uv run python -m swarm_eval.dashboard_min "$OUT_DIR/e5_ensemble/episodes.jsonl" V1_RULES_FSM \
-    > "$OUT_DIR/e5_ensemble/scoreboard.md"
-
-  cp "$OUT_DIR/e5_ensemble/episodes.jsonl" "$OUT_DIR/episodes.jsonl"
-  cp "$OUT_DIR/e5_ensemble/scoreboard.md" "$OUT_DIR/scoreboard.md"
+  if [[ -n "$PRIMARY_SUITE" ]]; then
+    cp "$OUT_DIR/$PRIMARY_SUITE/episodes.jsonl" "$OUT_DIR/episodes.jsonl"
+    cp "$OUT_DIR/$PRIMARY_SUITE/scoreboard.md" "$OUT_DIR/scoreboard.md"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -939,3 +939,115 @@ def test_sequential_swarm_coordinator_modes_overshoot_and_zero_double_commits(tm
         ledger.close()
 
     asyncio.run(_run())
+
+
+def test_sequential_swarm_nivel0_second_action_lost_ack_and_archive(tmp_path: Path) -> None:
+    """B7 regression: in swarm-3 Nivel 0 with max_actions_per_cycle=3, 1st succeeds & 2nd (expected_post={}) drops ACK."""
+
+    async def _run() -> None:
+        ledger = DurableLedger(str(tmp_path / "swarm_b7.sqlite"), str(tmp_path / "swarm_b7.jsonl"))
+        env = _SwarmMockEnv(initial_energy_kj=100800.0, supports_idempotency=False)
+        env.assets["fab-1"] = {"asset_id": "fab-1", "kind": "fab", "availability": "IDLE", "health": 1.0}
+        env.assets["miner-1"] = {"asset_id": "miner-1", "kind": "miner", "availability": "IDLE", "health": 1.0}
+
+        # Intercept commit to drop ACK specifically on the 2nd call (miner-1) after applying server effect
+        orig_commit = env.commit
+        commit_seq = 0
+
+        async def _drop_second_ack(cmd: ActionCommand) -> SubmitReceipt:
+            nonlocal commit_seq
+            commit_seq += 1
+            if commit_seq == 2:
+                env.drop_next_ack = True
+            return await orig_commit(cmd)
+
+        env.commit = _drop_second_ack  # type: ignore[method-assign]
+
+        c3 = create_coordinator(
+            mode="swarm-3",
+            env=env,
+            ledger=ledger,
+            max_actions_per_cycle=3,
+        )
+        assert isinstance(c3, SequentialSwarmCoordinator)
+
+        async def _logistics(ctx: SequentialCycleContext) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-log-b7",
+                    origin="logistics",
+                    asset_id="power_bus",
+                    action_type="ATTEST_ENERGY",
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=10,
+                )
+            ]
+
+        async def _maintenance(ctx: SequentialCycleContext) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-maint-b7",
+                    origin="maintenance",
+                    asset_id="power_bus",
+                    action_type="ATTEST_HEALTH",
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=10,
+                )
+            ]
+
+        async def _operations(ctx: SequentialCycleContext) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-ops-fab1",
+                    origin="operations",
+                    asset_id="fab-1",
+                    action_type="FABRICATE_PART",
+                    resource_req={"energy_kj": 36000.0},
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=90,
+                    expected_post={},
+                ),
+                ActionProposal(
+                    proposal_id="p-ops-miner1",
+                    origin="operations",
+                    asset_id="miner-1",
+                    action_type="MINE_ORE",
+                    resource_req={"energy_kj": 18000.0},
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=80,
+                    expected_post={},
+                ),
+            ]
+
+        res = await c3.execute_cycle(
+            "match-swarm-01",
+            {"operations": _operations, "logistics": _logistics, "maintenance": _maintenance},
+        )
+        assert len(res["approved"]) == 2
+        assert res["rejected"] == []
+        assert env.server_commits == 2  # Zero double commits
+        assert ledger.quarantined_assets("match-swarm-01") == []
+        assert ledger.unresolved("match-swarm-01") == []
+
+        # 1st receipt ACCEPTED, 2nd receipt UNCERTAIN_TRANSPORT reconciled as RECONCILED_APPLIED
+        assert res["receipts"][0]["state"] == AckStatus.ACCEPTED.value
+        assert res["receipts"][1]["status"] == AckStatus.UNCERTAIN_TRANSPORT.value
+        assert res["receipts"][1]["reconciled"] == [
+            (res["approved"][1], AckStatus.RECONCILED_APPLIED.value)
+        ]
+
+        # VerifiedArchive recorded BOTH fab-1 and the reconciled miner-1 commit
+        assert len(res["archive_entries"]) == 2
+        assert c3.archive.count("match-swarm-01") == 2
+        archived = c3.archive.top_k("match-swarm-01", k=5)
+        archived_assets = {e.extra.get("asset_id"): e for e in archived}
+        assert "fab-1" in archived_assets
+        assert "miner-1" in archived_assets
+        assert archived_assets["miner-1"].extra.get("reconciled") is True
+        ledger.close()
+
+    asyncio.run(_run())

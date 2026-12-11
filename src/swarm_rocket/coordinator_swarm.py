@@ -173,27 +173,38 @@ class SequentialSwarmCoordinator(SingleWriterCoordinator):
                         cycle_ctx.ore_remaining = max(0.0, cycle_ctx.ore_remaining - o_req)
 
         approved, rejected, auth_rev = self.arbitrate(proposals, live_raw)
-        pre_raw = await self.env.snapshot() if auth_rev > live["state_rev"] else live_raw
-        pre_snap = _extract_snapshot(pre_raw)
+        supports_idem = getattr(self.env, "supports_idempotency", True)
 
         ready: List[ActionCommand] = []
-        for cmd in approved:
-            ok, reason = self.ledger.write_intent(cmd, pre_snap)
-            if not ok:
-                rejected.append((cmd.action_id, reason))
-            else:
-                ready.append(cmd)
-
-        if self.max_actions_per_cycle > 1 and len(ready) > 1:
-            if not getattr(self.env, "supports_idempotency", True):
-                async with self._nivel0_lock:
-                    receipts = [await self._commit_one(match_id, c) for c in ready]
-            else:
-                receipts = list(await asyncio.gather(*(self._commit_one(match_id, c) for c in ready)))
+        receipts: List[Dict[str, Any]] = []
+        if not supports_idem:
+            # Fix B7: In Nivel 0/1, refresh pre_snap and write_intent right before each sequential dispatch
+            # so sibling commands never share a stale pre_snap or sit in INTENT_WRITTEN during mid-batch reconciliation.
+            async with self._nivel0_lock:
+                for cmd in approved:
+                    cur_pre_snap = _extract_snapshot(await self.env.snapshot())
+                    ok, reason = self.ledger.write_intent(cmd, cur_pre_snap)
+                    if not ok:
+                        rejected.append((cmd.action_id, reason))
+                        continue
+                    ready.append(cmd)
+                    receipts.append(await self._commit_one(match_id, cmd))
         else:
-            receipts = [await self._commit_one(match_id, c) for c in ready]
+            pre_raw = await self.env.snapshot() if auth_rev > live["state_rev"] else live_raw
+            pre_snap = _extract_snapshot(pre_raw)
+            for cmd in approved:
+                ok, reason = self.ledger.write_intent(cmd, pre_snap)
+                if not ok:
+                    rejected.append((cmd.action_id, reason))
+                else:
+                    ready.append(cmd)
 
-        # Record simulator-verified outcomes in VerifiedArchive
+            if self.max_actions_per_cycle > 1 and len(ready) > 1:
+                receipts = list(await asyncio.gather(*(self._commit_one(match_id, c) for c in ready)))
+            else:
+                receipts = [await self._commit_one(match_id, c) for c in ready]
+
+        # Record simulator-verified outcomes in VerifiedArchive (both ACCEPTED/COMMITTED and RECONCILED_APPLIED)
         archive_entries: List[str] = []
         if ready and receipts:
             post_snap = _extract_snapshot(await self.env.snapshot())
@@ -203,11 +214,19 @@ class SequentialSwarmCoordinator(SingleWriterCoordinator):
             for rcpt in receipts:
                 st = str(rcpt.get("state", rcpt.get("status", "")))
                 aid = str(rcpt.get("action_id", ""))
-                if st in (
+                is_applied = st in (
                     AckStatus.ACCEPTED.value,
                     AckStatus.COMMITTED.value,
                     AckStatus.RECONCILED_APPLIED.value,
-                ):
+                )
+                if not is_applied and st == AckStatus.UNCERTAIN_TRANSPORT.value:
+                    rec_outcomes = rcpt.get("reconciled") or []
+                    is_applied = any(
+                        str(r_aid) == aid
+                        and str(r_st) in (AckStatus.RECONCILED_APPLIED.value, AckStatus.COMMITTED.value)
+                        for r_aid, r_st in rec_outcomes
+                    )
+                if is_applied:
                     cmd_obj = cmd_by_id.get(aid)
                     if cmd_obj is not None:
                         steps = (cmd_obj.action_type,)
@@ -223,6 +242,7 @@ class SequentialSwarmCoordinator(SingleWriterCoordinator):
                                 "asset_id": cmd_obj.asset_id,
                                 "origin": cmd_obj.origin,
                                 "mode": self.mode,
+                                "reconciled": st == AckStatus.UNCERTAIN_TRANSPORT.value,
                             },
                             verified=True,
                         )

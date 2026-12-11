@@ -45,10 +45,15 @@ from swarm_eval.fixtures import (
 )
 from swarm_eval.runner import (
     CANONICAL_EPISODE_FIELDS,
+    CoordinatedSwarmPolicy,
     EpisodeSpec,
     GitDirtyError,
+    HybridPlannerPolicy,
+    PACEControlPolicy,
     compute_internal_score,
+    get_worker_milp_daemon,
     register_variant,
+    resolve_variant,
     run_evaluation,
     run_single_episode,
     verify_clean_git,
@@ -530,3 +535,136 @@ def test_b14_warm_p95_ms_and_stat_helpers(tmp_path: Path) -> None:
     assert "warm_p50_ms" in bundle["rendered"]
     assert "7.7" in bundle["rendered"]
     assert "12.3" in bundle["rendered"]
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 Regressions: Genuine V2-V5/PACE Wiring, Timing Propagation & duplicate_effects
+# ---------------------------------------------------------------------------
+def test_v2_uses_rhc_astar_and_prewarmed_milp_daemon_and_fsm_only_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarm_rocket.planner_industry_milp import RHCMILPPolicy
+    from swarm_rocket.planner_mission_astar import RHCAStarPolicy
+
+    pol = resolve_variant("V2_RHC_ASTAR")
+    assert isinstance(pol, HybridPlannerPolicy)
+    assert isinstance(pol.mission_policy, RHCAStarPolicy)
+    assert isinstance(pol.industry_policy, RHCMILPPolicy)
+    assert pol.industry_policy.daemon is get_worker_milp_daemon()
+    assert pol.industry_policy.daemon.is_warmed_up is True
+
+    pol_alias = resolve_variant("V2_SEARCH_HORIZON")
+    assert isinstance(pol_alias, HybridPlannerPolicy)
+    assert pol_alias.industry_policy.daemon is get_worker_milp_daemon()
+
+    cfg_sha = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+    rec_mission = run_single_episode(
+        EpisodeSpec("S1_TURN_MISSION", "public", 20001, "V2_RHC_ASTAR", "sim_clock", "known", "cold"),
+        "r-v2m",
+        "sha",
+        cfg_sha,
+    )
+    assert rec_mission["status"] == "OK" and rec_mission["completed"] == 1
+
+    rec_ind = run_single_episode(
+        EpisodeSpec("S3_IND_MAINT", "public", 20201, "V2_RHC_ASTAR", "sim_clock", "partial", "cold"),
+        "r-v2i",
+        "sha",
+        cfg_sha,
+    )
+    assert rec_ind["status"] == "OK" and rec_ind["completed"] == 1
+
+    # Respect PLANNER_MODE=fsm_only
+    monkeypatch.setenv("PLANNER_MODE", "fsm_only")
+    pol_fsm = resolve_variant("V2_RHC_ASTAR")
+    assert isinstance(pol_fsm.mission_policy, FSMRulesPolicy)
+    assert isinstance(pol_fsm.industry_policy, FSMRulesPolicy)
+
+
+def test_v3_v4a_v4b_v5_and_pace_genuine_component_wiring() -> None:
+    cfg_sha = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+
+    # V3_SWARM_COORD runs SequentialSwarmCoordinator + VerifiedArchive
+    pol_v3 = resolve_variant("V3_SWARM_COORD")
+    assert isinstance(pol_v3, CoordinatedSwarmPolicy)
+    assert pol_v3.uses_coordinator is True
+    rec_v3 = run_single_episode(
+        EpisodeSpec("S7_HIDDEN_ACK_IFACE", "holdout_sealed", 36001, "V3_SWARM_COORD", "sim_clock", "unknown", "cold"),
+        "r-v3",
+        "sha",
+        cfg_sha,
+        policy_instance=pol_v3,
+    )
+    assert rec_v3["status"] == "OK" and rec_v3["completed"] == 1
+    assert rec_v3["recovery_count"] >= 1
+    tel_v3 = pol_v3.telemetry_snapshot()
+    assert tel_v3["coordinator_cycles"] >= 5
+    assert tel_v3["verified_archive_entries"] >= 5
+
+    # V4A_HYBRID_ADV_OFF vs V4B_HYBRID_ADV_ON
+    pol_v4a = resolve_variant("V4A_HYBRID_ADV_OFF")
+    pol_v4b = resolve_variant("V4B_HYBRID_ADV_ON")
+    rec_v4a = run_single_episode(
+        EpisodeSpec("S1_TURN_MISSION", "public", 20002, "V4A_HYBRID_ADV_OFF", "sim_clock", "known", "cold"),
+        "r-v4a",
+        "sha",
+        cfg_sha,
+        policy_instance=pol_v4a,
+    )
+    rec_v4b = run_single_episode(
+        EpisodeSpec("S1_TURN_MISSION", "public", 20002, "V4B_HYBRID_ADV_ON", "sim_clock", "known", "cold"),
+        "r-v4b",
+        "sha",
+        cfg_sha,
+        policy_instance=pol_v4b,
+    )
+    assert rec_v4a["status"] == "OK" and rec_v4a["api_calls"] == 0
+    assert rec_v4b["status"] == "OK" and 1 <= rec_v4b["api_calls"] <= 5
+    assert rec_v4b["tokens_in"] > 0 and rec_v4b["cost_usd"] > 0.0
+    assert pol_v4b.telemetry_snapshot()["advisor_accepted"] >= 1
+
+    # V5_FACTORY_SWARM and PACE_CONTROL
+    pol_v5 = resolve_variant("V5_FACTORY_SWARM")
+    assert isinstance(pol_v5, CoordinatedSwarmPolicy)
+    pol_pace = resolve_variant("PACE_CONTROL")
+    assert isinstance(pol_pace, PACEControlPolicy)
+    rec_pace = run_single_episode(
+        EpisodeSpec("S3_IND_MAINT", "public", 20202, "PACE_CONTROL", "sim_clock", "partial", "cold"),
+        "r-pace",
+        "sha",
+        cfg_sha,
+        policy_instance=pol_pace,
+    )
+    assert rec_pace["status"] == "OK" and rec_pace["api_calls"] == 0
+
+
+def test_timing_propagation_and_genuine_duplicate_effects_tracking() -> None:
+    cfg_sha = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+
+    # Verify tick_ms & max_stale_ticks propagate deeply to nested policies
+    pol_v4b = resolve_variant("V4B_HYBRID_ADV_ON")
+    run_single_episode(
+        EpisodeSpec("S2_WALLCLOCK_DRIFT", "public", 20100, "V4B_HYBRID_ADV_ON", "wall_clock_sim", "partial", "cold"),
+        "r-prop",
+        "sha",
+        cfg_sha,
+        policy_instance=pol_v4b,
+    )
+    expected_tick_ms = create_scenario_world("S2_WALLCLOCK_DRIFT", "m", 20100).clock.tick_ms
+    assert pol_v4b.tick_ms == expected_tick_ms
+    assert pol_v4b.backbone.mission_policy.tick_ms == expected_tick_ms
+    assert pol_v4b.backbone.mission_policy.max_stale_ticks == 2
+
+    # Verify genuine duplicate_effects > 0 when a non-idempotent Nivel 0 world applies duplicate action_id
+    def _inject_duplicate(transport: LocalSimTransport) -> None:
+        transport._world.support_revision = False
+        transport._world.support_idempotency = False
+        transport.duplicate_next = True
+
+    rec_dup = run_single_episode(
+        EpisodeSpec("S3_IND_MAINT", "public", 20200, "V1_RULES_FSM", "sim_clock", "partial", "cold"),
+        "r-dup",
+        "sha",
+        cfg_sha,
+        transport_hook=_inject_duplicate,
+    )
+    assert rec_dup["duplicate_effects"] >= 1
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import asyncio
 import inspect
 import json
@@ -178,7 +179,13 @@ class SingleWriterCoordinator:
             self._asset_locks[asset_id] = lock
         return lock
 
-    async def reconcile_unresolved(self, match_id: str) -> List[Tuple[str, str]]:
+    async def reconcile_unresolved(
+        self,
+        match_id: str,
+        live_obs: Any = None,
+        *,
+        include_pre_dispatch: bool = True,
+    ) -> List[Tuple[str, str]]:
         """3-level reconciler: pre-dispatch crash (B6) -> lookup/echo -> State-Diff (B5, B7) -> quarantine."""
         outcomes: List[Tuple[str, str]] = []
         rows = self.ledger.unresolved(match_id)
@@ -190,21 +197,26 @@ class SingleWriterCoordinator:
             asset_id = row["asset_id"]
             pre = json.loads(row["pre_state_json"])
             exp = json.loads(row["expected_post_json"])
-            live = _extract_snapshot(await self.env.snapshot())
-            live_rev = live["state_rev"]
-            base_rev = int(row["base_revision"])
 
             # Level 1 (Fix B6): Pre-network crash in INTENT_WRITTEN NEVER hit the wire.
-            # Close directly as RECONCILED_NOT_APPLIED regardless of live_rev advancing.
+            # Only close INTENT_WRITTEN when include_pre_dispatch=True (startup/crash recovery);
+            # mid-batch reconciliation leaves queued sibling INTENT_WRITTEN intents untouched.
             if row["status"] == "INTENT_WRITTEN":
+                if not include_pre_dispatch:
+                    continue
+                live = _extract_snapshot(live_obs if live_obs is not None else await self.env.snapshot())
                 self.ledger.update_status(
                     aid,
                     AckStatus.RECONCILED_NOT_APPLIED.value,
-                    live_rev,
+                    live["state_rev"],
                     {"via": "CRASH_PRE_DISPATCH"},
                 )
                 outcomes.append((aid, AckStatus.RECONCILED_NOT_APPLIED.value))
                 continue
+
+            live = _extract_snapshot(live_obs if live_obs is not None else await self.env.snapshot())
+            live_rev = live["state_rev"]
+            base_rev = int(row["base_revision"])
 
             # Level 2a: Action echo in live.last_applied_action_ids
             if aid in live["last_applied_action_ids"]:
@@ -254,17 +266,12 @@ class SingleWriterCoordinator:
                         aid,
                         AckStatus.RECONCILED_NOT_APPLIED.value,
                         live_rev,
-                        {"via": "STATE_DIFF_UNCHANGED_EXPIRED"},
+                        {"via": "LEVEL0_EXPIRED"},
                     )
                     outcomes.append((aid, AckStatus.RECONCILED_NOT_APPLIED.value))
                 else:
-                    self.ledger.update_status(
-                        aid,
-                        AckStatus.RECONCILED_NOT_APPLIED.value,
-                        live_rev,
-                        {"via": "STATE_DIFF_UNCHANGED"},
-                    )
-                    outcomes.append((aid, AckStatus.RECONCILED_NOT_APPLIED.value))
+                    # Pre-expiry unchanged IN_FLIGHT/IN_FLIGHT_ACKED stays pending, preserving single-flight lock
+                    outcomes.append((aid, AckStatus.PENDING.value))
                 continue
 
             exp_matched = _expected_post_matches(exp, live, asset_id)
@@ -443,7 +450,7 @@ class SingleWriterCoordinator:
                     continue
                 except (TimeoutError, ConnectionError) as exc:
                     # Fix B8: NEVER retry TimeoutError / ConnectionResetError after dispatch!
-                    reconciled = await self.reconcile_unresolved(match_id)
+                    reconciled = await self.reconcile_unresolved(match_id, include_pre_dispatch=False)
                     return {
                         "action_id": cmd.action_id,
                         "status": AckStatus.UNCERTAIN_TRANSPORT.value,
@@ -461,7 +468,7 @@ class SingleWriterCoordinator:
                         self.ledger.update_status(cmd.action_id, AckStatus.COMMITTED.value, new_rev, rcpt_dict)
                     return rcpt_dict
                 if status_val == AckStatus.UNCERTAIN_TRANSPORT.value:
-                    reconciled = await self.reconcile_unresolved(match_id)
+                    reconciled = await self.reconcile_unresolved(match_id, include_pre_dispatch=False)
                     return {
                         "action_id": cmd.action_id,
                         "status": AckStatus.UNCERTAIN_TRANSPORT.value,
@@ -495,29 +502,42 @@ class SingleWriterCoordinator:
         proposals = [p for batch in results if isinstance(batch, list) for p in batch]
         approved, rejected, auth_rev = self.arbitrate(proposals, live_raw)
 
-        pre_raw = await self.env.snapshot() if auth_rev > live["state_rev"] else live_raw
-        pre_snap = _extract_snapshot(pre_raw)
+        ready_ids: List[str] = []
+        receipts: List[Dict[str, Any]] = []
 
-        ready: List[ActionCommand] = []
-        for cmd in approved:
-            ok, reason = self.ledger.write_intent(cmd, pre_snap)
-            if not ok:
-                rejected.append((cmd.action_id, reason))
-            else:
-                ready.append(cmd)
-
-        if self.max_actions_per_cycle > 1 and len(ready) > 1:
-            if not getattr(self.env, "supports_idempotency", True):
-                # Fix B7: Serialize commits in Level 0/1 when server lacks idempotency
-                async with self._nivel0_lock:
-                    receipts = [await self._commit_one(match_id, c) for c in ready]
-            else:
-                receipts = list(await asyncio.gather(*(self._commit_one(match_id, c) for c in ready)))
+        if not getattr(self.env, "supports_idempotency", True):
+            # Fix B7: In Nivel 0/1 sequential dispatch, re-observe pre_snap & write_intent right before each commit
+            # so cumulative energy deltas (E1 + E2) never falsely trigger AMBIGUOUS_HALT.
+            async with self._nivel0_lock:
+                for cmd in approved:
+                    fresh_snap = _extract_snapshot(await self.env.snapshot())
+                    cmd_seq = replace(cmd, expected_rev=fresh_snap["state_rev"])
+                    ok, reason = self.ledger.write_intent(cmd_seq, fresh_snap)
+                    if not ok:
+                        rejected.append((cmd_seq.action_id, reason))
+                        continue
+                    ready_ids.append(cmd_seq.action_id)
+                    receipts.append(await self._commit_one(match_id, cmd_seq))
         else:
-            receipts = [await self._commit_one(match_id, c) for c in ready]
+            pre_raw = await self.env.snapshot() if auth_rev > live["state_rev"] else live_raw
+            pre_snap = _extract_snapshot(pre_raw)
+
+            ready: List[ActionCommand] = []
+            for cmd in approved:
+                ok, reason = self.ledger.write_intent(cmd, pre_snap)
+                if not ok:
+                    rejected.append((cmd.action_id, reason))
+                else:
+                    ready.append(cmd)
+            ready_ids = [c.action_id for c in ready]
+
+            if self.max_actions_per_cycle > 1 and len(ready) > 1:
+                receipts = list(await asyncio.gather(*(self._commit_one(match_id, c) for c in ready)))
+            else:
+                receipts = [await self._commit_one(match_id, c) for c in ready]
 
         return {
-            "approved": [c.action_id for c in ready],
+            "approved": ready_ids,
             "rejected": rejected,
             "receipts": receipts,
         }

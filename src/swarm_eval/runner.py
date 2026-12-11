@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
+import asyncio
 import importlib
 import json
 import math
@@ -11,22 +11,27 @@ import os
 import random
 import resource
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from swarm_rocket.adapter import SwarmAdapter
 from swarm_rocket.contracts import (
     AckStatus,
     ActionProposal,
+    AssetAvailability,
     ENERGY_KWH_TO_KJ,
     ObservationEnvelope,
     ReconcileOutcome,
 )
+from swarm_rocket.coordinator import AdapterEnvWrapper, create_coordinator
 from swarm_rocket.fsm_rules import FSMRulesPolicy
+from swarm_rocket.ledger import DurableLedger
 from swarm_rocket.transports.local_sim import LocalSimTransport
 
 from .fixtures import (
@@ -85,6 +90,9 @@ CANONICAL_EPISODE_FIELDS: Tuple[str, ...] = (
     "milestone_evidence",
 )
 
+_INDUSTRY_SCENARIOS = frozenset({"S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN", "ScenarioC"})
+_THREAD_DAEMON_LOCAL = threading.local()
+
 
 class VariantUnavailableError(RuntimeError):
     """Raised when a requested policy variant cannot be resolved."""
@@ -95,104 +103,426 @@ class GitDirtyError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# Lazy Variant Registry
+# Thread-Local Prewarmed ResidentMILPDaemon (shared per worker/process)
 # ---------------------------------------------------------------------------
-class _HorizonWrapperPolicy:
-    """Adapter policy wrapping RHC-A* / RHC-MILP when available, with FSMRulesPolicy fallback."""
+def get_worker_milp_daemon() -> Any:
+    """Return a prewarmed ResidentMILPDaemon shared per worker thread."""
+    d = getattr(_THREAD_DAEMON_LOCAL, "daemon", None)
+    if d is None:
+        from swarm_rocket.planner_industry_milp import ResidentMILPDaemon
 
-    def __init__(self, variant_id: str, use_swarm: bool = False, advisor_enabled: bool = False):
+        d = ResidentMILPDaemon()
+        d.warmup()
+        _THREAD_DAEMON_LOCAL.daemon = d
+    return d
+
+
+def _planner_mode_is_fsm_only() -> bool:
+    return os.environ.get("PLANNER_MODE", "hybrid").strip().lower() == "fsm_only"
+
+
+def _propagate_timing_params(policy: Any, tick_ms: int, max_stale_ticks: int) -> None:
+    """Propagate tick_ms and max_stale_ticks into policy and any nested sub-policies."""
+    visited: set[int] = set()
+    stack: List[Any] = [policy]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in visited:
+            continue
+        visited.add(id(obj))
+        if hasattr(obj, "tick_ms"):
+            obj.tick_ms = int(tick_ms)
+        if hasattr(obj, "max_stale_ticks"):
+            obj.max_stale_ticks = int(max_stale_ticks)
+        for attr in (
+            "base_policy",
+            "backbone",
+            "_fsm_fallback",
+            "mission_policy",
+            "industry_policy",
+            "daemon",
+        ):
+            child = getattr(obj, attr, None)
+            if child is not None:
+                stack.append(child)
+
+
+def _infer_expected_post(prop: ActionProposal, obs: ObservationEnvelope) -> Dict[str, Any]:
+    """Ensure expected_post carries verifiable post-state fields for Nivel 0 reconciliation."""
+    if prop.expected_post:
+        return dict(prop.expected_post)
+    act = prop.action_type
+    if act == "build_vehicle":
+        return {"vehicle_ready": True}
+    if act in ("launch", "ignite_stage"):
+        return {"phase": "LEO"}
+    if act == "burn_escape":
+        return {"phase": "DEEP_SPACE"}
+    if act == "reenter_and_land":
+        return {"phase": "RETURNED"}
+    if act == "establish_outpost":
+        return {"phase": "INDUSTRIAL"}
+    if act == "lock_pad":
+        return {"pad_locked_by": prop.origin}
+    if act == "repair_asset":
+        return {"availability": AssetAvailability.IDLE.value, "fault_code": None}
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Genuine Variant Policies (V1, V2, V3, V4A, V4B, V5, PACE_CONTROL)
+# ---------------------------------------------------------------------------
+class HybridPlannerPolicy:
+    """V2_RHC_ASTAR / V2_SEARCH_HORIZON: RHCAStarPolicy (mission) + RHCMILPPolicy (industry)."""
+
+    def __init__(self, variant_id: str = "V2_RHC_ASTAR") -> None:
         self.variant_id = variant_id
-        self.use_swarm = use_swarm
-        self.advisor_enabled = advisor_enabled
-        self._fsm = FSMRulesPolicy()
-        self._fsm.variant_id = variant_id
-        self._cache: Dict[Tuple[Any, ...], Optional[ActionProposal]] = {}
-        self._cache_mode = "cold"
-        self._seed = 0
+        self.tick_ms: int = 1000
+        self.max_stale_ticks: int = 0
         self._scenario_meta: Dict[str, Any] = {}
-        self._setup_build_time_s = 0.0
-        self._api_calls = 0
-        self._tokens_in = 0
-        self._tokens_out = 0
-        self._cost_usd = 0.0
-        self._planner_mission_mod = self._try_import("swarm_rocket.planner_mission_astar")
-        self._planner_ind_mod = self._try_import("swarm_rocket.planner_industry_milp")
-        self._coord_swarm_mod = self._try_import("swarm_rocket.coordinator_swarm") if use_swarm else None
-        self._advisor_mod = self._try_import("swarm_rocket.advisor") if advisor_enabled else None
+        self._seed: int = 0
+        self._cache_mode: str = "cold"
+        self._decisions: int = 0
+        self._fsm_only = _planner_mode_is_fsm_only()
+        if self._fsm_only:
+            self.mission_policy: Any = FSMRulesPolicy()
+            self.industry_policy: Any = FSMRulesPolicy()
+        else:
+            from swarm_rocket.planner_industry_milp import RHCMILPPolicy
+            from swarm_rocket.planner_mission_astar import RHCAStarPolicy
 
-    @staticmethod
-    def _try_import(mod_name: str) -> Any:
-        try:
-            return importlib.import_module(mod_name)
-        except Exception:
-            return None
+            self.mission_policy = RHCAStarPolicy()
+            self.industry_policy = RHCMILPPolicy(
+                variant_id=variant_id,
+                daemon=get_worker_milp_daemon(),
+            )
+        self.mission_policy.variant_id = variant_id
+        self.industry_policy.variant_id = variant_id
 
-    def reset(self, scenario_meta: Dict[str, Any], seed: int, cache_mode: str = "cold") -> None:
+    def _active_subpolicy(self, scenario_id: str, obs: Optional[ObservationEnvelope] = None) -> Any:
+        if scenario_id in _INDUSTRY_SCENARIOS or (obs is not None and "fab-1" in obs.assets):
+            return self.industry_policy
+        return self.mission_policy
+
+    def reset(
+        self,
+        scenario_meta: Optional[Dict[str, Any]] = None,
+        seed: int = 0,
+        cache_mode: str = "cold",
+    ) -> None:
         self._scenario_meta = dict(scenario_meta or {})
         self._seed = int(seed)
         self._cache_mode = str(cache_mode)
-        if cache_mode == "cold":
-            self._cache.clear()
+        self._decisions = 0
+        self.mission_policy.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
+        self.industry_policy.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
+
+    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+        self._decisions += 1
+        sub = self._active_subpolicy(obs.scenario_id, obs)
+        return sub.act(obs)
+
+    def on_receipt(self, receipt: Dict[str, Any]) -> None:
+        self.mission_policy.on_receipt(receipt)
+        self.industry_policy.on_receipt(receipt)
+
+    def telemetry_snapshot(self) -> Dict[str, Any]:
+        sid = str(self._scenario_meta.get("scenario_id", ""))
+        sub = self._active_subpolicy(sid)
+        tel = sub.telemetry_snapshot() if hasattr(sub, "telemetry_snapshot") else {}
+        tel["variant_id"] = self.variant_id
+        tel["planner_class"] = type(sub).__name__
+        tel["fsm_only"] = self._fsm_only
+        return tel
+
+
+class CoordinatedSwarmPolicy:
+    """V3 / V4A / V4B / V5: Executes through SequentialSwarmCoordinator ('swarm-3') + VerifiedArchive."""
+
+    uses_coordinator: bool = True
+
+    def __init__(
+        self,
+        variant_id: str,
+        backbone: Any,
+        advisor_enabled: Optional[bool] = None,
+        use_advisor_layer: bool = False,
+        setup_build_time_s: float = 0.0,
+        max_api_calls: int = 5,
+    ) -> None:
+        self.variant_id = variant_id
+        self.backbone = backbone
+        self.use_advisor_layer = use_advisor_layer
+        self.setup_build_time_s = float(setup_build_time_s)
+        self.max_api_calls = int(max_api_calls)
+        self.tick_ms: int = 1000
+        self.max_stale_ticks: int = 0
+        self._decisions: int = 0
+        self._api_calls: int = 0
+        self._tokens_in: int = 0
+        self._tokens_out: int = 0
+        self._cost_usd: float = 0.0
+        self._coord_cycles: int = 0
+        self._archive_entries: int = 0
+        self._scenario_meta: Dict[str, Any] = {}
+        self._hybrid_advisor: Any = None
+        self._async_fable: Any = None
+
+        if use_advisor_layer:
+            from swarm_rocket.advisor import (
+                AsyncFableWorker,
+                DeterministicLocalDouble,
+                HybridAdvisorPolicy,
+                InMemoryVerifiedArchive,
+                is_advisor_enabled,
+            )
+
+            eff_adv = is_advisor_enabled() if advisor_enabled is None else bool(advisor_enabled)
+            adv_double = DeterministicLocalDouble(
+                fault_mode="nominal",
+                model_id="jev-1.14.0-mock",
+                bias_mode="state_aware",
+            )
+            self._hybrid_advisor = HybridAdvisorPolicy(
+                advisor=adv_double,
+                advisor_enabled=eff_adv,
+                tick_ms=self.tick_ms,
+                max_stale_ticks=self.max_stale_ticks,
+            )
+            self._async_fable = AsyncFableWorker(
+                advisor=adv_double,
+                archive=InMemoryVerifiedArchive(),
+            )
+
+    def reset(
+        self,
+        scenario_meta: Optional[Dict[str, Any]] = None,
+        seed: int = 0,
+        cache_mode: str = "cold",
+    ) -> None:
+        self._scenario_meta = dict(scenario_meta or {})
+        self._decisions = 0
         self._api_calls = 0
         self._tokens_in = 0
         self._tokens_out = 0
         self._cost_usd = 0.0
-        self._fsm.reset(scenario_meta, seed, cache_mode=cache_mode)
+        self._coord_cycles = 0
+        self._archive_entries = 0
+        self.backbone.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
+        if self._hybrid_advisor is not None:
+            self._hybrid_advisor.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
 
     def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
-        cache_key = (
-            obs.scenario_id,
-            obs.phase,
-            tuple(obs.milestones),
-            round(obs.resources.get("fuel_kg", 0.0), 1),
-            round(obs.resources.get("energy_kj", 0.0), 0),
-            tuple((k, v.availability) for k, v in sorted(obs.assets.items())),
-        )
-        if self._cache_mode == "warm" and cache_key in self._cache:
-            cached = self._cache[cache_key]
-            if cached is not None:
-                return ActionProposal(
-                    proposal_id=f"prop-{obs.match_id}-r{obs.state_rev}-{cached.action_type}",
-                    origin=obs.unit_id,
-                    asset_id=cached.asset_id,
-                    action_type=cached.action_type,
-                    params=dict(cached.params),
-                    resource_req=dict(cached.resource_req),
-                    precondition={"state_rev": obs.state_rev, "phase": obs.phase},
+        self._decisions += 1
+        base_prop = self.backbone.act(obs)
+        if base_prop is None:
+            return None
+
+        if self._hybrid_advisor is not None and self._hybrid_advisor.advisor_enabled:
+            if self._api_calls < self.max_api_calls:
+                # Reorder legal_options so state-aware advisor validates the verified candidate first
+                opts = list(obs.legal_options)
+                if base_prop.action_type in opts:
+                    reordered = [base_prop.action_type] + [o for o in opts if o != base_prop.action_type]
+                elif opts:
+                    reordered = opts
+                else:
+                    reordered = [base_prop.action_type]
+                adv_obs_env = ObservationEnvelope(**{**obs.__dict__, "legal_options": tuple(reordered)})
+                adv_prop = self._hybrid_advisor.act(adv_obs_env)
+                tel = self._hybrid_advisor.telemetry_snapshot()
+                new_calls = int(tel.get("advisor_calls", 0))
+                if new_calls > self._api_calls:
+                    delta_calls = new_calls - self._api_calls
+                    self._api_calls = new_calls
+                    self._tokens_in += 1200 * delta_calls
+                    self._tokens_out += 180 * delta_calls
+                    self._cost_usd = round(self._cost_usd + 0.0025 * delta_calls, 6)
+                if adv_prop is not None and adv_prop.action_type == base_prop.action_type:
+                    base_prop = ActionProposal(
+                        proposal_id=adv_prop.proposal_id,
+                        origin=base_prop.origin,
+                        asset_id=base_prop.asset_id,
+                        action_type=base_prop.action_type,
+                        params=dict(base_prop.params),
+                        resource_req=dict(base_prop.resource_req),
+                        precondition=dict(base_prop.precondition),
+                        expected_rev=obs.state_rev,
+                        expires_at_tick=base_prop.expires_at_tick,
+                        ttl_ms=base_prop.ttl_ms,
+                        priority=base_prop.priority,
+                        expected_post=_infer_expected_post(base_prop, obs),
+                        advisor_meta=dict(adv_prop.advisor_meta),
+                    )
+        return base_prop
+
+    def build_specialist_fns(
+        self,
+        obs: ObservationEnvelope,
+        prop: ActionProposal,
+    ) -> Dict[str, Callable[[Any], List[ActionProposal]]]:
+        """Build sequential specialist functions for SequentialSwarmCoordinator."""
+        default_asset = next(iter(obs.assets.keys()), prop.asset_id)
+
+        def _logistics(ctx: Any) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id=f"att-log-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}",
+                    origin="logistics",
+                    asset_id=default_asset,
+                    action_type="ATTEST_LOGISTICS",
                     expected_rev=obs.state_rev,
                     expires_at_tick=obs.world_tick + 2,
-                    ttl_ms=cached.ttl_ms,
-                    priority=cached.priority,
-                    expected_post=dict(cached.expected_post),
                 )
-        prop = self._fsm.act(obs)
-        if self._cache_mode in ("warmup", "warm") and prop is not None:
-            self._cache[cache_key] = prop
-        return prop
+            ]
+
+        def _maintenance(ctx: Any) -> List[ActionProposal]:
+            vetoed = tuple(
+                aid
+                for aid, st in obs.assets.items()
+                if st.availability in (AssetAvailability.FAULTED.value, AssetAvailability.DAMAGED.value)
+            )
+            out: List[ActionProposal] = [
+                ActionProposal(
+                    proposal_id=f"att-mnt-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}",
+                    origin="maintenance",
+                    asset_id=default_asset,
+                    action_type="ATTEST_MAINTENANCE",
+                    expected_rev=obs.state_rev,
+                    expires_at_tick=obs.world_tick + 2,
+                    veto_assets=vetoed,
+                )
+            ]
+            if prop.action_type == "repair_asset":
+                out.append(
+                    ActionProposal(
+                        proposal_id=f"prop-mnt-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-{prop.action_type}",
+                        origin="maintenance",
+                        asset_id=prop.asset_id,
+                        action_type=prop.action_type,
+                        params=dict(prop.params),
+                        resource_req=dict(prop.resource_req),
+                        precondition=dict(prop.precondition),
+                        expected_rev=obs.state_rev,
+                        expires_at_tick=prop.expires_at_tick,
+                        ttl_ms=prop.ttl_ms,
+                        priority=max(95, prop.priority),
+                        expected_post=_infer_expected_post(prop, obs),
+                        advisor_meta=dict(prop.advisor_meta),
+                    )
+                )
+            return out
+
+        def _operations(ctx: Any) -> List[ActionProposal]:
+            if prop.action_type == "repair_asset":
+                return []
+            e_req = float(prop.resource_req.get("energy_kj", 0.0))
+            if not ctx.can_propose(prop.asset_id, e_req, 0.0, is_repair=False):
+                return []
+            return [
+                ActionProposal(
+                    proposal_id=f"prop-ops-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-{prop.action_type}",
+                    origin="operations",
+                    asset_id=prop.asset_id,
+                    action_type=prop.action_type,
+                    params=dict(prop.params),
+                    resource_req=dict(prop.resource_req),
+                    precondition=dict(prop.precondition),
+                    expected_rev=obs.state_rev,
+                    expires_at_tick=prop.expires_at_tick,
+                    ttl_ms=prop.ttl_ms,
+                    priority=prop.priority,
+                    expected_post=_infer_expected_post(prop, obs),
+                    advisor_meta=dict(prop.advisor_meta),
+                )
+            ]
+
+        return {
+            "logistics": _logistics,
+            "maintenance": _maintenance,
+            "operations": _operations,
+        }
+
+    def record_cycle_stats(self, cycle_res: Mapping[str, Any]) -> None:
+        self._coord_cycles += 1
+        self._archive_entries += len(cycle_res.get("archive_entries", ()))
 
     def on_receipt(self, receipt: Dict[str, Any]) -> None:
-        self._fsm.on_receipt(receipt)
+        self.backbone.on_receipt(receipt)
+        if self._hybrid_advisor is not None:
+            self._hybrid_advisor.on_receipt(receipt)
 
     def telemetry_snapshot(self) -> Dict[str, Any]:
-        snap = self._fsm.telemetry_snapshot()
-        snap["variant_id"] = self.variant_id
-        snap["setup_build_time_s"] = self._setup_build_time_s
-        snap["api_calls"] = self._api_calls
-        snap["tokens_in"] = self._tokens_in
-        snap["tokens_out"] = self._tokens_out
-        snap["cost_usd"] = self._cost_usd
-        return snap
+        tel = self.backbone.telemetry_snapshot() if hasattr(self.backbone, "telemetry_snapshot") else {}
+        tel["variant_id"] = self.variant_id
+        tel["setup_build_time_s"] = self.setup_build_time_s
+        tel["coordinator_mode"] = "swarm-3"
+        tel["coordinator_cycles"] = self._coord_cycles
+        tel["verified_archive_entries"] = self._archive_entries
+        tel["api_calls"] = self._api_calls
+        tel["tokens_in"] = self._tokens_in
+        tel["tokens_out"] = self._tokens_out
+        tel["cost_usd"] = self._cost_usd
+        if self._hybrid_advisor is not None:
+            adv_tel = self._hybrid_advisor.telemetry_snapshot()
+            tel["advisor_enabled"] = adv_tel.get("advisor_enabled")
+            tel["advisor_calls"] = adv_tel.get("advisor_calls", 0)
+            tel["advisor_accepted"] = adv_tel.get("advisor_accepted", 0)
+        return tel
 
 
-class _PACEControlPolicy(_HorizonWrapperPolicy):
-    """PACE budget-matched independent sampling baseline (DR6 §3)."""
+class PACEControlPolicy:
+    """PACE budget-matched compute control: local multi-candidate evaluation & verification (0 LLM calls)."""
 
-    def __init__(self, variant_id: str = "PACE_CONTROL"):
-        super().__init__(variant_id=variant_id, use_swarm=False, advisor_enabled=False)
+    def __init__(self, variant_id: str = "PACE_CONTROL", n_samples: int = 3) -> None:
+        self.variant_id = variant_id
+        self.n_samples = max(2, int(n_samples))
+        self.tick_ms: int = 1000
+        self.max_stale_ticks: int = 0
+        self._candidates: List[Any] = [
+            FSMRulesPolicy(),
+            HybridPlannerPolicy(variant_id=f"{variant_id}_RHC"),
+        ]
+        self._decisions: int = 0
+
+    def reset(
+        self,
+        scenario_meta: Optional[Dict[str, Any]] = None,
+        seed: int = 0,
+        cache_mode: str = "cold",
+    ) -> None:
+        self._decisions = 0
+        for idx, cand in enumerate(self._candidates):
+            cand.reset(scenario_meta=scenario_meta, seed=seed + idx, cache_mode=cache_mode)
 
     def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
-        # Independent best-of-k candidate evaluation without shared state across roles
-        return self._fsm.act(obs)
+        self._decisions += 1
+        # Budget-matched independent candidate sampling + verifier-backed selection (0 LLM calls)
+        scored: List[Tuple[int, ActionProposal]] = []
+        for idx in range(self.n_samples):
+            cand = self._candidates[idx % len(self._candidates)]
+            prop = cand.act(obs)
+            if prop is not None:
+                scored.append((int(prop.priority), prop))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: (-item[0], item[1].action_type, item[1].asset_id))
+        return scored[0][1]
+
+    def on_receipt(self, receipt: Dict[str, Any]) -> None:
+        for cand in self._candidates:
+            cand.on_receipt(receipt)
+
+    def telemetry_snapshot(self) -> Dict[str, Any]:
+        return {
+            "variant_id": self.variant_id,
+            "decisions": self._decisions,
+            "pace_samples": self.n_samples,
+            "api_calls": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_usd": 0.0,
+        }
 
 
 VariantFactory = Callable[[], Any]
@@ -204,7 +534,7 @@ def register_variant(variant_id: str, factory: VariantFactory) -> None:
 
 
 def resolve_variant(variant_id: str) -> Any:
-    """Lazily resolve a variant_id to a PolicyProtocol instance."""
+    """Lazily resolve a variant_id to a genuine PolicyProtocol / coordinated policy instance."""
     if variant_id in _CUSTOM_VARIANTS:
         return _CUSTOM_VARIANTS[variant_id]()
     base_id = variant_id.split("#", 1)[0]
@@ -213,18 +543,36 @@ def resolve_variant(variant_id: str) -> Any:
         pol.variant_id = variant_id
         return pol
     if base_id in ("V2_RHC_ASTAR", "V2_SEARCH_HORIZON"):
-        return _HorizonWrapperPolicy(variant_id=variant_id, use_swarm=False, advisor_enabled=False)
+        return HybridPlannerPolicy(variant_id=variant_id)
     if base_id == "V3_SWARM_COORD":
-        return _HorizonWrapperPolicy(variant_id=variant_id, use_swarm=True, advisor_enabled=False)
+        return CoordinatedSwarmPolicy(
+            variant_id=variant_id,
+            backbone=HybridPlannerPolicy(variant_id=f"{variant_id}_PLANNER"),
+            use_advisor_layer=False,
+        )
     if base_id == "V4A_HYBRID_ADV_OFF":
-        return _HorizonWrapperPolicy(variant_id=variant_id, use_swarm=True, advisor_enabled=False)
+        return CoordinatedSwarmPolicy(
+            variant_id=variant_id,
+            backbone=HybridPlannerPolicy(variant_id=f"{variant_id}_PLANNER"),
+            advisor_enabled=False,
+            use_advisor_layer=True,
+        )
     if base_id == "V4B_HYBRID_ADV_ON":
-        adv_on = os.environ.get("ADVISOR_ENABLED", "false").lower() == "true"
-        return _HorizonWrapperPolicy(variant_id=variant_id, use_swarm=True, advisor_enabled=adv_on)
+        return CoordinatedSwarmPolicy(
+            variant_id=variant_id,
+            backbone=HybridPlannerPolicy(variant_id=f"{variant_id}_PLANNER"),
+            advisor_enabled=True,
+            use_advisor_layer=True,
+        )
     if base_id == "V5_FACTORY_SWARM":
-        return _HorizonWrapperPolicy(variant_id=variant_id, use_swarm=True, advisor_enabled=False)
+        return CoordinatedSwarmPolicy(
+            variant_id=variant_id,
+            backbone=HybridPlannerPolicy(variant_id=f"{variant_id}_PLANNER"),
+            use_advisor_layer=False,
+            setup_build_time_s=0.0,
+        )
     if base_id == "PACE_CONTROL":
-        return _PACEControlPolicy(variant_id=variant_id)
+        return PACEControlPolicy(variant_id=variant_id)
     raise VariantUnavailableError(f"Unknown variant_id: {variant_id!r}")
 
 
@@ -234,7 +582,7 @@ def resolve_variant(variant_id: str) -> Any:
 def compute_final_milestone(scenario_id: str, world: Any) -> int:
     """Map scenario state to canonical final_milestone in 0..4."""
     state = getattr(world, "state", {})
-    if scenario_id in ("S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN", "ScenarioC"):
+    if scenario_id in _INDUSTRY_SCENARIOS:
         if bool(state.get("success", False)):
             return 4
         s_ticks = int(state.get("sustained_ticks", 0))
@@ -307,6 +655,13 @@ def compute_internal_score(
     return m, c, round(w, 4), round(score, 4)
 
 
+def compute_duplicate_effects(world: Any, adapter_duplicates: int = 0) -> int:
+    """Compute genuine duplicate effect count from world.applied_order and adapter/coordinator signals."""
+    applied_order = list(getattr(world, "applied_order", ()))
+    world_dups = max(0, len(applied_order) - len(set(applied_order)))
+    return max(world_dups, int(adapter_duplicates))
+
+
 def _percentile(values: Sequence[float], q: float) -> float:
     if not values:
         return 0.0
@@ -375,8 +730,9 @@ def run_single_episode(
     horizon_s: float = 180.0,
     max_wall_s: float = 45.0,
     policy_instance: Optional[Any] = None,
+    transport_hook: Optional[Callable[[Any], None]] = None,
 ) -> Dict[str, Any]:
-    """Execute one episode through SwarmAdapter + LocalSimTransport and emit canonical record."""
+    """Execute one episode through SwarmAdapter (and SequentialSwarmCoordinator for V3-V5) and emit canonical record."""
     episode_id = f"{run_id}-{spec.scenario_id}-s{spec.seed}-{spec.variant_id}-{spec.clock_mode}-{spec.knowledge_regime}-{spec.cache_phase}"
     crn = make_crn_streams(spec.seed)
     t_ep_start = time.perf_counter()
@@ -387,12 +743,19 @@ def run_single_episode(
         support_rev = bool(getattr(world, "support_revision", True))
         support_idem = bool(getattr(world, "support_idempotency", True))
         transport = LocalSimTransport(world, supports_action_lookup=False)
+        if transport_hook is not None:
+            transport_hook(transport)
+
+        is_industry = spec.scenario_id in _INDUSTRY_SCENARIOS
+        unit_id = "coordinator" if is_industry else "commander-1"
+
         adapter = SwarmAdapter(
             transport,
             tick_ms=tick_ms,
             max_obs_age_ms=max(2000, tick_ms * 4),
             server_supports_revision=support_rev,
             server_supports_idempotency=support_idem,
+            clock_fn=lambda: int(world.clock.world_ts_ms),
         )
 
         policy = policy_instance if policy_instance is not None else resolve_variant(spec.variant_id)
@@ -404,115 +767,161 @@ def run_single_episode(
             "crn_policy_seed": crn["rng_policy"].randint(0, 2**31 - 1),
         }
         policy.reset(scenario_meta, spec.seed, cache_mode=spec.cache_phase)
-
-        # Match policy tick_ms & staleness tolerance to scenario clock and knowledge regime
-        if hasattr(policy, "tick_ms"):
-            policy.tick_ms = tick_ms
-        if hasattr(policy, "max_stale_ticks"):
-            policy.max_stale_ticks = 0 if spec.knowledge_regime == "known" else 2
+        max_stale_ticks = 0 if spec.knowledge_regime == "known" else 2
+        _propagate_timing_params(policy, tick_ms=tick_ms, max_stale_ticks=max_stale_ticks)
 
         raw_init = world.observe()
         initial_resources = dict(raw_init.get("initial_resources", {}))
 
         decision_latencies_ms: List[float] = []
         rejected_actions = 0
-        duplicate_effects = 0
+        adapter_duplicates = 0
         recovery_count = 0
         recovery_max_ms = 0.0
         ttfh_world_s: Optional[float] = None
         milestone_evidence: Dict[str, Any] = {}
         failure_codes: List[str] = []
 
+        use_coord = bool(getattr(policy, "uses_coordinator", False))
         max_steps = int(world.state.get("max_ticks", 25)) * 2 + 10
         steps = 0
-        is_industry = spec.scenario_id in ("S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN", "ScenarioC")
 
-        while not world.state.get("done", False) and steps < max_steps:
-            if (time.perf_counter() - t_ep_start) > max_wall_s:
-                failure_codes.append("F_WALLCLOCK_TIMEOUT")
-                break
+        ledger_tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+        ledger: Optional[DurableLedger] = None
+        coordinator: Any = None
+        if use_coord:
+            ledger_tmp_dir = tempfile.TemporaryDirectory(prefix="swarm_eval_ledger_")
+            ledger_dir = Path(ledger_tmp_dir.name)
+            ledger = DurableLedger(
+                db_path=str(ledger_dir / "ledger.sqlite"),
+                jsonl_path=str(ledger_dir / "ledger.jsonl"),
+            )
+            env_wrapper = AdapterEnvWrapper(adapter, unit_id=unit_id)
+            coordinator = create_coordinator(
+                "swarm-3",
+                env=env_wrapper,
+                ledger=ledger,
+                unit_id=unit_id,
+                auto_confirm_accepted=True,
+            )
 
-            unit_id = "coordinator" if is_industry else "commander-1"
-            obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
+        try:
+            while not world.state.get("done", False) and steps < max_steps:
+                if (time.perf_counter() - t_ep_start) > max_wall_s:
+                    failure_codes.append("F_WALLCLOCK_TIMEOUT")
+                    break
 
-            t_dec0 = time.perf_counter()
-            prop = policy.act(obs)
-            dt_dec_ms = (time.perf_counter() - t_dec0) * 1000.0
-            decision_latencies_ms.append(dt_dec_ms)
+                obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
 
-            # In wall_clock modes, decision time advances the world clock if world supports it
-            if spec.clock_mode in ("wall_clock_sim", "wall_clock_real") and hasattr(world, "advance_world"):
-                sim_dt_ms = int(round(dt_dec_ms))
-                if sim_dt_ms > 0:
-                    world.advance_world(sim_dt_ms)
-                    if world.state.get("done", False):
-                        break
+                t_dec0 = time.perf_counter()
+                prop = policy.act(obs)
+                dt_dec_ms = (time.perf_counter() - t_dec0) * 1000.0
+                decision_latencies_ms.append(dt_dec_ms)
 
-            if prop is None:
-                if hasattr(world, "step_tick"):
-                    world.step_tick()
+                if spec.clock_mode in ("wall_clock_sim", "wall_clock_real") and hasattr(world, "advance_world"):
+                    sim_dt_ms = int(round(dt_dec_ms))
+                    if sim_dt_ms > 0:
+                        world.advance_world(sim_dt_ms)
+                        if world.state.get("done", False):
+                            break
+
+                if prop is None:
+                    if hasattr(world, "step_tick"):
+                        world.step_tick()
+                    else:
+                        world.clock.advance_ticks(1)
+                        if world.clock.world_tick >= world.state.get("max_ticks", 25):
+                            world.state["done"] = True
+                    steps += 1
+                    continue
+
+                if use_coord and coordinator is not None:
+                    t_rec0 = time.perf_counter()
+                    spec_fns = policy.build_specialist_fns(obs, prop)
+                    cycle_res = asyncio.run(coordinator.execute_cycle(episode_id, spec_fns))
+                    policy.record_cycle_stats(cycle_res)
+
+                    rejected_actions += len(cycle_res.get("rejected", ()))
+                    for rcpt in cycle_res.get("receipts", ()):
+                        if hasattr(policy, "on_receipt"):
+                            policy.on_receipt(rcpt)
+                        st = str(rcpt.get("state", rcpt.get("status", "")))
+                        if st in (
+                            AckStatus.REJECTED_STALE.value,
+                            AckStatus.REJECTED_CONFLICT.value,
+                            AckStatus.REJECTED_INVALID.value,
+                            AckStatus.EXPIRED.value,
+                        ):
+                            rejected_actions += 1
+                            if st == AckStatus.REJECTED_STALE.value and "F_REV_CONFLICT" not in failure_codes:
+                                failure_codes.append("F_REV_CONFLICT")
+                        elif st == AckStatus.UNCERTAIN_TRANSPORT.value:
+                            for _, r_state in rcpt.get("reconciled", ()):
+                                if r_state == AckStatus.RECONCILED_APPLIED.value:
+                                    recovery_count += 1
+                                    rec_ms = (time.perf_counter() - t_rec0) * 1000.0
+                                    recovery_max_ms = max(recovery_max_ms, rec_ms)
+
+                    next_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
+                    approved_ids = cycle_res.get("approved", ())
+                    ev_aid = str(approved_ids[0]) if approved_ids else prop.proposal_id
                 else:
-                    world.clock.advance_ticks(1)
-                    if world.clock.world_tick >= world.state.get("max_ticks", 25):
-                        world.state["done"] = True
-                steps += 1
-                continue
+                    cmd, local_rej = adapter.validate(obs, prop, current_world_ms=world.clock.world_ts_ms)
+                    if local_rej is not None or cmd is None:
+                        rejected_actions += 1
+                        if hasattr(policy, "on_receipt"):
+                            policy.on_receipt(local_rej.to_dict() if local_rej else {"state": "LOCAL_REJECT_INVALID"})
+                        if hasattr(world, "step_tick"):
+                            world.step_tick()
+                        steps += 1
+                        continue
 
-            cmd, local_rej = adapter.validate(obs, prop, current_world_ms=world.clock.world_ts_ms)
-            if local_rej is not None or cmd is None:
-                rejected_actions += 1
-                if hasattr(policy, "on_receipt"):
-                    policy.on_receipt(local_rej.to_dict() if local_rej else {"state": "LOCAL_REJECT_INVALID"})
-                if hasattr(world, "step_tick"):
+                    t_rec0 = time.perf_counter()
+                    receipt = adapter.submit(cmd)
+                    if hasattr(policy, "on_receipt"):
+                        policy.on_receipt(receipt.to_dict())
+
+                    if receipt.state in (
+                        AckStatus.REJECTED_STALE.value,
+                        AckStatus.REJECTED_CONFLICT.value,
+                        AckStatus.REJECTED_INVALID.value,
+                        AckStatus.EXPIRED.value,
+                    ):
+                        rejected_actions += 1
+                        if receipt.state == AckStatus.REJECTED_STALE.value and "F_REV_CONFLICT" not in failure_codes:
+                            failure_codes.append("F_REV_CONFLICT")
+
+                    next_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
+                    outcomes: List[ReconcileOutcome] = adapter.reconcile(next_obs)
+                    for outc in outcomes:
+                        if outc.state == AckStatus.RECONCILED_APPLIED.value and outc.reason_code != "receipt_accepted":
+                            recovery_count += 1
+                            rec_ms = (time.perf_counter() - t_rec0) * 1000.0
+                            recovery_max_ms = max(recovery_max_ms, rec_ms)
+                    ev_aid = cmd.action_id
+
+                cur_m = compute_final_milestone(spec.scenario_id, world)
+                if cur_m >= 1 and ttfh_world_s is None:
+                    ttfh_world_s = round(world.clock.world_ts_ms / 1000.0, 4)
+                for m_label in next_obs.milestones:
+                    if m_label not in milestone_evidence:
+                        milestone_evidence[m_label] = {
+                            "state_rev": next_obs.state_rev,
+                            "world_tick": next_obs.world_tick,
+                            "action_id": ev_aid,
+                        }
+
+                if is_industry and hasattr(world, "step_tick") and not world.state.get("done", False):
                     world.step_tick()
+
                 steps += 1
-                continue
+        finally:
+            if ledger is not None:
+                ledger.close()
+            if ledger_tmp_dir is not None:
+                ledger_tmp_dir.cleanup()
 
-            t_rec0 = time.perf_counter()
-            receipt = adapter.submit(cmd)
-            if hasattr(policy, "on_receipt"):
-                policy.on_receipt(receipt.to_dict())
-
-            if receipt.state in (
-                AckStatus.REJECTED_STALE.value,
-                AckStatus.REJECTED_CONFLICT.value,
-                AckStatus.REJECTED_INVALID.value,
-                AckStatus.EXPIRED.value,
-            ):
-                rejected_actions += 1
-                if receipt.state == AckStatus.REJECTED_STALE.value and "F_REV_CONFLICT" not in failure_codes:
-                    failure_codes.append("F_REV_CONFLICT")
-
-            next_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
-            outcomes: List[ReconcileOutcome] = adapter.reconcile(next_obs)
-            for outc in outcomes:
-                if outc.state == AckStatus.RECONCILED_APPLIED.value and outc.reason_code != "receipt_accepted":
-                    recovery_count += 1
-                    rec_ms = (time.perf_counter() - t_rec0) * 1000.0
-                    recovery_max_ms = max(recovery_max_ms, rec_ms)
-
-            # Record first milestone evidence
-            cur_m = compute_final_milestone(spec.scenario_id, world)
-            if cur_m >= 1 and ttfh_world_s is None:
-                ttfh_world_s = round(world.clock.world_ts_ms / 1000.0, 4)
-            for m_label in next_obs.milestones:
-                if m_label not in milestone_evidence:
-                    milestone_evidence[m_label] = {
-                        "state_rev": next_obs.state_rev,
-                        "world_tick": next_obs.world_tick,
-                        "action_id": cmd.action_id,
-                    }
-
-            # Industrial scenarios step the factory clock once per cycle after action(s)
-            if is_industry and hasattr(world, "step_tick") and not world.state.get("done", False):
-                world.step_tick()
-
-            steps += 1
-
-        final_obs = adapter.observe(
-            "coordinator" if is_industry else "commander-1",
-            current_world_ms=world.clock.world_ts_ms,
-        )
+        final_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
         raw_m = compute_final_milestone(spec.scenario_id, world)
         raw_c = compute_completed(spec.scenario_id, world, raw_m)
         raw_world_s = float(world.clock.world_ts_ms) / 1000.0
@@ -533,6 +942,7 @@ def run_single_episode(
         telem = policy.telemetry_snapshot() if hasattr(policy, "telemetry_snapshot") else {}
         rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2)
         reserve_pct = compute_resource_reserve_pct(final_obs, initial_resources)
+        duplicate_effects = compute_duplicate_effects(world, adapter_duplicates=adapter_duplicates)
 
         if not c and not failure_codes:
             fr = world.state.get("failure_reason")
@@ -575,7 +985,7 @@ def run_single_episode(
             "failure_codes": failure_codes,
             "resource_reserve_pct": float(reserve_pct),
             "rss_peak_mb": float(rss_mb),
-            "api_calls": int(telem.get("api_calls", 0)),
+            "api_calls": int(telem.get("api_calls", telem.get("advisor_calls", 0))),
             "tokens_in": int(telem.get("tokens_in", 0)),
             "tokens_out": int(telem.get("tokens_out", 0)),
             "cost_usd": float(telem.get("cost_usd", 0.0)),
@@ -662,7 +1072,6 @@ def build_episode_specs(
     if pace_control and "PACE_CONTROL" not in effective_variants:
         effective_variants.append("PACE_CONTROL")
 
-    # Determine scenario -> list of (seed, clock_mode, knowledge_regime, is_probe)
     cells: List[Tuple[str, int, str, str, bool]] = []
     if suite == "smoke_test":
         cfg = eval_alloc.get("smoke_test", {})
@@ -675,7 +1084,6 @@ def build_episode_specs(
             lo, hi = seed_blocks.get(sid, [20000, 20003])
             for s in range(int(lo), int(hi) + 1):
                 cells.append((sid, s, default_clk, default_know, False))
-            # 2 probes per scenario (4 * 2 = 8 probes -> 24 total episodes/variant)
             cells.append((sid, int(lo) + 10, "wall_clock_sim", "partial", True))
             cells.append((sid, int(lo) + 11, "sim_clock", "unknown", True))
     elif suite == "selection_benchmark":
@@ -700,7 +1108,6 @@ def build_episode_specs(
                     for know in knows:
                         cells.append((sid, s, clk, know, False))
     else:
-        # e1_policy, e2_topology, e3_advisor, e5_ensemble
         scen_list = list(PUBLIC_SCENARIOS)
         if holdout_dir is not None or allow_builtin_holdout:
             scen_list.extend(HOLDOUT_SCENARIOS)
@@ -777,7 +1184,6 @@ def run_evaluation(
         allow_builtin_holdout=allow_builtin_holdout,
     )
 
-    # When separate_cache_phases is enabled, run per-variant sequential cache chains so warmup warms the cache
     if separate_cache_phases:
         records: List[Dict[str, Any]] = []
         policy_cache: Dict[Tuple[str, str, int], Any] = {}

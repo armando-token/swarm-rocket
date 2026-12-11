@@ -587,6 +587,34 @@ def test_in_flight_acked_recovery_in_unresolved(tmp_path: Path) -> None:
         outcomes = await coord.reconcile_unresolved("match-asp-042")
         assert outcomes == [(cmd.action_id, AckStatus.RECONCILED_APPLIED.value)]
         assert ledger.unresolved("match-asp-042") == []
+
+        # Pre-expiry unchanged IN_FLIGHT_ACKED stays IN_FLIGHT_ACKED / PENDING until world_tick > expires_at_tick
+        env2 = AsyncMockEnv(supports_idempotency=False, supports_action_lookup=False, initial_energy_kj=100800.0)
+        coord2 = SingleWriterCoordinator(env2, ledger, auto_confirm_accepted=False)
+        cmd_unchanged = ActionCommand(
+            match_id="match-unchanged",
+            action_id=make_action_id("match-unchanged", 15, "maintenance", "fab_press_1", "INSPECT_AND_CONDITION"),
+            proposal_id="prop-acked-unchanged",
+            origin="maintenance",
+            asset_id="fab_press_1",
+            action_type="INSPECT_AND_CONDITION",
+            resource_req={"energy_kj": 54000.0},
+            expected_rev=15,
+            expires_at_tick=16,
+            expected_post={},
+        )
+        assert ledger.write_intent(cmd_unchanged, await env2.snapshot())[0]
+        ledger.update_status(cmd_unchanged.action_id, "IN_FLIGHT_ACKED", 15)
+        pre_exp = await coord2.reconcile_unresolved("match-unchanged")
+        assert pre_exp == [(cmd_unchanged.action_id, AckStatus.PENDING.value)]
+        unres_unchanged = ledger.unresolved("match-unchanged")
+        assert len(unres_unchanged) == 1 and unres_unchanged[0]["status"] == "IN_FLIGHT_ACKED"
+
+        # Once world_tick > expires_at_tick, closes cleanly as RECONCILED_NOT_APPLIED
+        env2.world_tick = 17
+        post_exp = await coord2.reconcile_unresolved("match-unchanged")
+        assert post_exp == [(cmd_unchanged.action_id, AckStatus.RECONCILED_NOT_APPLIED.value)]
+        assert ledger.unresolved("match-unchanged") == []
         ledger.close()
 
     asyncio.run(_run())
@@ -722,7 +750,15 @@ def test_b8_veto_blocks_all_non_repair_safety_gated_and_timeout_no_retry(tmp_pat
         rcpt_to = await coord._commit_one("match-asp-042", cmd_to)
         assert env.commit_calls == 1
         assert rcpt_to["status"] == AckStatus.UNCERTAIN_TRANSPORT.value
-        assert rcpt_to["reconciled"] == [(cmd_to.action_id, AckStatus.RECONCILED_NOT_APPLIED.value)]
+        # Pre-expiry unchanged IN_FLIGHT remains PENDING / locked until world_tick > expires_at_tick
+        assert rcpt_to["reconciled"] == [(cmd_to.action_id, AckStatus.PENDING.value)]
+        assert len(ledger.unresolved("match-asp-042")) == 1
+        # Once world_tick > expires_at_tick, closes cleanly as RECONCILED_NOT_APPLIED
+        env.world_tick = 18
+        assert await coord.reconcile_unresolved("match-asp-042") == [
+            (cmd_to.action_id, AckStatus.RECONCILED_NOT_APPLIED.value)
+        ]
+        assert ledger.unresolved("match-asp-042") == []
 
         # (c) Explicit RateLimitError (429) retries pre-commit with deterministic backoff and succeeds
         cmd_429 = ActionCommand(
@@ -874,6 +910,142 @@ def test_coordinator_with_swarm_adapter_and_scenario_c_si_conversion(tmp_path: P
         assert out["receipts"][0]["state"] == AckStatus.ACCEPTED.value
         assert wc.state["energy"] == 4
         assert wc.state["ore"] == 7
+        ledger.close()
+
+    asyncio.run(_run())
+
+
+def test_reconcile_unresolved_mid_batch_preserves_sibling_intent_written(tmp_path: Path) -> None:
+    async def _run() -> None:
+        ledger = DurableLedger(str(tmp_path / "mid.sqlite"), str(tmp_path / "mid.jsonl"))
+        env = AsyncMockEnv(supports_idempotency=False, supports_action_lookup=False)
+        coord = SingleWriterCoordinator(env, ledger)
+
+        cmd_sibling = ActionCommand(
+            match_id="match-asp-042",
+            action_id=make_action_id("match-asp-042", 15, "operations", "fab_press_2", "FABRICATE_PART"),
+            proposal_id="prop-sib",
+            origin="operations",
+            asset_id="fab_press_2",
+            action_type="FABRICATE_PART",
+            resource_req={"energy_kj": 36000.0},
+            expected_rev=15,
+            expires_at_tick=17,
+        )
+        assert ledger.write_intent(cmd_sibling, await env.snapshot())[0]
+
+        # Mid-batch reconcile (include_pre_dispatch=False) MUST leave sibling INTENT_WRITTEN untouched
+        out_mid = await coord.reconcile_unresolved("match-asp-042", include_pre_dispatch=False)
+        assert out_mid == []
+        row_sib = ledger.get_intent(cmd_sibling.action_id)
+        assert row_sib is not None and row_sib["status"] == "INTENT_WRITTEN"
+
+        # Startup crash recovery (include_pre_dispatch=True default) closes INTENT_WRITTEN as RECONCILED_NOT_APPLIED
+        out_start = await coord.reconcile_unresolved("match-asp-042")
+        assert out_start == [(cmd_sibling.action_id, AckStatus.RECONCILED_NOT_APPLIED.value)]
+        ledger.close()
+
+    asyncio.run(_run())
+
+
+def test_b7_challenger_scenario_c_nivel0_second_action_lost_ack(tmp_path: Path) -> None:
+    """Challenger B7: Scenario C Nivel 0, 2 disjoint proposals in 1 cycle, 2nd drops ACK."""
+
+    class _DropSecondAckTransport(LocalSimTransport):
+        def __init__(self, world: Any):
+            super().__init__(world, supports_action_lookup=False)
+            self.submit_calls = 0
+
+        def submit(self, cmd: ActionCommand) -> SubmitReceipt:
+            self.submit_calls += 1
+            if self.submit_calls == 2:
+                self.drop_next_ack = True
+            return super().submit(cmd)
+
+    async def _run() -> None:
+        wc = ScenarioCIndustrialOps("match-C-b7-challenger", seed=99, support_revision=False, support_idempotency=False)
+        tr = _DropSecondAckTransport(wc)
+        adapter = SwarmAdapter(
+            tr,
+            tick_ms=1000,
+            max_obs_age_ms=2000,
+            server_supports_revision=False,
+            server_supports_idempotency=False,
+        )
+        ledger = DurableLedger(str(tmp_path / "b7c.sqlite"), str(tmp_path / "b7c.jsonl"))
+        coord = SingleWriterCoordinator(adapter, ledger, max_actions_per_cycle=3)
+
+        snap = adapter.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
+        pre_parts = float(snap.resources["parts"])
+        assert snap.resources["energy_kj"] == pytest.approx(6 * ENERGY_KWH_TO_KJ)
+
+        async def _ops() -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-fab-1",
+                    origin="operations",
+                    asset_id="fab-1",
+                    action_type="fabricate_part",
+                    resource_req={"energy_kj": 10800.0, "refined": 1.0},
+                    expected_rev=snap.state_rev,
+                    expires_at_tick=snap.world_tick + 2,
+                    priority=90,
+                    expected_post={"parts": pre_parts + 1},
+                ),
+                ActionProposal(
+                    proposal_id="p-mine-1",
+                    origin="operations",
+                    asset_id="miner-1",
+                    action_type="mine_ore",
+                    resource_req={"energy_kj": 7200.0},
+                    expected_rev=snap.state_rev,
+                    expires_at_tick=snap.world_tick + 2,
+                    priority=70,
+                    expected_post={},
+                ),
+            ]
+
+        async def _log() -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-log-att",
+                    origin="logistics",
+                    asset_id="power_bus",
+                    action_type="ATTEST_ENERGY",
+                    expected_rev=snap.state_rev,
+                    expires_at_tick=snap.world_tick + 2,
+                    priority=10,
+                )
+            ]
+
+        async def _maint() -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-maint-att",
+                    origin="maintenance",
+                    asset_id="fab-1",
+                    action_type="ATTEST_HEALTH",
+                    expected_rev=snap.state_rev,
+                    expires_at_tick=snap.world_tick + 2,
+                    priority=10,
+                )
+            ]
+
+        res = await coord.execute_cycle(
+            "match-C-b7-challenger",
+            {"operations": _ops, "logistics": _log, "maintenance": _maint},
+        )
+        assert len(res["approved"]) == 2
+        assert tr.submit_calls == 2
+        assert wc.state["parts"] == 2
+        assert wc.state["ore"] == 7
+        assert wc.state["energy"] == 1  # 6 - 3 (fab-1) - 2 (miner-1) = 1 (zero double commits!)
+        assert ledger.quarantined_assets("match-C-b7-challenger") == []
+        assert ledger.unresolved("match-C-b7-challenger") == []
+
+        miner_aid = res["approved"][1]
+        assert res["receipts"][1]["status"] == AckStatus.UNCERTAIN_TRANSPORT.value
+        assert res["receipts"][1]["reconciled"] == [(miner_aid, AckStatus.RECONCILED_APPLIED.value)]
         ledger.close()
 
     asyncio.run(_run())
