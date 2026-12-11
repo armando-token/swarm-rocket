@@ -85,7 +85,7 @@
       "valid_reason": "accepted"
     },
     "FX-10": {
-      "local_val_ms": 0.028,
+      "local_val_ms": 0.048,
       "ok": true,
       "selected": "deorbit_pad_b"
     },
