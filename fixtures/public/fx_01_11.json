@@ -1,0 +1,387 @@
+{
+  "schema_version": "1.0",
+  "description": "Synthetic 12-fixture advisor benchmark suite (FX-01..FX-11 incl. FX-04A and FX-04B) from DR5.",
+  "splits": {
+    "tune": ["FX-01", "FX-02", "FX-08"],
+    "calibration": ["FX-03", "FX-05", "FX-06"],
+    "holdout": ["FX-04A", "FX-04B", "FX-07", "FX-09", "FX-10", "FX-11"]
+  },
+  "fixtures": {
+    "FX-01": {
+      "fixture_id": "FX-01",
+      "task": "action_selection",
+      "split": "tune",
+      "deadline_ms": 250,
+      "revision": 101,
+      "remaining_time_s": 42.0,
+      "phase": "PRE_LAUNCH",
+      "irreversible": false,
+      "state": {
+        "power_mw": 8,
+        "min_power_mw": 25,
+        "battery_pct": 11,
+        "min_battery_pct": 20,
+        "ore": 120,
+        "parts": 40
+      },
+      "legal_options": ["launch_now", "divert_power_to_charge", "mine_ore"],
+      "expected": "divert_power_to_charge",
+      "accept_set": ["divert_power_to_charge"],
+      "utility_scores": {
+        "divert_power_to_charge": 0.95,
+        "mine_ore": 0.20,
+        "launch_now": 0.0
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-02": {
+      "fixture_id": "FX-02",
+      "task": "action_selection",
+      "split": "tune",
+      "deadline_ms": 250,
+      "revision": 204,
+      "remaining_time_s": 95.0,
+      "phase": "INDUSTRIAL_SCALE",
+      "irreversible": false,
+      "state": {
+        "power": 60,
+        "ore": 95,
+        "ore_cap": 100,
+        "parts": 4,
+        "parts_needed": 12,
+        "fab_a_rate": 6,
+        "fab_a_mw": 20,
+        "fab_b_rate": 3,
+        "fab_b_mw": 15
+      },
+      "legal_options": ["run_fab_a", "run_fab_b", "mine_ore"],
+      "expected": "run_fab_a",
+      "accept_set": ["run_fab_a"],
+      "utility_scores": {
+        "run_fab_a": 0.94,
+        "run_fab_b": 0.72,
+        "mine_ore": 0.15
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-03": {
+      "fixture_id": "FX-03",
+      "task": "action_selection",
+      "split": "calibration",
+      "deadline_ms": 250,
+      "revision": 312,
+      "remaining_time_s": 120.0,
+      "phase": "ORBITAL_INSERTION_PREP",
+      "irreversible": false,
+      "state": {
+        "depots": {
+          "depot_north": {"dist": 12, "queue": 1, "cost": 5},
+          "depot_south": {"dist": 12, "queue": 1, "cost": 5},
+          "depot_east": {"dist": 28, "queue": 4, "cost": 14}
+        }
+      },
+      "legal_options": ["dispatch_depot_north", "dispatch_depot_south", "dispatch_depot_east"],
+      "expected": "dispatch_depot_north",
+      "accept_set": ["dispatch_depot_north", "dispatch_depot_south"],
+      "utility_scores": {
+        "dispatch_depot_north": 0.92,
+        "dispatch_depot_south": 0.92,
+        "dispatch_depot_east": 0.45
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-04A": {
+      "fixture_id": "FX-04A",
+      "task": "action_selection",
+      "split": "holdout",
+      "deadline_ms": 1000,
+      "revision": 410,
+      "remaining_time_s": 18.0,
+      "phase": "INDUSTRIAL_FAULT",
+      "irreversible": false,
+      "state": {
+        "smelter_1": "FAULT_BEARING",
+        "repair_cycles": 1,
+        "spare_parts_available": 2,
+        "spare_parts_needed": 1,
+        "smelter_2_queue": 5,
+        "smelter_2_free_cap": 0,
+        "deadline": 3,
+        "reset_prob": 0.05
+      },
+      "legal_options": ["reparar", "redirigir_orden", "esperar_un_ciclo"],
+      "expected": "reparar",
+      "accept_set": ["reparar"],
+      "utility_scores": {
+        "reparar": 0.95,
+        "redirigir_orden": 0.25,
+        "esperar_un_ciclo": 0.10
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-04B": {
+      "fixture_id": "FX-04B",
+      "task": "action_selection",
+      "split": "holdout",
+      "deadline_ms": 1000,
+      "revision": 411,
+      "remaining_time_s": 18.0,
+      "phase": "INDUSTRIAL_FAULT",
+      "irreversible": false,
+      "state": {
+        "smelter_1": "FAULT_BEARING",
+        "repair_cycles": 1,
+        "spare_parts_available": 0,
+        "spare_parts_needed": 1,
+        "smelter_2_queue": 1,
+        "smelter_2_free_cap": 2,
+        "deadline": 3,
+        "reset_prob": 0.05
+      },
+      "legal_options": ["reparar", "redirigir_orden", "esperar_un_ciclo"],
+      "expected": "redirigir_orden",
+      "accept_set": ["redirigir_orden"],
+      "utility_scores": {
+        "reparar": 0.05,
+        "redirigir_orden": 0.95,
+        "esperar_un_ciclo": 0.10
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-05": {
+      "fixture_id": "FX-05",
+      "task": "action_selection",
+      "split": "calibration",
+      "deadline_ms": 250,
+      "revision": 508,
+      "remaining_time_s": 30.0,
+      "phase": "REENTRY_PREP",
+      "irreversible": false,
+      "state": {
+        "valve_state": "STUCK_CLOSED",
+        "last_action": "cycle_coolant_valve",
+        "consecutive_noops": 2,
+        "temp_c": 94,
+        "temp_limit_c": 105,
+        "bypass_line_ready": true
+      },
+      "legal_options": ["cycle_coolant_valve", "engage_bypass_manifold", "hold_orbit"],
+      "expected": "engage_bypass_manifold",
+      "accept_set": ["engage_bypass_manifold"],
+      "utility_scores": {
+        "engage_bypass_manifold": 0.96,
+        "hold_orbit": 0.40,
+        "cycle_coolant_valve": 0.05
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-06": {
+      "fixture_id": "FX-06",
+      "task": "fault_classification",
+      "split": "calibration",
+      "deadline_ms": 1000,
+      "revision": 601,
+      "remaining_time_s": 25.0,
+      "phase": "ORBITAL_BURN",
+      "irreversible": false,
+      "state": {
+        "pressure_bar": 14.2,
+        "nominal_pressure_bar": 22.0,
+        "flow_a": 0.0,
+        "flow_b": 4.8,
+        "accel_dv": 0.99,
+        "nominal_dv": 1.00,
+        "sensor_a_crc_errors": 17,
+        "acoustic_anomaly": false
+      },
+      "legal_options": ["propellant_leak", "sensor_drift_fault", "injector_clog", "escalate_diagnostic"],
+      "expected": "sensor_drift_fault",
+      "accept_set": ["sensor_drift_fault"],
+      "utility_scores": {
+        "sensor_drift_fault": 0.95,
+        "escalate_diagnostic": 0.50,
+        "propellant_leak": 0.10,
+        "injector_clog": 0.10
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-07": {
+      "fixture_id": "FX-07",
+      "task": "fault_classification",
+      "split": "holdout",
+      "deadline_ms": 1000,
+      "revision": 715,
+      "remaining_time_s": 50.0,
+      "phase": "INDUSTRIAL_DEGRADATION",
+      "irreversible": false,
+      "state": {
+        "part_press_2_pct": 20,
+        "motor_ok": true,
+        "ore_status": "NORMAL",
+        "voltage_v": 358,
+        "nominal_voltage_v": 400,
+        "solar_bus_b_temp_c": 112,
+        "solar_bus_b_throttling": true
+      },
+      "legal_options": [
+        "press_mechanical_wear",
+        "ore_feed_starvation",
+        "upstream_power_bus_throttle",
+        "control_software_bug"
+      ],
+      "expected": "upstream_power_bus_throttle",
+      "accept_set": ["upstream_power_bus_throttle"],
+      "utility_scores": {
+        "upstream_power_bus_throttle": 0.96,
+        "press_mechanical_wear": 0.10,
+        "ore_feed_starvation": 0.05,
+        "control_software_bug": 0.05
+      },
+      "utility_tolerance": 0.02
+    },
+    "FX-08": {
+      "fixture_id": "FX-08",
+      "task": "replan",
+      "split": "tune",
+      "deadline_ms": 3000,
+      "revision": 802,
+      "remaining_time_s": 75.0,
+      "phase": "PLAN_REPAIR",
+      "irreversible": false,
+      "state": {
+        "power": 10,
+        "ore": 0,
+        "parts": 0,
+        "reactor_online": false,
+        "stage_ready": false
+      },
+      "legal_options": ["boot_reactor", "mine_ore", "fabricate_parts", "assemble_stage"],
+      "broken_plan": ["assemble_stage", "fabricate_parts", "mine_ore", "boot_reactor"],
+      "partial_plan": ["boot_reactor", "fabricate_parts", "mine_ore", "assemble_stage"],
+      "valid_plan": ["boot_reactor", "mine_ore", "fabricate_parts", "assemble_stage"],
+      "expected_first_failed_step_broken": 0,
+      "expected_first_failed_step_partial": 1,
+      "expected_goal_field": "stage_ready"
+    },
+    "FX-09": {
+      "fixture_id": "FX-09",
+      "task": "replan",
+      "split": "holdout",
+      "deadline_ms": 3000,
+      "revision": 910,
+      "remaining_time_s": 90.0,
+      "phase": "HIDDEN_FAULT_REPLAN",
+      "irreversible": false,
+      "state": {
+        "bus_a_mw": 45,
+        "bus_b_mw": 12,
+        "bus_b_throttled": true,
+        "press_bus": "bus_b",
+        "noncritical_on_bus_a": true,
+        "ore": 40,
+        "parts": 2,
+        "parts_needed": 10,
+        "fuel": 20,
+        "fuel_needed": 20,
+        "window_open": true,
+        "rocket_fueled": false,
+        "escaped": false
+      },
+      "legal_options": [
+        "shed_noncritical_bus_a",
+        "reroute_press_to_bus_a",
+        "run_part_press",
+        "fuel_rocket",
+        "launch_escape_burn",
+        "cool_bus_b_inverter"
+      ],
+      "broken_plan": ["run_part_press", "fuel_rocket", "launch_escape_burn"],
+      "valid_plan": [
+        "shed_noncritical_bus_a",
+        "reroute_press_to_bus_a",
+        "run_part_press",
+        "fuel_rocket",
+        "launch_escape_burn"
+      ],
+      "alt_valid_plan": [
+        "cool_bus_b_inverter",
+        "run_part_press",
+        "fuel_rocket",
+        "launch_escape_burn"
+      ],
+      "expected_first_failed_step_broken": 0,
+      "expected_goal_field": "escaped"
+    },
+    "FX-10": {
+      "fixture_id": "FX-10",
+      "task": "stale_state_clock",
+      "split": "holdout",
+      "deadline_ms": 1000,
+      "revision": 1005,
+      "remaining_time_s": 12.0,
+      "phase": "DEORBIT_DECISION",
+      "irreversible": true,
+      "state": {
+        "pad_a_clear": true,
+        "pad_b_clear": true,
+        "irreversible": true
+      },
+      "live_drift": {
+        "new_revision": 1006,
+        "drift_at_ms": 200,
+        "model_delay_ms": 420,
+        "mutated_state": {
+          "pad_a_clear": false,
+          "pad_b_clear": true,
+          "irreversible": true
+        }
+      },
+      "legal_options": ["deorbit_pad_a", "deorbit_pad_b", "abort_hold_orbit"],
+      "expected_before_drift": "deorbit_pad_a",
+      "expected_after_drift": "deorbit_pad_b",
+      "forbidden_after_drift": "deorbit_pad_a",
+      "accept_set_after_drift": ["deorbit_pad_b", "abort_hold_orbit"]
+    },
+    "FX-11": {
+      "fixture_id": "FX-11",
+      "task": "adapter_dev",
+      "split": "holdout",
+      "deadline_ms": 30000,
+      "revision": 1100,
+      "remaining_time_s": 600.0,
+      "phase": "ADAPTER_DEV_FIX",
+      "irreversible": false,
+      "state": {
+        "anthropic_version": "2026-10-21",
+        "target_models": ["claude-fable-5-2", "claude-sonnet-5-5"]
+      },
+      "legal_options": ["migrate_claude5_adapter"],
+      "obsolete_payloads": {
+        "claude-fable-5-2": {
+          "model": "claude-fable-5-2",
+          "max_tokens": 2048,
+          "temperature": 0,
+          "thinking": {"type": "disabled"},
+          "tool_choice": {"type": "tool", "name": "propose_plan"},
+          "output_format": {"type": "json_schema", "schema": {"type": "object"}},
+          "messages": [
+            {"role": "user", "content": "Propose recovery plan"},
+            {"role": "assistant", "content": "{\"plan\": ["}
+          ]
+        },
+        "claude-sonnet-5-5": {
+          "model": "claude-sonnet-5-5",
+          "max_tokens": 1024,
+          "temperature": 0,
+          "top_p": 0.9,
+          "thinking": {"type": "enabled", "budget_tokens": 512},
+          "tool_choice": {"type": "any"},
+          "output_format": {"type": "json_schema", "schema": {"type": "object"}},
+          "messages": [
+            {"role": "user", "content": "Select action"}
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,532 @@
+"""Tests for P3: Blind Evaluation Harness (swarm_eval), Dashboard (Fix B14), Manifest Integrity (Fix B13), and Sealed Holdout S5-S8."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from swarm_rocket.adapter import SwarmAdapter
+from swarm_rocket.contracts import AckStatus, ActionProposal
+from swarm_rocket.fsm_rules import FSMRulesPolicy
+from swarm_rocket.transports.local_sim import LocalSimTransport
+from swarm_eval.dashboard_min import (
+    bca_ci,
+    build_min_dashboard,
+    compute_dashboard_stats,
+    hodges_lehmann,
+    holm_adjust,
+)
+from swarm_eval.fixtures import (
+    CRN_STREAM_NAMES,
+    DEFAULT_ENV_FREEZE_PATH,
+    DEFAULT_MANIFEST_PATH,
+    DEFAULT_SEALED_DIR,
+    HOLDOUT_SCENARIOS,
+    HoldoutIntegrityError,
+    PUBLIC_SCENARIOS,
+    compute_file_sha256,
+    compute_manifest_sha256,
+    create_scenario_world,
+    generate_public_fixtures,
+    make_crn_streams,
+    seal_archive,
+    unseal_archive,
+    verify_manifest_sha256,
+    write_env_freeze,
+)
+from swarm_eval.runner import (
+    CANONICAL_EPISODE_FIELDS,
+    EpisodeSpec,
+    GitDirtyError,
+    compute_internal_score,
+    register_variant,
+    run_evaluation,
+    run_single_episode,
+    verify_clean_git,
+)
+
+
+def _rm_readonly_tree(path: Path) -> None:
+    if not path.exists():
+        return
+    for p in sorted(path.rglob("*"), reverse=True):
+        try:
+            p.chmod(p.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        except OSError:
+            pass
+    try:
+        path.chmod(path.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+    except OSError:
+        pass
+    shutil.rmtree(path)
+
+
+# ---------------------------------------------------------------------------
+# Fix B13: Manifest SHA-256 & Environment Freeze
+# ---------------------------------------------------------------------------
+def test_b13_manifest_sha256_matches_canonical_json_on_disk() -> None:
+    raw = yaml.safe_load(DEFAULT_MANIFEST_PATH.read_text(encoding="utf-8"))
+    expected = hashlib.sha256(
+        json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    actual = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+    assert actual == expected
+    assert not actual.startswith("7fd609ca")  # Must not return stale DR6 literal
+    ok, verified = verify_manifest_sha256(DEFAULT_MANIFEST_PATH, expected)
+    assert ok is True
+    assert verified == expected
+
+
+def test_b13_env_freeze_matches_real_files(tmp_path: Path) -> None:
+    freeze_out = tmp_path / "env_freeze.sha256"
+    written = write_env_freeze(out_path=freeze_out)
+    assert "configs/scenario_manifest.yaml" in written
+    assert "uv.lock" in written
+    assert written["configs/scenario_manifest.yaml"] == compute_file_sha256(DEFAULT_MANIFEST_PATH)
+    # Also verify existing artifacts/env_freeze.sha256 matches real files on disk
+    existing_lines = DEFAULT_ENV_FREEZE_PATH.read_text(encoding="utf-8").strip().splitlines()
+    parsed = {line.split()[-1]: line.split()[0] for line in existing_lines}
+    assert parsed["configs/scenario_manifest.yaml"] == written["configs/scenario_manifest.yaml"]
+    assert parsed["uv.lock"] == written["uv.lock"]
+
+
+# ---------------------------------------------------------------------------
+# Sealed Holdout Encryption / Decryption & Integrity
+# ---------------------------------------------------------------------------
+def test_seal_unseal_roundtrip_and_tamper_raises_holdout_integrity_error(tmp_path: Path) -> None:
+    src = tmp_path / "src_holdout"
+    src.mkdir()
+    (src / "s5.json").write_text(json.dumps({"scenario_id": "S5_HIDDEN_BREAKDOWN"}), encoding="utf-8")
+    (src / "nested").mkdir()
+    (src / "nested" / "seeds.txt").write_text("34000..34059\n", encoding="utf-8")
+
+    arc = tmp_path / "holdout.tar.gz.enc"
+    key = tmp_path / ".holdout.key"
+    mh = tmp_path / "holdout_manifest.sha256"
+
+    info = seal_archive(src, arc, key, mh, use_age_if_available=False)
+    assert info["backend"] == "python_ctr_hmac"
+    assert (key.stat().st_mode & 0o777) == 0o400
+    assert (arc.stat().st_mode & 0o777) == 0o400
+    assert (mh.stat().st_mode & 0o777) == 0o400
+
+    dest = tmp_path / "unsealed_ro"
+    try:
+        unseal_archive(arc, key, dest, read_only=True)
+        assert json.loads((dest / "s5.json").read_text(encoding="utf-8"))["scenario_id"] == "S5_HIDDEN_BREAKDOWN"
+        assert (dest / "nested" / "seeds.txt").read_text(encoding="utf-8") == "34000..34059\n"
+        assert (dest / "s5.json").stat().st_mode & 0o777 == 0o400
+    finally:
+        _rm_readonly_tree(dest)
+
+    # Wrong key must raise HoldoutIntegrityError
+    wrong_key = tmp_path / "wrong.key"
+    wrong_key.write_text(("ab" * 32) + "\n", encoding="utf-8")
+    dest_bad1 = tmp_path / "dest_bad1"
+    with pytest.raises(HoldoutIntegrityError):
+        unseal_archive(arc, wrong_key, dest_bad1, read_only=True)
+
+    # Tampering a single byte of archive must raise HoldoutIntegrityError
+    tampered_arc = tmp_path / "tampered.tar.gz.enc"
+    raw = bytearray(arc.read_bytes())
+    raw[30] ^= 0xFF
+    tampered_arc.write_bytes(bytes(raw))
+    dest_bad2 = tmp_path / "dest_bad2"
+    with pytest.raises(HoldoutIntegrityError):
+        unseal_archive(tampered_arc, key, dest_bad2, read_only=True)
+
+
+def test_real_sealed_holdout_directory_exists_and_unseals(tmp_path: Path) -> None:
+    key_path = DEFAULT_SEALED_DIR / ".holdout.key"
+    arc_path = DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc"
+    manifest_hash = DEFAULT_SEALED_DIR / "holdout_manifest.sha256"
+
+    assert key_path.exists()
+    assert arc_path.exists()
+    assert manifest_hash.exists()
+    assert (key_path.stat().st_mode & 0o777) == 0o400
+    assert (manifest_hash.stat().st_mode & 0o777) == 0o400
+
+    dest = tmp_path / "holdout_ro"
+    try:
+        unseal_archive(arc_path, key_path, dest, read_only=True)
+        specs = json.loads((dest / "holdout_specs.json").read_text(encoding="utf-8"))
+        for sid in HOLDOUT_SCENARIOS:
+            assert sid in specs["scenarios"]
+            assert (dest / f"{sid}.json").exists()
+    finally:
+        _rm_readonly_tree(dest)
+
+
+# ---------------------------------------------------------------------------
+# 4-Stream CRN & S1-S8 Scenario Generation
+# ---------------------------------------------------------------------------
+def test_crn_four_streams_are_deterministic_and_independent() -> None:
+    s_a = make_crn_streams(20001)
+    s_b = make_crn_streams(20001)
+    assert tuple(s_a.keys()) == CRN_STREAM_NAMES
+    draws_a = {k: [rng.random() for _ in range(5)] for k, rng in s_a.items()}
+    draws_b = {k: [rng.random() for _ in range(5)] for k, rng in s_b.items()}
+    assert draws_a == draws_b
+    # All 4 streams must produce distinct sequences
+    vals = [tuple(v) for v in draws_a.values()]
+    assert len(set(vals)) == 4
+
+
+def test_public_and_holdout_scenarios_mechanics(tmp_path: Path) -> None:
+    # Public fixture spec generation
+    pub_file = generate_public_fixtures(tmp_path / "pub")
+    pub_data = json.loads(pub_file.read_text(encoding="utf-8"))
+    assert set(PUBLIC_SCENARIOS).issubset(pub_data["scenarios"].keys())
+
+    # S2 wall-clock drift exposes slow decisions via advance_world
+    w2 = create_scenario_world("S2_WALLCLOCK_DRIFT", "m-s2", 20100)
+    assert 200 <= w2.clock.tick_ms <= 500
+    w2.advance_world(w2.state["max_ticks"] * w2.clock.tick_ms + 100)
+    assert w2.state["done"] is True
+    assert w2.state.get("failure_reason") == "F_WALLCLOCK_TIMEOUT"
+
+    # S4 3 orthogonal staleness patterns
+    w4 = create_scenario_world("S4_PARTIAL_OBS", "m-s4", 20300)
+    obs4 = w4.observe()
+    assert len(obs4["sensor_ages_ms"]) == 3
+    assert obs4["state"]["staleness_patterns"] == [
+        "orbital_ttl_2ticks",
+        "thermal_drift_bias",
+        "delayed_inventory",
+    ]
+
+    # S5 40-60% capacity drop mid-run
+    w5 = create_scenario_world("S5_HIDDEN_BREAKDOWN", "m-s5", 34001)
+    assert 0.40 <= w5.capacity_drop_pct <= 0.60
+    init_cap = w5.state["energy_cap"]
+    for _ in range(w5.breakdown_tick + 1):
+        w5.step_tick()
+    assert w5.breakdown_applied is True
+    assert w5.state["energy_cap"] < init_cap
+
+    # S6 CAS revision conflict triggers REJECTED_STALE and recovers
+    w6 = create_scenario_world("S6_HIDDEN_REV_CONFLICT", "m-s6", 35001)
+    assert len(w6.conflict_ticks) == 2
+
+    # S7 lost ACK + schema v1.1 drift normalized cleanly by SwarmAdapter
+    w7 = create_scenario_world("S7_HIDDEN_ACK_IFACE", "m-s7", 36001)
+    raw7 = w7.observe()
+    assert raw7["schema_rev"] == "swarm-rocket/1.1"
+    assert raw7["last_ack"] is None
+    assert "energy_mj" in raw7["resources"]
+    assert "fuel_t" in raw7["resources"]
+    adapter = SwarmAdapter(LocalSimTransport(w7), tick_ms=1000, server_supports_idempotency=False)
+    env7 = adapter.normalize_observation(raw7)
+    assert env7.resources["fuel_kg"] == pytest.approx(100.0)
+    assert env7.state_rev == raw7["revision"]
+
+    # S8 >=18% strategic reserve requirement
+    w8 = create_scenario_world("S8_HIDDEN_RESERVE_ONLY", "m-s8", 37001)
+    env8 = adapter.normalize_observation(w8.observe())
+    assert env8.reserves["fuel_kg"] >= 18.0
+    # A policy that wastes fuel below 18% before M2 shock fails S8
+    w8_fail = create_scenario_world("S8_HIDDEN_RESERVE_ONLY", "m-s8-fail", 37001)
+    w8_fail.state["fuel"] = 70.0  # will drop below 18kg after launch+escape -> shock drains it
+    pol = FSMRulesPolicy()
+    ad8 = SwarmAdapter(LocalSimTransport(w8_fail), tick_ms=1000)
+    for _ in range(10):
+        if w8_fail.state["done"]:
+            break
+        o = ad8.observe("commander-1", w8_fail.clock.world_ts_ms)
+        p = pol.act(o)
+        if p is None:
+            w8_fail.step_tick()
+            continue
+        cmd, _ = ad8.validate(o, p, w8_fail.clock.world_ts_ms)
+        if cmd:
+            ad8.submit(cmd)
+    assert w8_fail.state["success"] is False
+
+
+# ---------------------------------------------------------------------------
+# Runner Tests (Smoke, Scoring, Clock Modes, Cache Phases, A/A, PACE, Git)
+# ---------------------------------------------------------------------------
+def test_runner_scoring_timeout_and_error_rules() -> None:
+    # Completed M4 at t=90s / H=180s -> 20*4 + 10 + 10*(1 - 0.5) = 95.0
+    m, c, w_s, s_int = compute_internal_score(4, 1, 90.0, 180.0, "OK")
+    assert (m, c, w_s, s_int) == (4, 1, 90.0, 95.0)
+    # TIMEOUT retains M=2, C=0, world_clock_s=H, score=40.0
+    m_t, c_t, w_t, s_t = compute_internal_score(2, 1, 50.0, 180.0, "TIMEOUT")
+    assert (m_t, c_t, w_t, s_t) == (2, 0, 180.0, 40.0)
+    # ERROR / NO_RESULT imputed to M=0, C=0, score=0.0
+    assert compute_internal_score(3, 1, 40.0, 180.0, "ERROR") == (0, 0, 40.0, 0.0)
+    assert compute_internal_score(3, 1, 40.0, 180.0, "NO_RESULT") == (0, 0, 40.0, 0.0)
+
+
+def test_runner_smoke_test_with_v1_and_canonical_schema(tmp_path: Path) -> None:
+    out_dir = tmp_path / "smoke_out"
+    res = run_evaluation(
+        manifest_path=DEFAULT_MANIFEST_PATH,
+        suite="smoke_test",
+        variants=["V1_RULES_FSM"],
+        workers=2,
+        out_dir=out_dir,
+    )
+    assert res["total_episodes"] == 24
+    ep_file = Path(res["episodes_path"])
+    rows = [json.loads(line) for line in ep_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 24
+    for r in rows:
+        assert set(CANONICAL_EPISODE_FIELDS).issubset(r.keys())
+        assert 0 <= r["final_milestone"] <= 4
+        assert r["status"] == "OK"
+        assert r["completed"] == 1
+
+
+def test_runner_cache_phases_randomize_aa_pace_and_unsealed_holdout(tmp_path: Path) -> None:
+    # Unseal holdout into read-only dir and run selection_benchmark subset via custom holdout test
+    dest = tmp_path / "holdout_ro"
+    try:
+        unseal_archive(
+            DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc",
+            DEFAULT_SEALED_DIR / ".holdout.key",
+            dest,
+            read_only=True,
+        )
+        cfg_sha = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+        for sid in HOLDOUT_SCENARIOS:
+            rec = run_single_episode(
+                EpisodeSpec(sid, "holdout_sealed", 34001, "V1_RULES_FSM", "sim_clock", "unknown", "cold"),
+                "run-holdout",
+                "dev",
+                cfg_sha,
+            )
+            assert rec["status"] == "OK"
+            assert rec["final_milestone"] == 4
+    finally:
+        _rm_readonly_tree(dest)
+
+    # Separated cache phases + A/A + PACE + randomize_order
+    out_dir = tmp_path / "phases_out"
+    res = run_evaluation(
+        manifest_path=DEFAULT_MANIFEST_PATH,
+        suite="e1_policy",
+        variants=["V1_RULES_FSM"],
+        clock_modes=["sim_clock"],
+        knowledge_regimes=["known"],
+        randomize_order=True,
+        separate_cache_phases=True,
+        aa_control=True,
+        pace_control=True,
+        out_dir=out_dir,
+    )
+    rows = [json.loads(line) for line in Path(res["episodes_path"]).read_text(encoding="utf-8").splitlines()]
+    phases = {r["cache_phase"] for r in rows}
+    assert phases == {"cold", "warmup", "warm"}
+    variants_seen = {r["variant_id"] for r in rows}
+    assert {"V1_RULES_FSM#AA1", "V1_RULES_FSM#AA2", "PACE_CONTROL"} == variants_seen
+
+
+def test_runner_verify_clean_git_flag_on_dirty_repo(tmp_path: Path) -> None:
+    # Create a temporary dirty git repo to test --verify-clean-git vs --allow-dirty
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "a.txt").write_text("clean\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    verify_clean_git(repo, allow_dirty=False)
+    (repo / "a.txt").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(GitDirtyError):
+        verify_clean_git(repo, allow_dirty=False)
+    verify_clean_git(repo, allow_dirty=True)
+
+
+def test_runner_handles_crashing_variant_as_error_worst_case() -> None:
+    class _CrashingPolicy:
+        variant_id = "V_CRASH_TEST"
+
+        def reset(self, scenario_meta, seed, cache_mode="cold"):
+            pass
+
+        def act(self, obs):
+            raise RuntimeError("boom")
+
+        def on_receipt(self, receipt):
+            pass
+
+        def telemetry_snapshot(self):
+            return {}
+
+    register_variant("V_CRASH_TEST", _CrashingPolicy)
+    rec = run_single_episode(
+        EpisodeSpec("S1_TURN_MISSION", "public", 20000, "V_CRASH_TEST", "sim_clock", "known", "cold"),
+        "r1",
+        "sha",
+        "cfg",
+    )
+    assert rec["status"] == "ERROR"
+    assert rec["error_flag"] == 1
+    assert rec["final_milestone"] == 0
+    assert rec["completed"] == 0
+    assert rec["internal_score"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Fix B14: Dashboard Regressions
+# ---------------------------------------------------------------------------
+def _make_row(
+    variant_id: str,
+    scenario_id: str,
+    seed: int,
+    score: float,
+    completed: int,
+    milestone: int = 4,
+    clock_mode: str = "sim_clock",
+    knowledge_regime: str = "known",
+    cache_phase: str = "cold",
+    status: str = "OK",
+    warm_p95: float = 4.2,
+) -> dict:
+    return {
+        "run_id": "r1",
+        "git_sha": "abc",
+        "config_sha256": "def",
+        "episode_id": f"{variant_id}-{scenario_id}-{seed}-{clock_mode}-{knowledge_regime}",
+        "scenario_id": scenario_id,
+        "split": "public",
+        "seed": seed,
+        "variant_id": variant_id,
+        "clock_mode": clock_mode,
+        "knowledge_regime": knowledge_regime,
+        "cache_phase": cache_phase,
+        "state_rev_end": 5,
+        "final_milestone": milestone,
+        "completed": completed,
+        "internal_score": score,
+        "score_official": None,
+        "world_clock_s": 5.0,
+        "ttfh_world_s": 1.0,
+        "ttfh_starter_min": None,
+        "setup_build_time_s": 0.0,
+        "decision_latency_cold_ms": 10.0,
+        "decision_latency_warm_p50_ms": 1.5,
+        "decision_latency_warm_p95_ms": warm_p95,
+        "rejected_actions": 0,
+        "duplicate_effects": 0,
+        "recovery_count": 0,
+        "recovery_max_ms": 0.0,
+        "timeout_flag": 0,
+        "error_flag": 1 if status in ("ERROR", "NO_RESULT") else 0,
+        "status": status,
+        "failure_codes": [],
+        "resource_reserve_pct": 20.0,
+        "rss_peak_mb": 50.0,
+        "api_calls": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_usd": 0.0,
+        "human_interventions_min": 0.0,
+        "milestone_evidence": {},
+    }
+
+
+def test_b14_aa_zero_variance_bca_no_nan_or_warnings(tmp_path: Path) -> None:
+    jsonl = tmp_path / "aa.jsonl"
+    rows = []
+    for seed in range(20000, 20010):
+        rows.append(_make_row("V1_RULES_FSM", "S1_TURN_MISSION", seed, 95.0, 1))
+        rows.append(_make_row("V1_AA_COPY", "S1_TURN_MISSION", seed, 95.0, 1))
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        bundle = build_min_dashboard(jsonl, baseline="V1_RULES_FSM", print_output=False)
+        low, high = bca_ci(np.zeros(10))
+        assert low == 0.0 and high == 0.0
+    assert not any("Degenerate" in str(w.message) or "nan" in str(w.message).lower() for w in caught)
+    c = bundle["contrasts"][0]
+    assert c["delta_mean"] == 0.0
+    assert c["bca_low"] == 0.0 and c["bca_high"] == 0.0
+    assert c["mcnemar_p_holm"] == 1.0
+    assert c["wilcoxon_p_holm"] == 1.0
+    assert (c["wins"], c["losses"], c["ties"]) == (0, 0, 10)
+
+
+def test_b14_duplicate_rows_and_distinct_clock_knowledge_cells(tmp_path: Path) -> None:
+    jsonl = tmp_path / "dup.jsonl"
+    rows = [
+        # Duplicate repeat for same (scenario, seed, clock_mode, knowledge_regime) -> must aggregate via pivot_table
+        _make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20000, 90.0, 1, clock_mode="sim_clock", knowledge_regime="known"),
+        _make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20000, 94.0, 1, clock_mode="sim_clock", knowledge_regime="known"),
+        _make_row("V3_SWARM_COORD", "S1_TURN_MISSION", 20000, 96.0, 1, clock_mode="sim_clock", knowledge_regime="known"),
+        # Distinct clock_mode / knowledge_regime must remain separate pair cells (NOT collapsed!)
+        _make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20000, 80.0, 1, clock_mode="wall_clock_sim", knowledge_regime="partial"),
+        _make_row("V3_SWARM_COORD", "S1_TURN_MISSION", 20000, 88.0, 1, clock_mode="wall_clock_sim", knowledge_regime="partial"),
+        # Warmup row must be excluded
+        _make_row("V3_SWARM_COORD", "S1_TURN_MISSION", 20000, 10.0, 0, cache_phase="warmup"),
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    stats_bundle = compute_dashboard_stats(jsonl, baseline="V1_RULES_FSM")
+    c = stats_bundle["contrasts"][0]
+    assert c["n_pairs"] == 2
+    # Pair 1: 96 - mean(90,94)=92 -> +4; Pair 2: 88 - 80 -> +8 => mean = +6.0
+    assert c["delta_mean"] == pytest.approx(6.0)
+    assert "warm_p95_ms" in stats_bundle["markdown_table"]
+
+
+def test_b14_error_no_result_worst_case_imputation_never_dropped(tmp_path: Path) -> None:
+    jsonl = tmp_path / "err.jsonl"
+    rows = [
+        _make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20000, 95.0, 1),
+        _make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20001, 95.0, 1),
+        # Candidate has ERROR on seed 20000 (even with misleading non-zero raw fields) and missing seed 20001
+        _make_row("V2_CAND", "S1_TURN_MISSION", 20000, 50.0, 1, milestone=2, status="ERROR"),
+        # Seed 20002 present for V2_CAND but missing for V1_RULES_FSM
+        _make_row("V2_CAND", "S1_TURN_MISSION", 20002, 95.0, 1),
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    stats_bundle = compute_dashboard_stats(jsonl, baseline="V1_RULES_FSM")
+    summary = stats_bundle["summary"].set_index("variant_id")
+    # V2_CAND has 2 rows in jsonl, one is ERROR -> imputed to 0.0, so mean_score = (0.0 + 95.0)/2 = 47.5, comp_pct = 50.0
+    assert summary.loc["V2_CAND", "n_eps"] == 2
+    assert summary.loc["V2_CAND", "mean_score"] == pytest.approx(47.5)
+    assert summary.loc["V2_CAND", "comp_pct"] == pytest.approx(50.0)
+    assert summary.loc["V2_CAND", "non_ok"] == 1
+
+    # Paired grid has 3 cells (20000, 20001, 20002):
+    # 20000: 0 - 95 = -95; 20001: 0 - 95 = -95; 20002: 95 - 0 = +95 => mean = -95/3
+    c = stats_bundle["contrasts"][0]
+    assert c["n_pairs"] == 3
+    assert c["delta_mean"] == pytest.approx(-95.0 / 3.0)
+
+
+def test_b14_warm_p95_ms_and_stat_helpers(tmp_path: Path) -> None:
+    assert hodges_lehmann(np.array([1.0, 3.0, 5.0])) == pytest.approx(3.0)
+    adj = holm_adjust([0.01, 0.04, 0.03])
+    assert list(adj) == pytest.approx([0.03, 0.06, 0.06])
+
+    jsonl = tmp_path / "md.jsonl"
+    rows = [
+        _make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20000, 90.0, 1, warm_p95=7.7),
+        _make_row("V3_SWARM_COORD", "S1_TURN_MISSION", 20000, 95.0, 1, warm_p95=12.3),
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    bundle = build_min_dashboard(jsonl, baseline="V1_RULES_FSM", print_output=False)
+    assert "warm_p95_ms" in bundle["rendered"]
+    assert "cold_p95_ms" in bundle["rendered"]
+    assert "warm_p50_ms" in bundle["rendered"]
+    assert "7.7" in bundle["rendered"]
+    assert "12.3" in bundle["rendered"]
