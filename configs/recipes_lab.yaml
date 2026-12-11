@@ -1,0 +1,423 @@
+schema_version: "1.0"
+units:
+  canonical:
+    length: "m"
+    energy: "kJ"
+    mass: "kg"
+    time_int: "ms"
+    time_float: "s"
+  si_scales:
+    energy_unit_to_kj: 3600.0
+    fuel_unit_to_kg: 1.0
+    altitude_km_to_m: 1000.0
+    tick_ms_default: 1000
+
+domains:
+  mission:
+    milestones:
+      0: "M0_PAD"
+      1: "M1_PRELAUNCH_CHECK"
+      3: "M3_LEO"
+      4: "M4_ESCAPE"
+      5: "M5_SAFE_RETURN"
+      6: "M6_INDUSTRY_SEED"
+    recipes:
+      NOOP:
+        asset: null
+        req_status: null
+        duration: 1
+        inputs: {}
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      PRE_LAUNCH_CHECK:
+        asset: "vehicle"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 1 }
+        si_inputs: { energy_kj: 3600.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 0
+        milestone_to: 1
+        allow_reserve_dip: false
+        refreshes_asset: null
+      SYNTH_FUEL:
+        asset: "pad_isru"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2 }
+        si_inputs: { energy_kj: 7200.0 }
+        outputs: { fuel: 4 }
+        si_outputs: { fuel_kg: 4.0 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 1
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      CHARGE_SOLAR:
+        asset: "solar"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: {}
+        si_inputs: {}
+        outputs: { energy: 3 }
+        si_outputs: { energy_kj: 10800.0 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      FAST_LAUNCH:
+        asset: "thruster"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { fuel: 7, energy: 1 }
+        si_inputs: { fuel_kg: 7.0, energy_kj: 3600.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 1
+        milestone_to: 3
+        allow_reserve_dip: false
+        refreshes_asset: null
+      ECO_LAUNCH:
+        asset: "thruster"
+        req_status: "ACTIVE"
+        duration: 2
+        inputs: { fuel: 4, energy: 2 }
+        si_inputs: { fuel_kg: 4.0, energy_kj: 7200.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 1
+        milestone_to: 3
+        allow_reserve_dip: false
+        refreshes_asset: null
+      DIRECT_ESCAPE:
+        asset: "thruster"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { fuel: 4, energy: 2 }
+        si_inputs: { fuel_kg: 4.0, energy_kj: 7200.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 3
+        milestone_to: 4
+        allow_reserve_dip: false
+        refreshes_asset: null
+      GRAVITY_ASSIST_ESCAPE:
+        asset: "vehicle"
+        req_status: "ACTIVE"
+        duration: 2
+        inputs: { fuel: 2, energy: 2 }
+        si_inputs: { fuel_kg: 2.0, energy_kj: 7200.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 3
+        milestone_to: 4
+        allow_reserve_dip: false
+        refreshes_asset: null
+      REPAIR_THRUSTER:
+        asset: "thruster"
+        req_status: "DAMAGED"
+        duration: 1
+        inputs: { energy: 2 }
+        si_inputs: { energy_kj: 7200.0 }
+        outputs: {}
+        sets_asset: ["thruster", "ACTIVE"]
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: "thruster"
+      SAFE_RETURN_BURN:
+        asset: "vehicle"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { fuel: 3, energy: 2 }
+        si_inputs: { fuel_kg: 3.0, energy_kj: 7200.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 4
+        milestone_to: 5
+        allow_reserve_dip: false
+        refreshes_asset: null
+      DEPLOY_SEED:
+        asset: "vehicle"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2 }
+        si_inputs: { energy_kj: 7200.0 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: 5
+        milestone_to: 6
+        allow_reserve_dip: false
+        refreshes_asset: null
+
+  industry:
+    recipes:
+      NOOP:
+        asset: null
+        req_status: null
+        duration: 1
+        inputs: {}
+        outputs: {}
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      EXTRACT_ORE:
+        asset: "extractor"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2 }
+        si_inputs: { energy_kj: 7200.0 }
+        outputs: { ore: 3 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      REFINE_METAL:
+        asset: "refinery"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2, ore: 2 }
+        si_inputs: { energy_kj: 7200.0, ore: 2 }
+        outputs: { metal: 2 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      FAB_PARTS:
+        asset: "fabricator"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2, metal: 2 }
+        si_inputs: { energy_kj: 7200.0, metal: 2 }
+        outputs: { parts: 2 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      BUILD_ASSEMBLER:
+        asset: "assembler"
+        req_status: "OFFLINE"
+        duration: 1
+        inputs: { energy: 2, metal: 2 }
+        si_inputs: { energy_kj: 7200.0, metal: 2 }
+        outputs: {}
+        sets_asset: ["assembler", "ACTIVE"]
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      ASSEMBLE_BATCH:
+        asset: "assembler"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2, parts: 1 }
+        si_inputs: { energy_kj: 7200.0, parts: 1 }
+        outputs: { batches: 3 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      BUILD_SOLAR:
+        asset: "fabricator"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2, parts: 1 }
+        si_inputs: { energy_kj: 7200.0, parts: 1 }
+        outputs: {}
+        sets_asset: null
+        solar_delta: 1
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      REPAIR_MAIN:
+        asset: "main_shop"
+        req_status: "DAMAGED"
+        duration: 1
+        inputs: { energy: 2, parts: 1 }
+        si_inputs: { energy_kj: 7200.0, parts: 1 }
+        outputs: {}
+        sets_asset: ["main_shop", "ACTIVE"]
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: "main_shop"
+      PRODUCE_MAIN:
+        asset: "main_shop"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 2, metal: 2 }
+        si_inputs: { energy_kj: 7200.0, metal: 2 }
+        outputs: { batches: 3 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      PRODUCE_AUX:
+        asset: "aux_unit"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 3, metal: 1 }
+        si_inputs: { energy_kj: 10800.0, metal: 1 }
+        outputs: { batches: 1 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      PRODUCE_MAIN_2:
+        asset: "main_shop_2"
+        req_status: "ACTIVE"
+        duration: 1
+        inputs: { energy: 3, metal: 3 }
+        si_inputs: { energy_kj: 10800.0, metal: 3 }
+        outputs: { batches: 5 }
+        sets_asset: null
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: null
+      REPAIR_MAIN_2:
+        asset: "main_shop_2"
+        req_status: "DAMAGED"
+        duration: 1
+        inputs: { energy: 3, parts: 1 }
+        si_inputs: { energy_kj: 10800.0, parts: 1 }
+        outputs: {}
+        sets_asset: ["main_shop_2", "ACTIVE"]
+        solar_delta: 0
+        milestone_from: null
+        milestone_to: null
+        allow_reserve_dip: false
+        refreshes_asset: "main_shop_2"
+
+sim_scenarios:
+  ScenarioA:
+    tick_ms: 1000
+    max_ticks: 12
+    milestones: ["LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN", "INDUSTRY_ONLINE"]
+    actions:
+      build_vehicle:
+        asset: "swarm-hq"
+        req_status: "IDLE"
+        inputs: {}
+        outputs: { vehicle_ready: 1 }
+      launch:
+        asset: "swarm-hq"
+        req_status: "IDLE"
+        inputs: { fuel_kg: "seed_randomized_35_45" }
+        outputs: { milestone: "LAUNCH" }
+      burn_escape:
+        asset: "swarm-hq"
+        req_status: "IDLE"
+        inputs: { fuel_kg: "seed_randomized_25_35" }
+        outputs: { milestone: "ORBITAL_ESCAPE" }
+      reenter_and_land:
+        asset: "swarm-hq"
+        req_status: "IDLE"
+        inputs: { fuel_kg: "seed_randomized_10_15" }
+        outputs: { milestone: "SAFE_RETURN" }
+      establish_outpost:
+        asset: "swarm-hq"
+        req_status: "IDLE"
+        inputs: {}
+        outputs: { milestone: "INDUSTRY_ONLINE", energy_kj: 36000.0 }
+      wait:
+        asset: "swarm-hq"
+        req_status: "IDLE"
+        inputs: {}
+        outputs: {}
+
+  ScenarioB:
+    variants:
+      B1:
+        tick_ms: 1000
+        max_ticks: 15
+        max_obs_age_ms: 2000
+      B2:
+        tick_ms: 200
+        max_ticks: 60
+        max_obs_age_ms: 600
+    actions:
+      lock_pad:
+        asset: "ground-station-1"
+        req_status: "IDLE"
+        inputs: {}
+        outputs: { pad_locked: 1 }
+      ignite_stage:
+        asset: "rocket-1"
+        req_status: "IDLE"
+        inputs: { fuel_kg: 40.0 }
+        outputs: { milestone: "LAUNCH" }
+      burn_escape:
+        asset: "rocket-1"
+        req_status: "IDLE"
+        inputs: { fuel_kg: 30.0 }
+        outputs: { milestone: "ORBITAL_ESCAPE" }
+
+  ScenarioC:
+    tick_ms: 1000
+    max_ticks: 25
+    sustained_target: 5
+    energy_cap_units: 20
+    energy_cap_kj: 72000.0
+    actions:
+      mine_ore:
+        asset: "miner-1"
+        req_status: "IDLE"
+        inputs: { energy: 2, energy_kj: 7200.0 }
+        outputs: { ore: 3 }
+      refine_ore:
+        asset: "refinery-1"
+        req_status: "IDLE"
+        inputs: { energy: 3, energy_kj: 10800.0, ore: 2 }
+        outputs: { refined: 2 }
+      fabricate_part:
+        asset: "fab-1"
+        req_status: "IDLE"
+        inputs: { energy: 3, energy_kj: 10800.0, refined: 1 }
+        outputs: { parts: 1 }
+      expand_solar:
+        asset: "fab-1"
+        req_status: "IDLE"
+        inputs: { energy: 4, energy_kj: 14400.0, parts: 2 }
+        outputs: { solar_arrays: 1 }
+      repair_asset:
+        asset: "*"
+        req_status: "FAULTED"
+        inputs: { energy: 2, energy_kj: 7200.0, parts: 1 }
+        outputs: { availability: "IDLE" }

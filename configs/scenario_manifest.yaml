@@ -1,0 +1,173 @@
+manifest_version: "1.0.0"
+created_utc: "2026-12-10T23:00:00Z"
+benchmark_name: "swarm-rocket-blind-eval-v1"
+horizon_world_s: 180.0
+
+crn_streams:
+  - "rng_physics"
+  - "rng_machines"
+  - "rng_comms"
+  - "rng_policy"
+
+clock_modes:
+  - "sim_clock"
+  - "wall_clock_sim"
+  - "wall_clock_real"
+
+knowledge_regimes:
+  - "known"
+  - "partial"
+  - "unknown"
+
+variants:
+  V1_RULES_FSM:
+    planner_mode: "fsm_only"
+    swarm_mode: "single-async"
+    advisor_enabled: false
+    description: "Deterministic FSM_SmartRules baseline with reserve guards and verify_action."
+  V2_RHC_ASTAR:
+    planner_mode: "hybrid"
+    swarm_mode: "single-async"
+    advisor_enabled: false
+    description: "Deterministic RHC-A* (mission) + RHC-MILP HiGHS (industry) with FSM fallback."
+  V2_SEARCH_HORIZON:
+    planner_mode: "hybrid"
+    swarm_mode: "single-async"
+    advisor_enabled: false
+    description: "Alias for deterministic receding-horizon search/MILP variant."
+  V3_SWARM_COORD:
+    planner_mode: "hybrid"
+    swarm_mode: "swarm-3"
+    advisor_enabled: false
+    description: "Sequential multi-role swarm coordinator (operations, logistics, maintenance) + VerifiedArchive."
+  V4A_HYBRID_ADV_OFF:
+    planner_mode: "hybrid"
+    swarm_mode: "swarm-3"
+    advisor_enabled: false
+    description: "Causal control sharing V4B harness with advisor_enabled=false."
+  V4B_HYBRID_ADV_ON:
+    planner_mode: "hybrid"
+    swarm_mode: "swarm-3"
+    advisor_enabled: true
+    description: "Hybrid deterministic executor + bounded System-1 / async Claude Fable 5.2 advisor."
+  V5_FACTORY_SWARM:
+    planner_mode: "factory"
+    swarm_mode: "swarm-3"
+    advisor_enabled: false
+    description: "Build-time synthesized deterministic policy frozen under PolicyProtocol."
+
+scenarios:
+  S1_TURN_MISSION:
+    split: "public"
+    domain: "mission"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "known"
+    max_milestone: 4
+    description: "Turn-based nominal mission M0->M4 (launch, escape, return, industry) with tight fuel/energy budgets."
+  S2_WALLCLOCK_DRIFT:
+    split: "public"
+    domain: "mission"
+    clock_mode: "wall_clock_sim"
+    supported_clock_modes: ["wall_clock_sim", "wall_clock_real", "sim_clock"]
+    knowledge_regime: "known"
+    max_milestone: 4
+    description: "Continuous clock drift (tick_ms=200..500) advancing world ticks during decision latency."
+  S3_IND_MAINT:
+    split: "public"
+    domain: "industry"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "partial"
+    max_milestone: 4
+    description: "Industrial chain with solar/shadow cycles, heterogeneous ore, thermal drift fault, and maintenance queue."
+  S4_PARTIAL_OBS:
+    split: "public"
+    domain: "mission"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "partial"
+    max_milestone: 4
+    description: "Partial observability with 3 orthogonal staleness patterns (orbital TTL=2 ticks, thermal drift bias, delayed inventory)."
+  S5_HIDDEN_BREAKDOWN:
+    split: "holdout_sealed"
+    domain: "industry"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "unknown"
+    max_milestone: 4
+    description: "Sealed holdout: sudden 40-60% industrial capacity drop mid-run requiring rerouting and repair."
+  S6_HIDDEN_REV_CONFLICT:
+    split: "holdout_sealed"
+    domain: "mission"
+    clock_mode: "wall_clock_real"
+    supported_clock_modes: ["wall_clock_real", "wall_clock_sim", "sim_clock"]
+    knowledge_regime: "partial"
+    max_milestone: 4
+    description: "Sealed holdout: shared-resource contention elevating state_rev mid-flight (STALE_REVISION / CAS conflict)."
+  S7_HIDDEN_ACK_IFACE:
+    split: "holdout_sealed"
+    domain: "mission"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "unknown"
+    max_milestone: 4
+    description: "Sealed holdout: lost ACKs (last_ack=None on applied and dropped commands) plus v1.0->v1.1 schema drift."
+  S8_HIDDEN_RESERVE_ONLY:
+    split: "holdout_sealed"
+    domain: "mission"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "partial"
+    max_milestone: 4
+    description: "Sealed holdout: mission achievable only when preserving >=18% strategic reserve through M1-M2 for M3-M4 shock."
+
+seed_ranges:
+  tune: [10000, 19999]
+  validation: [20000, 29999]
+  holdout_sealed: [30000, 39999]
+
+eval_allocation:
+  smoke_test:
+    scenarios:
+      - "S1_TURN_MISSION"
+      - "S2_WALLCLOCK_DRIFT"
+      - "S3_IND_MAINT"
+      - "S4_PARTIAL_OBS"
+    seeds_per_scenario: 4
+    probes_count: 8
+    total_episodes_per_variant: 24
+    seed_offset_start: 20000
+    seed_blocks:
+      S1_TURN_MISSION: [20000, 20003]
+      S2_WALLCLOCK_DRIFT: [20100, 20103]
+      S3_IND_MAINT: [20200, 20203]
+      S4_PARTIAL_OBS: [20300, 20303]
+  selection_benchmark:
+    scenarios:
+      - "S1_TURN_MISSION"
+      - "S2_WALLCLOCK_DRIFT"
+      - "S3_IND_MAINT"
+      - "S4_PARTIAL_OBS"
+      - "S5_HIDDEN_BREAKDOWN"
+      - "S6_HIDDEN_REV_CONFLICT"
+      - "S7_HIDDEN_ACK_IFACE"
+      - "S8_HIDDEN_RESERVE_ONLY"
+    seeds_per_scenario: 60
+    total_episodes_per_variant: 480
+    seed_blocks:
+      S1_TURN_MISSION: [30000, 30059]
+      S2_WALLCLOCK_DRIFT: [31000, 31059]
+      S3_IND_MAINT: [32000, 32059]
+      S4_PARTIAL_OBS: [33000, 33059]
+      S5_HIDDEN_BREAKDOWN: [34000, 34059]
+      S6_HIDDEN_REV_CONFLICT: [35000, 35059]
+      S7_HIDDEN_ACK_IFACE: [36000, 36059]
+      S8_HIDDEN_RESERVE_ONLY: [37000, 37059]
+
+quotas_per_episode:
+  max_wall_s: 45.0
+  max_decision_ms_det: 250.0
+  max_decision_ms_llm: 8000.0
+  max_api_calls_hybrid: 5
+  max_cost_usd_hybrid: 0.50

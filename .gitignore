@@ -1,0 +1,20 @@
+# Secrets & local env
+.env*
+
+# Run artifacts & logs
+runs/
+*.sqlite*
+*.key
+artifacts/*.tmp
+
+# Python environments & caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.pyd
+dist/
+build/
+*.egg-info/
+.DS_Store
