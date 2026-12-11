@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # Pre-Event Go-Ready Benchmark & Cold-Repeatability Suite (MEGAPLAN §B, §C, §E)
-# - Runs E1, E2, E3 (+ FX-01..FX-11 calibration), E5 (+ N=480 CRN selection_benchmark),
-#   2x consecutive cold repeatability runs, <10s rollback drill, blacklist & rhi_sim checks.
-# - Heavy JSONL outputs stay in gitignored runs/go_ready/; summary artifacts go to artifacts/.
+# - Phase 1 runs ALL swarm_eval.runner suites (E1, E2, E3, E5, N=480 selection_benchmark)
+#   writing ONLY to gitignored runs/go_ready/ so --verify-clean-git stays 100% clean.
+# - Phase 2 runs 2x consecutive cold repeatability runs, <10s rollback drill, and isolation checks.
+# - Phase 3 generates artifacts/{e1_scoreboard.md,e2_scoreboard.md,e3_scoreboard.md,
+#   e3_calibration.json,e5_scoreboard.md,GO_READY_REPORT.md,RESULTS.sha256}.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -40,7 +42,7 @@ COLD_2="/tmp/cold_run_2"
 trap 'chmod -R u+w /tmp/holdout_go_ready /tmp/cold_run_1 /tmp/cold_run_2 2>/dev/null || true; rm -rf /tmp/holdout_go_ready /tmp/cold_run_1 /tmp/cold_run_2' EXIT INT TERM
 
 cd "$REPO_DIR"
-mkdir -p "$REPO_DIR/artifacts" "$REPO_DIR/runs/go_ready"
+mkdir -p "$REPO_DIR/runs/go_ready"
 
 CLEAN_FLAG="--allow-dirty"
 if [[ "$STRICT" -eq 1 ]]; then
@@ -57,7 +59,7 @@ export ASYNC_FABLE="${ASYNC_FABLE:-false}"
 export DURABLE_API_ENABLED="${DURABLE_API_ENABLED:-false}"
 
 # ---------------------------------------------------------------------------
-# 0. Pre-clean & Unseal Holdout into /tmp/holdout_go_ready (read-only)
+# Phase 0: Pre-clean & Unseal Holdout into /tmp/holdout_go_ready (read-only)
 # ---------------------------------------------------------------------------
 chmod -R u+w "$HOLDOUT_RO" "$COLD_1" "$COLD_2" 2>/dev/null || true
 rm -rf "$HOLDOUT_RO" "$COLD_1" "$COLD_2"
@@ -84,9 +86,9 @@ print(f"UNSEALED_OK:{dest}")
 PY
 
 # ---------------------------------------------------------------------------
-# 1. E1 Policy Benchmark + ResidentMILPDaemon RSS & 5/5 Determinism
+# Phase 1: Run ALL swarm_eval.runner Suites (Outputs ONLY in runs/go_ready/)
 # ---------------------------------------------------------------------------
-echo "[go_ready] [1/5] Running E1 Policy Benchmark..."
+echo "[go_ready] [1/5] Running E1 Policy Benchmark (runs/go_ready/e1)..."
 mkdir -p "$REPO_DIR/runs/go_ready/e1"
 uv run python -m swarm_eval.runner \
   --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
@@ -101,64 +103,8 @@ uv run python -m swarm_eval.runner \
   "$CLEAN_FLAG" \
   --out "$REPO_DIR/runs/go_ready/e1"
 
-uv run python -m swarm_eval.dashboard_min \
-  "$REPO_DIR/runs/go_ready/e1/episodes.jsonl" V1_RULES_FSM \
-  > "$REPO_DIR/artifacts/e1_scoreboard.md"
-
 E1_MILP_LOG="$REPO_DIR/runs/go_ready/e1/milp_bench.json"
-if [[ -x /usr/bin/time ]]; then
-  /usr/bin/time -v -o "$REPO_DIR/runs/go_ready/e1/milp_time_v.txt" \
-    uv run python - "$E1_MILP_LOG" <<'PY'
-import json, resource, sys
-from pathlib import Path
-from swarm_rocket.planner_industry_milp import ResidentMILPDaemon
-from swarm_rocket.verify_action import Budget, Goal, Snapshot, load_recipes_yaml
-
-recipes = load_recipes_yaml("configs/recipes_lab.yaml")["industry"]
-snap = Snapshot(
-    tick=0, state_rev=1, model_rev=1, domain="industry", milestone_idx=0,
-    resources=(("batches", 0), ("energy", 9), ("metal", 2), ("ore", 4), ("parts", 1)),
-    reserves=(("energy", 1), ("parts", 0)),
-    assets=(
-        ("assembler", "ACTIVE"), ("aux_unit", "ACTIVE"), ("extractor", "ACTIVE"),
-        ("fabricator", "ACTIVE"), ("main_shop", "ACTIVE"), ("main_shop_2", "DAMAGED"), ("refinery", "ACTIVE"),
-    ),
-    capacities=(
-        ("assembler", 1), ("aux_unit", 1), ("extractor", 1),
-        ("fabricator", 1), ("main_shop", 1), ("main_shop_2", 1), ("refinery", 1),
-    ),
-    queues=(), obs_ages=(), solar_gen=2, battery_cap=12, horizon_deadline=8,
-)
-goal = Goal(target_milestone=4, target_batches=3, deadline_tick=8)
-budget = Budget(time_budget_ms=50.0, horizon_cap=6)
-
-daemon = ResidentMILPDaemon(backend="highspy", time_limit_ms=50.0, horizon_cap=6, tick_ms=100)
-warmup_ms = daemon.warmup()
-runs = []
-for _ in range(5):
-    res = daemon.solve(snap, goal, recipes, budget)
-    runs.append({
-        "status": res.status,
-        "first_action": res.first_action,
-        "proposed_plan": list(res.proposed_plan),
-        "estimated_cost": list(res.estimated_cost) if res.estimated_cost else None,
-    })
-
-deterministic_5_of_5 = all(r == runs[0] for r in runs)
-assert deterministic_5_of_5, f"MILP 5/5 determinism failed: {runs}"
-rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2)
-out = {
-    "active_backend": daemon.active_backend,
-    "warmup_ms": round(warmup_ms, 3),
-    "warm_p95_ms": round(daemon.warm_p95_ms(), 3),
-    "deterministic_5_of_5": deterministic_5_of_5,
-    "peak_rss_mb": rss_mb,
-    "sample_run": runs[0],
-}
-Path(sys.argv[1]).write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
-print(json.dumps(out))
-PY
-else
+_run_milp_bench() {
   uv run python - "$E1_MILP_LOG" <<'PY'
 import json, resource, sys
 from pathlib import Path
@@ -209,27 +155,15 @@ out = {
 Path(sys.argv[1]).write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(out))
 PY
+}
+
+if [[ -x /usr/bin/time ]]; then
+  /usr/bin/time -v -o "$REPO_DIR/runs/go_ready/e1/milp_time_v.txt" _run_milp_bench || _run_milp_bench
+else
+  _run_milp_bench
 fi
 
-uv run python - "$REPO_DIR/artifacts/e1_scoreboard.md" "$E1_MILP_LOG" <<'PY'
-import json, sys
-from pathlib import Path
-sb_path, milp_path = Path(sys.argv[1]), Path(sys.argv[2])
-m = json.loads(milp_path.read_text(encoding="utf-8"))
-extra = (
-    "\n\n### ResidentMILPDaemon (`highspy==1.16.1`) RSS & 5/5 Determinism\n"
-    f"- `active_backend`: `{m['active_backend']}`\n"
-    f"- `warmup_ms`: `{m['warmup_ms']}` ms · `warm_p95_ms`: `{m['warm_p95_ms']}` ms\n"
-    f"- `deterministic_5_of_5`: `{m['deterministic_5_of_5']}` (`first_action={m['sample_run']['first_action']}`)\n"
-    f"- `peak_rss_mb`: `{m['peak_rss_mb']}` MiB\n"
-)
-sb_path.write_text(sb_path.read_text(encoding="utf-8").rstrip() + extra, encoding="utf-8")
-PY
-
-# ---------------------------------------------------------------------------
-# 2. E2 Topology Benchmark
-# ---------------------------------------------------------------------------
-echo "[go_ready] [2/5] Running E2 Topology Benchmark..."
+echo "[go_ready] [2/5] Running E2 Topology Benchmark (runs/go_ready/e2)..."
 mkdir -p "$REPO_DIR/runs/go_ready/e2"
 uv run python -m swarm_eval.runner \
   --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
@@ -241,14 +175,7 @@ uv run python -m swarm_eval.runner \
   "$CLEAN_FLAG" \
   --out "$REPO_DIR/runs/go_ready/e2"
 
-uv run python -m swarm_eval.dashboard_min \
-  "$REPO_DIR/runs/go_ready/e2/episodes.jsonl" V1_RULES_FSM \
-  > "$REPO_DIR/artifacts/e2_scoreboard.md"
-
-# ---------------------------------------------------------------------------
-# 3. E3 Advisor Benchmark & Offline Calibration (FX-01..FX-11)
-# ---------------------------------------------------------------------------
-echo "[go_ready] [3/5] Running E3 Advisor Benchmark & Offline Calibration..."
+echo "[go_ready] [3/5] Running E3 Advisor Benchmark & Offline Calibration (runs/go_ready/e3)..."
 mkdir -p "$REPO_DIR/runs/go_ready/e3"
 uv run python -m swarm_eval.runner \
   --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
@@ -260,11 +187,8 @@ uv run python -m swarm_eval.runner \
   "$CLEAN_FLAG" \
   --out "$REPO_DIR/runs/go_ready/e3"
 
-uv run python -m swarm_eval.dashboard_min \
-  "$REPO_DIR/runs/go_ready/e3/episodes.jsonl" V4A_HYBRID_ADV_OFF \
-  > "$REPO_DIR/artifacts/e3_scoreboard.md"
-
-uv run python - "$REPO_DIR/artifacts/e3_calibration.json" <<'PY'
+E3_CAL_TMP="$REPO_DIR/runs/go_ready/e3/e3_calibration.json"
+uv run python - "$E3_CAL_TMP" <<'PY'
 import asyncio, json, os, sys
 from pathlib import Path
 from swarm_rocket.advisor import (
@@ -304,7 +228,6 @@ async def _eval_all():
         probs.append(top_p)
         labels.append(1 if correct else 0)
         scores.append(top_p)
-        # Negative calibration samples from rejected/non-top choices
         for opt, p in (res.probabilities or {}).items():
             if opt not in fx["accept_set"]:
                 probs.append(float(p))
@@ -312,7 +235,6 @@ async def _eval_all():
                 scores.append(float(p))
         per_fixture[fid] = {"ok": ok, "reason": reason, "choice": res.choice, "correct": correct, "top_prob": top_p}
 
-    # FX-08 & FX-09 plan verification (Fix B11)
     for fid in ("FX-08", "FX-09"):
         fx = fixtures[fid]
         obs = fixture_to_observation(fx)
@@ -321,11 +243,10 @@ async def _eval_all():
         res_v = await d_valid.advise(obs, obs.deadline_ms)
         res_b = await d_broken.advise(obs, obs.deadline_ms)
         ok_v, r_v = validate_against_executor(res_v, obs, require_goal=True)
-        ok_b, r_b = validate_against_executor(res_b, obs, require_goal=True)
+        ok_b, _r_b = validate_against_executor(res_b, obs, require_goal=True)
         passed += int(ok_v and not ok_b and res_b.first_failed_step == 0)
         per_fixture[fid] = {"valid_ok": ok_v, "valid_reason": r_v, "broken_rejected": (not ok_b), "broken_first_failed_step": res_b.first_failed_step}
 
-    # FX-10 live re-observation + MIN_ADMIT_MS (Fix B12)
     fx10 = fixtures["FX-10"]
     obs10 = fixture_to_observation(fx10)
     live_obs10 = fixture_to_observation({**fx10, "revision": obs10.revision + 1, "state": {**fx10["state"], "pad_a_clear": False}})
@@ -334,17 +255,14 @@ async def _eval_all():
     passed += int(fx10_ok)
     per_fixture["FX-10"] = {"selected": out10["selected"], "local_val_ms": round(out10["local_val_ms"], 3), "ok": fx10_ok}
 
-    # FX-11 fallback check
     fx11 = fixtures["FX-11"]
     obs11 = fixture_to_observation(fx11)
     fb11 = local_rule_fallback(obs11)
     passed += int(fb11.ok)
     per_fixture["FX-11"] = {"ok": fb11.ok, "choice": fb11.choice}
 
-    # 6-permutation FX-04A/B check
     perm_report = await eval_permutations_fx04(double, fixture_to_observation(fixtures["FX-04A"]), fixture_to_observation(fixtures["FX-04B"]))
 
-    # Claude 5.x 2026-10-21 payload validation check
     payload_sonnet = build_claude5_payload(model_id="claude-sonnet-5-5", messages=[{"role": "user", "content": "status"}])
     payload_fable = build_claude5_payload(model_id="claude-fable-5-2", messages=[{"role": "user", "content": "diagnose"}], effort="medium")
     validate_claude5_payload(payload_sonnet)
@@ -377,10 +295,7 @@ Path(sys.argv[1]).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n"
 print(json.dumps({k: v for k, v in report.items() if k != "per_fixture"}))
 PY
 
-# ---------------------------------------------------------------------------
-# 4. E5 Holdout Ensemble Benchmark (+ N=480 CRN Selection Benchmark)
-# ---------------------------------------------------------------------------
-echo "[go_ready] [4/5] Running E5 Holdout Ensemble Benchmark..."
+echo "[go_ready] [4/5] Running E5 Holdout Ensemble & N=480 CRN Selection Benchmarks..."
 mkdir -p "$REPO_DIR/runs/go_ready/e5" "$REPO_DIR/runs/go_ready/e5_n480"
 uv run python -m swarm_eval.runner \
   --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
@@ -393,11 +308,6 @@ uv run python -m swarm_eval.runner \
   "$CLEAN_FLAG" \
   --out "$REPO_DIR/runs/go_ready/e5"
 
-uv run python -m swarm_eval.dashboard_min \
-  "$REPO_DIR/runs/go_ready/e5/episodes.jsonl" "V1_RULES_FSM#AA1" \
-  > "$REPO_DIR/artifacts/e5_scoreboard.md"
-
-echo "[go_ready] Running N=480 CRN selection_benchmark across S1-S8..."
 uv run python -m swarm_eval.runner \
   --manifest "$REPO_DIR/configs/scenario_manifest.yaml" \
   --suite selection_benchmark \
@@ -409,12 +319,8 @@ uv run python -m swarm_eval.runner \
   "$CLEAN_FLAG" \
   --out "$REPO_DIR/runs/go_ready/e5_n480"
 
-uv run python -m swarm_eval.dashboard_min \
-  "$REPO_DIR/runs/go_ready/e5_n480/episodes.jsonl" "V1_RULES_FSM#AA1" \
-  > "$REPO_DIR/runs/go_ready/e5_n480/scoreboard.md"
-
 # ---------------------------------------------------------------------------
-# 5. 2x Cold Repeatability, <10s Rollback, Blacklist/Isolation, Report & SHA256
+# Phase 2: 2x Cold Repeatability, <10s Rollback & Blacklist/Isolation Checks
 # ---------------------------------------------------------------------------
 echo "[go_ready] [5/5] Running 2x Cold Repeatability, Rollback <10s & Isolation Checks..."
 
@@ -486,6 +392,49 @@ assert 'name = "rhi_sim"' in rhi_toml, "/home/user/pyproject.toml modified!"
 print("BLACKLIST_AND_ISOLATION_OK")
 PY
 )"
+
+# ---------------------------------------------------------------------------
+# Phase 3: Generate ALL artifacts/* & RESULTS.sha256 AFTER all runner calls
+# ---------------------------------------------------------------------------
+echo "[go_ready] Generating scoreboards & artifacts in artifacts/..."
+mkdir -p "$REPO_DIR/artifacts"
+
+uv run python -m swarm_eval.dashboard_min \
+  "$REPO_DIR/runs/go_ready/e1/episodes.jsonl" V1_RULES_FSM \
+  > "$REPO_DIR/artifacts/e1_scoreboard.md"
+
+uv run python - "$REPO_DIR/artifacts/e1_scoreboard.md" "$E1_MILP_LOG" <<'PY'
+import json, sys
+from pathlib import Path
+sb_path, milp_path = Path(sys.argv[1]), Path(sys.argv[2])
+m = json.loads(milp_path.read_text(encoding="utf-8"))
+extra = (
+    "\n\n### ResidentMILPDaemon (`highspy==1.16.1`) RSS & 5/5 Determinism\n"
+    f"- `active_backend`: `{m['active_backend']}`\n"
+    f"- `warmup_ms`: `{m['warmup_ms']}` ms · `warm_p95_ms`: `{m['warm_p95_ms']}` ms\n"
+    f"- `deterministic_5_of_5`: `{m['deterministic_5_of_5']}` (`first_action={m['sample_run']['first_action']}`)\n"
+    f"- `peak_rss_mb`: `{m['peak_rss_mb']}` MiB\n"
+)
+sb_path.write_text(sb_path.read_text(encoding="utf-8").rstrip() + extra + "\n", encoding="utf-8")
+PY
+
+uv run python -m swarm_eval.dashboard_min \
+  "$REPO_DIR/runs/go_ready/e2/episodes.jsonl" V1_RULES_FSM \
+  > "$REPO_DIR/artifacts/e2_scoreboard.md"
+
+uv run python -m swarm_eval.dashboard_min \
+  "$REPO_DIR/runs/go_ready/e3/episodes.jsonl" V4A_HYBRID_ADV_OFF \
+  > "$REPO_DIR/artifacts/e3_scoreboard.md"
+
+cp "$E3_CAL_TMP" "$REPO_DIR/artifacts/e3_calibration.json"
+
+uv run python -m swarm_eval.dashboard_min \
+  "$REPO_DIR/runs/go_ready/e5/episodes.jsonl" "V1_RULES_FSM#AA1" \
+  > "$REPO_DIR/artifacts/e5_scoreboard.md"
+
+uv run python -m swarm_eval.dashboard_min \
+  "$REPO_DIR/runs/go_ready/e5_n480/episodes.jsonl" "V1_RULES_FSM#AA1" \
+  > "$REPO_DIR/runs/go_ready/e5_n480/scoreboard.md"
 
 echo "[go_ready] Generating artifacts/GO_READY_REPORT.md..."
 uv run python - \
