@@ -166,12 +166,29 @@ def compute_dashboard_stats(
                 ROUND(MEDIAN(internal_score), 2) AS med_score,
                 ROUND(QUANTILE_CONT(decision_latency_cold_ms, 0.95), 1) AS cold_p95_ms,
                 ROUND(MEDIAN(decision_latency_warm_p50_ms), 1) AS warm_p50_ms,
-                ROUND(MEDIAN(decision_latency_warm_p95_ms), 1) AS warm_p95_ms,
+                ROUND(QUANTILE_CONT(decision_latency_warm_p95_ms, 0.95), 1) AS warm_p95_ms,
                 ROUND(SUM(cost_usd), 2) AS total_usd,
                 SUM(CASE WHEN status != 'OK' THEN 1 ELSE 0 END) AS non_ok
             FROM episodes_norm
             GROUP BY variant_id
             ORDER BY mean_score DESC, variant_id ASC
+            """
+        ).df()
+
+        scenario_summary = con.execute(
+            """
+            SELECT
+                scenario_id,
+                variant_id,
+                COUNT(*) AS n_eps,
+                ROUND(100.0 * AVG(completed), 2) AS comp_pct,
+                ROUND(AVG(internal_score), 2) AS mean_score,
+                ROUND(MEDIAN(decision_latency_warm_p50_ms), 1) AS warm_p50_ms,
+                ROUND(QUANTILE_CONT(decision_latency_warm_p95_ms, 0.95), 1) AS warm_p95_ms,
+                ROUND(QUANTILE_CONT(decision_latency_cold_ms, 0.95), 1) AS cold_p95_ms
+            FROM episodes_norm
+            GROUP BY scenario_id, variant_id
+            ORDER BY scenario_id ASC, mean_score DESC, variant_id ASC
             """
         ).df()
 
@@ -195,6 +212,7 @@ def compute_dashboard_stats(
     if df.empty:
         return {
             "summary": summary,
+            "scenario_summary": scenario_summary,
             "markdown_table": summary.to_markdown(index=False) if not summary.empty else "",
             "contrasts": [],
             "baseline": baseline,
@@ -276,6 +294,7 @@ def compute_dashboard_stats(
 
     return {
         "summary": summary,
+        "scenario_summary": scenario_summary,
         "markdown_table": summary.to_markdown(index=False),
         "contrasts": raw_rows,
         "baseline": baseline,
@@ -297,6 +316,11 @@ def format_dashboard_markdown(stats_bundle: Dict[str, Any]) -> str:
             f"Wilc p_holm={r['wilcoxon_p_holm']:.4g} "
             f"flips(W/L/T)={r['wins']}/{r['losses']}/{r['ties']}"
         )
+    scen_df = stats_bundle.get("scenario_summary")
+    if isinstance(scen_df, pd.DataFrame) and not scen_df.empty:
+        lines.append("")
+        lines.append("### Per-Scenario Breakdown")
+        lines.append(scen_df.to_markdown(index=False))
     return "\n".join(lines)
 
 

@@ -122,6 +122,32 @@ scenarios:
     max_milestone: 4
     description: "Sealed holdout: mission achievable only when preserving >=18% strategic reserve through M1-M2 for M3-M4 shock."
 
+extended_scenarios:
+  S9_BRANCH_MISSION:
+    split: "extended"
+    domain: "mission"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "partial"
+    max_milestone: 4
+    description: "11-recipe branching mission graph (FAST_LAUNCH vs ECO_LAUNCH, SYNTH_FUEL traps, GRAVITY_ASSIST_ESCAPE, REPAIR_THRUSTER, partial obs)."
+  S10_PARALLEL_PLANT_M6_16:
+    split: "extended"
+    domain: "industry"
+    clock_mode: "wall_clock_sim"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "known"
+    max_milestone: 4
+    description: "Parallel industrial plant M=6..16 machines, polar shadow cycles, heterogeneous durations 1..3, unbounded score (batches + expansion)."
+  S11_SHIPYARD_PRIVATE_CHANNELS:
+    split: "extended"
+    domain: "industry"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "partial"
+    max_milestone: 4
+    description: "Horizon Shipyard with asymmetric private role channels (maintenance thermal drift/wear, logistics polar shadow & ore impurity, operations queues)."
+
 seed_ranges:
   tune: [10000, 19999]
   validation: [20000, 29999]

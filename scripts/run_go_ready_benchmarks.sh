@@ -105,7 +105,11 @@ uv run python -m swarm_eval.runner \
 
 E1_MILP_LOG="$REPO_DIR/runs/go_ready/e1/milp_bench.json"
 _run_milp_bench() {
-  uv run python - "$E1_MILP_LOG" <<'PY'
+  local -a time_prefix=()
+  if [[ -x /usr/bin/time ]]; then
+    time_prefix=(/usr/bin/time -v -o "$REPO_DIR/runs/go_ready/e1/milp_time_v.txt")
+  fi
+  "${time_prefix[@]}" uv run python - "$E1_MILP_LOG" <<'PY'
 import json, resource, sys
 from pathlib import Path
 from swarm_rocket.planner_industry_milp import ResidentMILPDaemon
@@ -157,11 +161,7 @@ print(json.dumps(out))
 PY
 }
 
-if [[ -x /usr/bin/time ]]; then
-  /usr/bin/time -v -o "$REPO_DIR/runs/go_ready/e1/milp_time_v.txt" _run_milp_bench || _run_milp_bench
-else
-  _run_milp_bench
-fi
+_run_milp_bench
 
 echo "[go_ready] [2/5] Running E2 Topology Benchmark (runs/go_ready/e2)..."
 mkdir -p "$REPO_DIR/runs/go_ready/e2"

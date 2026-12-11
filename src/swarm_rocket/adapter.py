@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Tuple
+import inspect
+from typing import Any, Callable, Deque, Dict, List, Literal, Mapping, Optional, Tuple
 
 from .contracts import (
     AckStatus,
@@ -23,6 +24,7 @@ from .contracts import (
     to_kj,
     to_m,
 )
+from .ledger import parse_attempt_from_proposal_id
 
 
 def _normalize_resources_to_si(raw_resources: Mapping[str, Any], raw_state: Mapping[str, Any]) -> Dict[str, float]:
@@ -157,9 +159,12 @@ class SwarmAdapter:
         clock_fn: Optional[Callable[[], int]] = None,
         ledger: Optional[Any] = None,
         max_journal_entries: int = 2000,
+        confirm_mode: Literal["next_obs", "receipt"] = "next_obs",
     ):
         if tick_ms <= 0:
             raise ValueError(f"tick_ms must be positive, got {tick_ms}")
+        if confirm_mode not in ("next_obs", "receipt"):
+            raise ValueError(f"confirm_mode must be 'next_obs' or 'receipt', got {confirm_mode!r}")
         self.transport = transport
         self.tick_ms = int(tick_ms)
         self.max_obs_age_ms = int(max_obs_age_ms)
@@ -171,6 +176,7 @@ class SwarmAdapter:
             self.server_supports_action_lookup = bool(server_supports_action_lookup)
         self.clock_fn = clock_fn
         self.ledger = ledger
+        self.confirm_mode: Literal["next_obs", "receipt"] = confirm_mode
         self.in_flight: Dict[str, Dict[str, Any]] = {}
         self.journal: Deque[Dict[str, Any]] = deque(maxlen=max_journal_entries)
 
@@ -253,6 +259,13 @@ class SwarmAdapter:
     def observe(self, unit_id: str, current_world_ms: Optional[int] = None) -> ObservationEnvelope:
         """Stage 1: Poll raw observation from transport and normalize to SI ObservationEnvelope."""
         raw = self.transport.observe(unit_id)
+        return self.normalize_observation(raw, unit_id=unit_id, current_world_ms=current_world_ms)
+
+    async def observe_async(self, unit_id: str, current_world_ms: Optional[int] = None) -> ObservationEnvelope:
+        """Async Stage 1: Poll raw observation from sync/async transport and normalize to SI ObservationEnvelope."""
+        raw = self.transport.observe(unit_id)
+        if inspect.isawaitable(raw):
+            raw = await raw
         return self.normalize_observation(raw, unit_id=unit_id, current_world_ms=current_world_ms)
 
     def propose(
@@ -341,7 +354,17 @@ class SwarmAdapter:
                 return None, rec
 
         base_rev = obs.state_rev if prop.expected_rev is None else int(prop.expected_rev)
-        action_id = make_action_id(obs.match_id, base_rev, prop.origin, prop.asset_id, prop.action_type)
+        attempt = parse_attempt_from_proposal_id(prop.proposal_id)
+        if attempt == 0 and isinstance(prop.evidence, Mapping) and "attempt" in prop.evidence:
+            attempt = max(0, int(prop.evidence["attempt"]))
+        action_id = make_action_id(
+            obs.match_id,
+            base_rev,
+            prop.origin,
+            prop.asset_id,
+            prop.action_type,
+            attempt=attempt,
+        )
         ttl_ms = int(prop.ttl_ms)
         exp_ms = ref_world_ms + ttl_ms
         if ttl_ms > 0:
@@ -353,6 +376,7 @@ class SwarmAdapter:
         fingerprint_hint: Dict[str, Any] = {
             "asset_id": prop.asset_id,
             "pre_rev": obs.state_rev,
+            "pre_world_tick": obs.world_tick,
             "pre_asset_availability": asset.availability,
             "pre_asset_fault_code": asset.fault_code,
             "pre_asset_health": asset.health,
@@ -396,6 +420,27 @@ class SwarmAdapter:
         )
         return cmd, None
 
+    def _finalize_submit(self, cmd: ActionCommand, rec: SubmitReceipt) -> SubmitReceipt:
+        self.in_flight[cmd.action_id]["status"] = rec.state
+        self.in_flight[cmd.action_id]["receipt"] = rec
+        if self.ledger is not None:
+            if rec.state == AckStatus.ACCEPTED.value:
+                self.ledger.update_status(cmd.action_id, "IN_FLIGHT_ACKED", rec.server_revision, rec.to_dict())
+            elif rec.state in (
+                AckStatus.REJECTED_STALE.value,
+                AckStatus.REJECTED_CONFLICT.value,
+                AckStatus.REJECTED_INVALID.value,
+                AckStatus.EXPIRED.value,
+            ):
+                self.ledger.update_status(
+                    cmd.action_id,
+                    AckStatus.RECONCILED_NOT_APPLIED.value,
+                    rec.server_revision,
+                    rec.to_dict(),
+                )
+        self.journal.append({"event": "submit", "cmd": cmd.to_dict(), "receipt": rec.to_dict()})
+        return rec
+
     def submit(self, cmd: ActionCommand) -> SubmitReceipt:
         """Stage 4: Dispatch command over transport; never swallow explicit RateLimitError."""
         self.in_flight[cmd.action_id] = {"cmd": cmd, "status": AckStatus.PENDING.value}
@@ -414,19 +459,84 @@ class SwarmAdapter:
                 ack_ts_ms=cmd.created_at_world_ms,
                 retryable=False,
             )
-        self.in_flight[cmd.action_id]["status"] = rec.state
-        self.in_flight[cmd.action_id]["receipt"] = rec
-        if self.ledger is not None and rec.state == AckStatus.ACCEPTED.value:
-            self.ledger.update_status(cmd.action_id, "IN_FLIGHT_ACKED", rec.server_revision, rec.to_dict())
-        self.journal.append({"event": "submit", "cmd": cmd.to_dict(), "receipt": rec.to_dict()})
-        return rec
+        return self._finalize_submit(cmd, rec)
+
+    async def submit_async(self, cmd: ActionCommand) -> SubmitReceipt:
+        """Async Stage 4: Dispatch command over sync/async transport; never swallow explicit RateLimitError."""
+        self.in_flight[cmd.action_id] = {"cmd": cmd, "status": AckStatus.PENDING.value}
+        if self.ledger is not None:
+            self.ledger.ensure_in_flight(cmd)
+        try:
+            res = self.transport.submit(cmd)
+            rec = await res if inspect.isawaitable(res) else res
+        except (ConnectionError, TimeoutError) as exc:
+            rec = SubmitReceipt(
+                match_id=cmd.match_id,
+                action_id=cmd.action_id,
+                state=AckStatus.UNCERTAIN_TRANSPORT.value,
+                reason_code=str(exc),
+                server_revision=None,
+                server_world_tick=None,
+                ack_ts_ms=cmd.created_at_world_ms,
+                retryable=False,
+            )
+        return self._finalize_submit(cmd, rec)
 
     def _matches_generic_nivel0_diff(self, cmd: ActionCommand, next_obs: ObservationEnvelope) -> Tuple[bool, Dict[str, Any]]:
-        """Generic asset-scoped Nivel 0 state-diff check (Fix B2 — zero hardcoded domain fields)."""
+        """Generic asset-scoped Nivel 0 state-diff check (Fix B2 & M3 solar/multi-action tolerance)."""
         hint = cmd.expected_fingerprint_hint
         asset_id = cmd.asset_id
         next_asset = next_obs.assets.get(asset_id)
         exp_post = cmd.expected_post or hint.get("expected_post", {})
+
+        pre_e = float(hint.get("pre_energy_kj", 0.0))
+        cur_e = float(next_obs.resources.get("energy_kj", pre_e))
+        d_e = round(pre_e - cur_e, 3)
+        req_e = float(hint.get("energy_req_kj", cmd.resource_req.get("energy_kj", 0.0)))
+
+        pre_tick = int(hint.get("pre_world_tick", next_obs.world_tick))
+        ticks_elapsed = max(0, int(next_obs.world_tick) - pre_tick)
+        solar_arrays = float(next_obs.resources.get("solar_arrays", next_obs.raw_state.get("solar_arrays", 0.0)))
+        solar_output = float(next_obs.raw_state.get("solar_output", next_obs.raw_state.get("solar_gen", 0.0)))
+        solar_bound = max(0.0, solar_arrays * solar_output * ticks_elapsed * ENERGY_KWH_TO_KJ)
+        rev_advanced = int(next_obs.state_rev) > int(hint.get("pre_rev", next_obs.state_rev))
+
+        # 2. Target asset state transition (availability, fault_code, health)
+        asset_deltas: Dict[str, Any] = {}
+        if next_asset is not None:
+            if next_asset.availability != hint.get("pre_asset_availability"):
+                asset_deltas["availability"] = f"{hint.get('pre_asset_availability')}->{next_asset.availability}"
+            if next_asset.fault_code != hint.get("pre_asset_fault_code"):
+                asset_deltas["fault_code"] = f"{hint.get('pre_asset_fault_code')}->{next_asset.fault_code}"
+            if abs(float(next_asset.health) - float(hint.get("pre_asset_health", 1.0))) > 1e-6:
+                asset_deltas["health"] = next_asset.health
+
+        # 3. Energy & resource consumption delta matching resource_req
+        energy_exact = req_e > 0.0 and abs(d_e - req_e) < 1e-2
+        energy_tolerant = req_e > 0.0 and (
+            energy_exact or (d_e >= req_e - solar_bound - 1e-2)
+        )
+
+        pre_res = hint.get("pre_resources", {})
+        res_deltas: Dict[str, float] = {}
+        for rk, rv in cmd.resource_req.items():
+            if rk == "energy_kj":
+                continue
+            pre_v = float(pre_res.get(rk, 0.0))
+            cur_v = float(next_obs.resources.get(rk, pre_v))
+            consumed = pre_v - cur_v
+            if abs(consumed - float(rv)) < 1e-3 or (float(rv) > 0.0 and consumed >= float(rv) - 1e-3):
+                res_deltas[rk] = consumed
+
+        # 4. Generic watched state deltas scoped to action
+        watched_deltas: Dict[str, Any] = {}
+        for wk, wv in hint.get("pre_raw_state_watched", {}).items():
+            if wk in next_obs.raw_state and next_obs.raw_state[wk] != wv:
+                watched_deltas[wk] = next_obs.raw_state[wk]
+        if next_obs.phase != hint.get("pre_phase"):
+            watched_deltas["phase"] = next_obs.phase
+        if list(next_obs.milestones) != list(hint.get("pre_milestones", [])):
+            watched_deltas["milestones"] = list(next_obs.milestones)
 
         # 1. Explicit expected_post assertions scoped to asset / resources / state
         if exp_post:
@@ -453,51 +563,30 @@ class SwarmAdapter:
                 else:
                     all_match = False
             if all_match:
-                req_e = float(hint.get("energy_req_kj", 0.0))
-                pre_e = float(hint.get("pre_energy_kj", 0.0))
-                cur_e = float(next_obs.resources.get("energy_kj", pre_e))
-                d_e = round(pre_e - cur_e, 3)
-                if req_e <= 0.0 or abs(d_e - req_e) < 1e-2:
+                if (
+                    req_e <= 0.0
+                    or energy_tolerant
+                    or bool(asset_deltas)
+                    or bool(res_deltas)
+                    or bool(watched_deltas)
+                    or rev_advanced
+                    or (solar_arrays > 0.0 and ticks_elapsed > 0)
+                ):
                     return True, {"via": "expected_post_match", "asset_id": asset_id, "energy_delta_kj": d_e}
 
-        # 2. Target asset state transition (availability, fault_code, health)
-        asset_deltas: Dict[str, Any] = {}
-        if next_asset is not None:
-            if next_asset.availability != hint.get("pre_asset_availability"):
-                asset_deltas["availability"] = f"{hint.get('pre_asset_availability')}->{next_asset.availability}"
-            if next_asset.fault_code != hint.get("pre_asset_fault_code"):
-                asset_deltas["fault_code"] = f"{hint.get('pre_asset_fault_code')}->{next_asset.fault_code}"
-            if abs(float(next_asset.health) - float(hint.get("pre_asset_health", 1.0))) > 1e-6:
-                asset_deltas["health"] = next_asset.health
-
-        # 3. Energy & resource consumption delta matching resource_req
-        pre_e = float(hint.get("pre_energy_kj", 0.0))
-        cur_e = float(next_obs.resources.get("energy_kj", pre_e))
-        d_e = round(pre_e - cur_e, 3)
-        req_e = float(hint.get("energy_req_kj", 0.0))
-        energy_matched = req_e > 0.0 and abs(d_e - req_e) < 1e-2
-
-        pre_res = hint.get("pre_resources", {})
-        res_deltas: Dict[str, float] = {}
-        for rk, rv in cmd.resource_req.items():
-            if rk == "energy_kj":
-                continue
-            pre_v = float(pre_res.get(rk, 0.0))
-            cur_v = float(next_obs.resources.get(rk, pre_v))
-            if abs((pre_v - cur_v) - float(rv)) < 1e-3:
-                res_deltas[rk] = pre_v - cur_v
-
-        # 4. Generic watched state deltas scoped to action
-        watched_deltas: Dict[str, Any] = {}
-        for wk, wv in hint.get("pre_raw_state_watched", {}).items():
-            if wk in next_obs.raw_state and next_obs.raw_state[wk] != wv:
-                watched_deltas[wk] = next_obs.raw_state[wk]
-        if next_obs.phase != hint.get("pre_phase"):
-            watched_deltas["phase"] = next_obs.phase
-
-        if energy_matched or asset_deltas or res_deltas or watched_deltas:
-            # Ensure if energy_req_kj > 0 and no revision change, we don't falsely match unrelated drift
-            if req_e > 0.0 and not energy_matched and not asset_deltas:
+        if energy_exact or asset_deltas or res_deltas or watched_deltas:
+            # Ensure if energy_req_kj > 0 and no exact match, we still require credible non-energy
+            # or solar/multi-action/revision evidence rather than matching unrelated drift.
+            if (
+                req_e > 0.0
+                and not energy_exact
+                and not asset_deltas
+                and not res_deltas
+                and not (
+                    watched_deltas
+                    and (energy_tolerant or rev_advanced or (solar_arrays > 0.0 and ticks_elapsed > 0))
+                )
+            ):
                 return False, {}
             return True, {
                 "via": "state_fingerprint_delta",
@@ -509,130 +598,203 @@ class SwarmAdapter:
             }
         return False, {}
 
+    @staticmethod
+    def _lookup_found_state(found: Optional[Dict[str, Any]]) -> Tuple[str, Optional[int]]:
+        if not found:
+            return "ABSENT", None
+        st = str(found.get("state", found.get("status", "")))
+        if st in (
+            AckStatus.REJECTED_STALE.value,
+            AckStatus.REJECTED_CONFLICT.value,
+            AckStatus.REJECTED_INVALID.value,
+            AckStatus.EXPIRED.value,
+            AckStatus.RECONCILED_NOT_APPLIED.value,
+        ):
+            return "NOT_APPLIED", found.get("server_revision", found.get("new_revision"))
+        if found.get("applied") is False:
+            return "NOT_APPLIED", found.get("server_revision", found.get("new_revision"))
+        return "APPLIED", found.get("server_revision", found.get("new_revision"))
+
+    def _reconcile_entry_common(
+        self,
+        aid: str,
+        entry: Dict[str, Any],
+        next_obs: ObservationEnvelope,
+        lookup_result: Optional[Dict[str, Any]],
+        did_lookup: bool,
+    ) -> ReconcileOutcome:
+        st = entry["status"]
+        cmd: ActionCommand = entry["cmd"]
+
+        if st == AckStatus.ACCEPTED.value and self.confirm_mode == "receipt":
+            rec_obj: Optional[SubmitReceipt] = entry.get("receipt")
+            outcome = ReconcileOutcome(
+                action_id=aid,
+                state=AckStatus.RECONCILED_APPLIED.value,
+                reason_code="receipt_accepted",
+                server_revision=rec_obj.server_revision if rec_obj else next_obs.state_rev,
+                ack_ts_ms=next_obs.world_ts_ms,
+                applied_in_rev=rec_obj.server_revision if rec_obj else next_obs.state_rev,
+                state_diff_evidence={"via": "receipt_accepted"},
+            )
+            del self.in_flight[aid]
+            if self.ledger is not None:
+                self.ledger.update_status(aid, AckStatus.COMMITTED.value, outcome.applied_in_rev, outcome.to_dict())
+            return outcome
+
+        if st in (
+            AckStatus.REJECTED_STALE.value,
+            AckStatus.REJECTED_CONFLICT.value,
+            AckStatus.REJECTED_INVALID.value,
+            AckStatus.EXPIRED.value,
+        ):
+            outcome = ReconcileOutcome(
+                action_id=aid,
+                state=AckStatus.RECONCILED_NOT_APPLIED.value,
+                reason_code=f"receipt:{st}",
+                server_revision=next_obs.state_rev,
+                ack_ts_ms=next_obs.world_ts_ms,
+            )
+            del self.in_flight[aid]
+            if self.ledger is not None:
+                self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
+            return outcome
+
+        # Handles PENDING, UNCERTAIN_TRANSPORT, and ACCEPTED (when confirm_mode == "next_obs")
+        if aid in next_obs.last_applied_action_ids:
+            outcome = ReconcileOutcome(
+                action_id=aid,
+                state=AckStatus.RECONCILED_APPLIED.value,
+                reason_code="obs_last_applied_action_ids",
+                server_revision=next_obs.state_rev,
+                ack_ts_ms=next_obs.world_ts_ms,
+                applied_in_rev=next_obs.state_rev,
+                state_diff_evidence={"via": "obs_last_applied_action_ids"},
+            )
+            del self.in_flight[aid]
+            if self.ledger is not None:
+                self.ledger.update_status(aid, AckStatus.COMMITTED.value, next_obs.state_rev, outcome.to_dict())
+            return outcome
+
+        if did_lookup:
+            l_state, l_rev = self._lookup_found_state(lookup_result)
+            if l_state == "APPLIED":
+                rev = l_rev if l_rev is not None else next_obs.state_rev
+                outcome = ReconcileOutcome(
+                    action_id=aid,
+                    state=AckStatus.RECONCILED_APPLIED.value,
+                    reason_code="server_lookup",
+                    server_revision=rev,
+                    ack_ts_ms=next_obs.world_ts_ms,
+                    applied_in_rev=rev,
+                    state_diff_evidence={"via": "server_lookup", **(lookup_result or {})},
+                )
+                del self.in_flight[aid]
+                if self.ledger is not None:
+                    self.ledger.update_status(aid, AckStatus.COMMITTED.value, rev, outcome.to_dict())
+                return outcome
+            if l_state == "NOT_APPLIED" or st in (AckStatus.PENDING.value, AckStatus.UNCERTAIN_TRANSPORT.value):
+                outcome = ReconcileOutcome(
+                    action_id=aid,
+                    state=AckStatus.RECONCILED_NOT_APPLIED.value,
+                    reason_code="server_lookup_absent",
+                    server_revision=next_obs.state_rev,
+                    ack_ts_ms=next_obs.world_ts_ms,
+                )
+                del self.in_flight[aid]
+                if self.ledger is not None:
+                    self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
+                return outcome
+
+        matched, evidence = self._matches_generic_nivel0_diff(cmd, next_obs)
+        if matched:
+            outcome = ReconcileOutcome(
+                action_id=aid,
+                state=AckStatus.RECONCILED_APPLIED.value,
+                reason_code=str(evidence.get("via", "state_fingerprint_delta")),
+                server_revision=next_obs.state_rev,
+                ack_ts_ms=next_obs.world_ts_ms,
+                applied_in_rev=next_obs.state_rev,
+                state_diff_evidence=evidence,
+            )
+            del self.in_flight[aid]
+            if self.ledger is not None:
+                self.ledger.update_status(aid, AckStatus.COMMITTED.value, next_obs.state_rev, outcome.to_dict())
+            return outcome
+
+        if next_obs.world_tick > cmd.expires_at_tick:
+            outcome = ReconcileOutcome(
+                action_id=aid,
+                state=AckStatus.RECONCILED_NOT_APPLIED.value,
+                reason_code="expired_without_observed_effect",
+                server_revision=next_obs.state_rev,
+                ack_ts_ms=next_obs.world_ts_ms,
+            )
+            del self.in_flight[aid]
+            if self.ledger is not None:
+                self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
+            return outcome
+
+        return ReconcileOutcome(
+            action_id=aid,
+            state=AckStatus.PENDING.value,
+            reason_code="awaiting_expiry_or_effect",
+            server_revision=next_obs.state_rev,
+            ack_ts_ms=next_obs.world_ts_ms,
+        )
+
     def reconcile(self, next_obs: ObservationEnvelope) -> List[ReconcileOutcome]:
         """Stage 5: Confirm physical outcome of in-flight commands via 3-level reconciliation."""
         outcomes: List[ReconcileOutcome] = []
         for aid, entry in list(self.in_flight.items()):
             st = entry["status"]
-            cmd: ActionCommand = entry["cmd"]
-
-            if st == AckStatus.ACCEPTED.value:
-                rec_obj: Optional[SubmitReceipt] = entry.get("receipt")
-                outcome = ReconcileOutcome(
-                    action_id=aid,
-                    state=AckStatus.RECONCILED_APPLIED.value,
-                    reason_code="receipt_accepted",
-                    server_revision=rec_obj.server_revision if rec_obj else next_obs.state_rev,
-                    ack_ts_ms=next_obs.world_ts_ms,
-                    applied_in_rev=rec_obj.server_revision if rec_obj else next_obs.state_rev,
-                    state_diff_evidence={"via": "receipt_accepted"},
+            did_lookup = False
+            lookup_res: Optional[Dict[str, Any]] = None
+            need_lookup = (
+                (
+                    st in (AckStatus.PENDING.value, AckStatus.UNCERTAIN_TRANSPORT.value)
+                    or (st == AckStatus.ACCEPTED.value and self.confirm_mode == "next_obs")
                 )
-                outcomes.append(outcome)
-                del self.in_flight[aid]
-                if self.ledger is not None:
-                    self.ledger.update_status(aid, AckStatus.COMMITTED.value, outcome.applied_in_rev, outcome.to_dict())
-            elif st in (
-                AckStatus.REJECTED_STALE.value,
-                AckStatus.REJECTED_CONFLICT.value,
-                AckStatus.REJECTED_INVALID.value,
-                AckStatus.EXPIRED.value,
-            ):
-                outcome = ReconcileOutcome(
-                    action_id=aid,
-                    state=AckStatus.RECONCILED_NOT_APPLIED.value,
-                    reason_code=f"receipt:{st}",
-                    server_revision=next_obs.state_rev,
-                    ack_ts_ms=next_obs.world_ts_ms,
+                and aid not in next_obs.last_applied_action_ids
+                and self.server_supports_action_lookup
+                and hasattr(self.transport, "lookup_action")
+            )
+            if need_lookup:
+                did_lookup = True
+                lookup_res = self.transport.lookup_action(aid)
+            outcomes.append(self._reconcile_entry_common(aid, entry, next_obs, lookup_res, did_lookup))
+
+        self.journal.append(
+            {
+                "event": "reconcile",
+                "obs_revision": next_obs.state_rev,
+                "obs_tick": next_obs.world_tick,
+                "outcomes": [o.to_dict() for o in outcomes],
+            }
+        )
+        return outcomes
+
+    async def reconcile_async(self, next_obs: ObservationEnvelope) -> List[ReconcileOutcome]:
+        """Async Stage 5: Confirm physical outcome of in-flight commands via 3-level reconciliation."""
+        outcomes: List[ReconcileOutcome] = []
+        for aid, entry in list(self.in_flight.items()):
+            st = entry["status"]
+            did_lookup = False
+            lookup_res: Optional[Dict[str, Any]] = None
+            need_lookup = (
+                (
+                    st in (AckStatus.PENDING.value, AckStatus.UNCERTAIN_TRANSPORT.value)
+                    or (st == AckStatus.ACCEPTED.value and self.confirm_mode == "next_obs")
                 )
-                outcomes.append(outcome)
-                del self.in_flight[aid]
-                if self.ledger is not None:
-                    self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
-            elif st in (AckStatus.PENDING.value, AckStatus.UNCERTAIN_TRANSPORT.value):
-                if aid in next_obs.last_applied_action_ids:
-                    outcome = ReconcileOutcome(
-                        action_id=aid,
-                        state=AckStatus.RECONCILED_APPLIED.value,
-                        reason_code="obs_last_applied_action_ids",
-                        server_revision=next_obs.state_rev,
-                        ack_ts_ms=next_obs.world_ts_ms,
-                        applied_in_rev=next_obs.state_rev,
-                        state_diff_evidence={"via": "obs_last_applied_action_ids"},
-                    )
-                    outcomes.append(outcome)
-                    del self.in_flight[aid]
-                    if self.ledger is not None:
-                        self.ledger.update_status(aid, AckStatus.COMMITTED.value, next_obs.state_rev, outcome.to_dict())
-                    continue
-
-                if self.server_supports_action_lookup and hasattr(self.transport, "lookup_action"):
-                    found = self.transport.lookup_action(aid)
-                    if found:
-                        rev = found.get("server_revision", found.get("new_revision", next_obs.state_rev))
-                        outcome = ReconcileOutcome(
-                            action_id=aid,
-                            state=AckStatus.RECONCILED_APPLIED.value,
-                            reason_code="server_lookup",
-                            server_revision=rev,
-                            ack_ts_ms=next_obs.world_ts_ms,
-                            applied_in_rev=rev,
-                            state_diff_evidence={"via": "server_lookup", **found},
-                        )
-                        outcomes.append(outcome)
-                        del self.in_flight[aid]
-                        if self.ledger is not None:
-                            self.ledger.update_status(aid, AckStatus.COMMITTED.value, rev, outcome.to_dict())
-                        continue
-                    outcome = ReconcileOutcome(
-                        action_id=aid,
-                        state=AckStatus.RECONCILED_NOT_APPLIED.value,
-                        reason_code="server_lookup_absent",
-                        server_revision=next_obs.state_rev,
-                        ack_ts_ms=next_obs.world_ts_ms,
-                    )
-                    outcomes.append(outcome)
-                    del self.in_flight[aid]
-                    if self.ledger is not None:
-                        self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
-                    continue
-
-                matched, evidence = self._matches_generic_nivel0_diff(cmd, next_obs)
-                if matched:
-                    outcome = ReconcileOutcome(
-                        action_id=aid,
-                        state=AckStatus.RECONCILED_APPLIED.value,
-                        reason_code=str(evidence.get("via", "state_fingerprint_delta")),
-                        server_revision=next_obs.state_rev,
-                        ack_ts_ms=next_obs.world_ts_ms,
-                        applied_in_rev=next_obs.state_rev,
-                        state_diff_evidence=evidence,
-                    )
-                    outcomes.append(outcome)
-                    del self.in_flight[aid]
-                    if self.ledger is not None:
-                        self.ledger.update_status(aid, AckStatus.COMMITTED.value, next_obs.state_rev, outcome.to_dict())
-                elif next_obs.world_tick > cmd.expires_at_tick:
-                    outcome = ReconcileOutcome(
-                        action_id=aid,
-                        state=AckStatus.RECONCILED_NOT_APPLIED.value,
-                        reason_code="expired_without_observed_effect",
-                        server_revision=next_obs.state_rev,
-                        ack_ts_ms=next_obs.world_ts_ms,
-                    )
-                    outcomes.append(outcome)
-                    del self.in_flight[aid]
-                    if self.ledger is not None:
-                        self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
-                else:
-                    outcomes.append(
-                        ReconcileOutcome(
-                            action_id=aid,
-                            state=AckStatus.PENDING.value,
-                            reason_code="awaiting_expiry_or_effect",
-                            server_revision=next_obs.state_rev,
-                            ack_ts_ms=next_obs.world_ts_ms,
-                        )
-                    )
+                and aid not in next_obs.last_applied_action_ids
+                and self.server_supports_action_lookup
+                and hasattr(self.transport, "lookup_action")
+            )
+            if need_lookup:
+                did_lookup = True
+                res = self.transport.lookup_action(aid)
+                lookup_res = await res if inspect.isawaitable(res) else res
+            outcomes.append(self._reconcile_entry_common(aid, entry, next_obs, lookup_res, did_lookup))
 
         self.journal.append(
             {

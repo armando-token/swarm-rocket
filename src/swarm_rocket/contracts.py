@@ -85,9 +85,15 @@ def make_action_id(
     origin: str,
     asset_id: str,
     action_type: str,
+    attempt: int = 0,
 ) -> str:
     """Deterministic SHA-256 prefixed action_id ('act-' + 16 hex chars)."""
+    att = int(attempt)
+    if att < 0:
+        raise ContractError(f"attempt must be >= 0, got {attempt!r}")
     raw = f"{match_id}:{base_rev}:{origin}:{asset_id}:{action_type}"
+    if att > 0:
+        raw = f"{raw}:att{att}"
     return "act-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

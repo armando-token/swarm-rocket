@@ -2,13 +2,42 @@
 
 from __future__ import annotations
 
-import json
-import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
+import json
 from pathlib import Path
+import re
+import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
-from .contracts import ActionCommand, to_json_compatible
+from .contracts import ActionCommand, make_action_id, to_json_compatible
+
+_ATTEMPT_SUFFIX_RE = re.compile(r"#att(\d+)$")
+_RETRYABLE_STATUSES: frozenset[str] = frozenset(
+    {
+        "RECONCILED_NOT_APPLIED",
+        "REJECTED_STALE",
+        "REJECTED_CONFLICT",
+        "REJECTED_INVALID",
+        "EXPIRED",
+    }
+)
+
+
+def make_retry_proposal_id(proposal_id: str, attempt: int) -> str:
+    """Return deterministic retry proposal_id without colliding on uq_prop(match_id, proposal_id)."""
+    att = int(attempt)
+    if att < 0:
+        raise ValueError(f"attempt must be >= 0, got {attempt!r}")
+    base = _ATTEMPT_SUFFIX_RE.sub("", str(proposal_id))
+    if att == 0:
+        return base
+    return f"{base}#att{att}"
+
+
+def parse_attempt_from_proposal_id(proposal_id: str) -> int:
+    m = _ATTEMPT_SUFFIX_RE.search(str(proposal_id))
+    return int(m.group(1)) if m else 0
 
 
 def utc_now() -> str:
@@ -145,10 +174,56 @@ class DurableLedger:
         """Mark existing intent IN_FLIGHT or create one if SwarmAdapter runs standalone with ledger."""
         row = self.conn.execute("SELECT status FROM intents WHERE action_id=?", (cmd.action_id,)).fetchone()
         if row is None:
-            ok, reason = self.write_intent(cmd, {"state_rev": cmd.base_revision})
+            ok, _reason = self.write_intent(cmd, {"state_rev": cmd.base_revision})
             if not ok:
                 return
-        self.update_status(cmd.action_id, "IN_FLIGHT")
+            self.update_status(cmd.action_id, "IN_FLIGHT")
+            return
+        if row[0] == "INTENT_WRITTEN":
+            self.update_status(cmd.action_id, "IN_FLIGHT")
+
+    def prepare_retry(self, cmd: ActionCommand, attempt: Optional[int] = None) -> ActionCommand:
+        """Build a retry ActionCommand after explicit rejection so uq_prop(match_id, proposal_id) never collides."""
+        prior = self.get_intent(cmd.action_id)
+        if prior is not None and prior["status"] not in _RETRYABLE_STATUSES:
+            raise ValueError(
+                f"Cannot retry intent {cmd.action_id} in non-retryable status {prior['status']!r}"
+            )
+
+        base_prop = _ATTEMPT_SUFFIX_RE.sub("", str(cmd.proposal_id))
+        if attempt is None:
+            rows = self.conn.execute(
+                "SELECT proposal_id, status FROM intents WHERE match_id=? AND (proposal_id=? OR proposal_id LIKE ?)",
+                (cmd.match_id, base_prop, f"{base_prop}#att%"),
+            ).fetchall()
+            max_att = parse_attempt_from_proposal_id(cmd.proposal_id)
+            for pid, st in rows:
+                if st not in _RETRYABLE_STATUSES:
+                    raise ValueError(
+                        f"Cannot retry proposal {base_prop!r}: active/non-retryable intent {pid!r} has status {st!r}"
+                    )
+                max_att = max(max_att, parse_attempt_from_proposal_id(str(pid)))
+            eff_attempt = max(1, max_att + 1)
+        else:
+            eff_attempt = int(attempt)
+            if eff_attempt <= 0:
+                raise ValueError(f"Retry attempt must be >= 1, got {attempt!r}")
+
+        new_prop_id = make_retry_proposal_id(base_prop, eff_attempt)
+        new_aid = make_action_id(
+            cmd.match_id,
+            cmd.base_revision,
+            cmd.origin,
+            cmd.asset_id,
+            cmd.action_type,
+            attempt=eff_attempt,
+        )
+        return replace(
+            cmd,
+            proposal_id=new_prop_id,
+            action_id=new_aid,
+            idempotency_key=new_aid,
+        )
 
     def update_status(
         self,

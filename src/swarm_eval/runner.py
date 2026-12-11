@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import inspect
 import json
 import math
 import os
@@ -27,10 +28,11 @@ from swarm_rocket.contracts import (
     AssetAvailability,
     ENERGY_KWH_TO_KJ,
     ObservationEnvelope,
+    REPAIR_ACTIONS,
     ReconcileOutcome,
 )
 from swarm_rocket.coordinator import AdapterEnvWrapper, create_coordinator
-from swarm_rocket.fsm_rules import FSMRulesPolicy
+from swarm_rocket.fsm_rules import FSMRulesPolicy, dispatch_act_batch
 from swarm_rocket.ledger import DurableLedger
 from swarm_rocket.transports.local_sim import LocalSimTransport
 
@@ -90,7 +92,15 @@ CANONICAL_EPISODE_FIELDS: Tuple[str, ...] = (
     "milestone_evidence",
 )
 
-_INDUSTRY_SCENARIOS = frozenset({"S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN", "ScenarioC"})
+_INDUSTRY_SCENARIOS = frozenset(
+    {
+        "S3_IND_MAINT",
+        "S5_HIDDEN_BREAKDOWN",
+        "ScenarioC",
+        "S10_PARALLEL_PLANT_M6_16",
+        "S11_SHIPYARD_PRIVATE_CHANNELS",
+    }
+)
 _THREAD_DAEMON_LOCAL = threading.local()
 
 
@@ -200,7 +210,14 @@ class HybridPlannerPolicy:
         self.industry_policy.variant_id = variant_id
 
     def _active_subpolicy(self, scenario_id: str, obs: Optional[ObservationEnvelope] = None) -> Any:
-        if scenario_id in _INDUSTRY_SCENARIOS or (obs is not None and "fab-1" in obs.assets):
+        if scenario_id in _INDUSTRY_SCENARIOS or (
+            obs is not None
+            and (
+                "fab-1" in obs.assets
+                or "main_shop" in obs.assets
+                or any(k.startswith(("line_", "bay_")) for k in obs.assets)
+            )
+        ):
             return self.industry_policy
         return self.mission_policy
 
@@ -217,10 +234,20 @@ class HybridPlannerPolicy:
         self.mission_policy.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
         self.industry_policy.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
 
-    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+    def act_batch(
+        self,
+        obs: ObservationEnvelope,
+        max_actions: Optional[int] = None,
+    ) -> List[ActionProposal]:
+        if max_actions is not None and int(max_actions) <= 0:
+            return []
         self._decisions += 1
         sub = self._active_subpolicy(obs.scenario_id, obs)
-        return sub.act(obs)
+        return dispatch_act_batch(sub, obs, max_actions=max_actions)
+
+    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+        batch = self.act_batch(obs, max_actions=1)
+        return batch[0] if batch else None
 
     def on_receipt(self, receipt: Dict[str, Any]) -> None:
         self.mission_policy.on_receipt(receipt)
@@ -356,16 +383,65 @@ class CoordinatedSwarmPolicy:
                     )
         return base_prop
 
+    def act_batch(
+        self,
+        obs: ObservationEnvelope,
+        max_actions: Optional[int] = None,
+    ) -> List[ActionProposal]:
+        if max_actions is not None and int(max_actions) <= 0:
+            return []
+        if max_actions == 1:
+            prop = self.act(obs)
+            return [prop] if prop is not None else []
+        self._decisions += 1
+        return dispatch_act_batch(self.backbone, obs, max_actions=max_actions)
+
     def build_specialist_fns(
         self,
         obs: ObservationEnvelope,
-        prop: ActionProposal,
+        prop: ActionProposal | Sequence[ActionProposal],
+        role_obs_fn: Optional[Callable[[str], ObservationEnvelope]] = None,
     ) -> Dict[str, Callable[[Any], List[ActionProposal]]]:
-        """Build sequential specialist functions for SequentialSwarmCoordinator."""
-        default_asset = next(iter(obs.assets.keys()), prop.asset_id)
+        """Build sequential specialist functions for SequentialSwarmCoordinator (with S11 private channels)."""
+        props: List[ActionProposal] = (
+            [prop] if isinstance(prop, ActionProposal) else [p for p in prop if p is not None]
+        )
+        default_asset = next(iter(obs.assets.keys()), props[0].asset_id if props else "swarm-hq")
 
         def _logistics(ctx: Any) -> List[ActionProposal]:
-            return [
+            cap_hint: Optional[float] = None
+            out: List[ActionProposal] = []
+            if role_obs_fn is not None:
+                try:
+                    log_obs = role_obs_fn("logistics")
+                    tel = log_obs.telemetry or {}
+                    if tel.get("polar_shadow_imminent") and tel.get("recommended_energy_cap_kj") is not None:
+                        cap_hint = float(tel["recommended_energy_cap_kj"])
+                    ref_st = log_obs.assets.get("refinery-1")
+                    e_avail = float(log_obs.resources.get("energy_kj", 0.0))
+                    e_rsv = float(log_obs.reserves.get("energy_kj", 0.0))
+                    if (
+                        tel.get("upstream_ore_impurity")
+                        and ref_st is not None
+                        and ref_st.availability == AssetAvailability.IDLE.value
+                        and (e_avail - e_rsv) >= ENERGY_KWH_TO_KJ - 1e-6
+                    ):
+                        out.append(
+                            ActionProposal(
+                                proposal_id=f"prop-log-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-PURIFY_ORE",
+                                origin="logistics",
+                                asset_id="refinery-1",
+                                action_type="PURIFY_ORE",
+                                resource_req={"energy_kj": ENERGY_KWH_TO_KJ},
+                                expected_rev=obs.state_rev,
+                                expires_at_tick=obs.world_tick + 2,
+                                priority=92,
+                            )
+                        )
+                except Exception:
+                    pass
+            out.insert(
+                0,
                 ActionProposal(
                     proposal_id=f"att-log-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}",
                     origin="logistics",
@@ -373,15 +449,29 @@ class CoordinatedSwarmPolicy:
                     action_type="ATTEST_LOGISTICS",
                     expected_rev=obs.state_rev,
                     expires_at_tick=obs.world_tick + 2,
-                )
-            ]
+                    energy_cap_hint_kj=cap_hint,
+                ),
+            )
+            return out
 
         def _maintenance(ctx: Any) -> List[ActionProposal]:
-            vetoed = tuple(
+            vetoed_list: List[str] = [
                 aid
                 for aid, st in obs.assets.items()
                 if st.availability in (AssetAvailability.FAULTED.value, AssetAvailability.DAMAGED.value)
-            )
+            ]
+            imminent_assets: List[str] = []
+            if role_obs_fn is not None:
+                try:
+                    mnt_obs = role_obs_fn("maintenance")
+                    tel = mnt_obs.telemetry or {}
+                    for aid in tel.get("imminent_fault_assets", ()):
+                        if aid not in vetoed_list:
+                            vetoed_list.append(str(aid))
+                        imminent_assets.append(str(aid))
+                except Exception:
+                    pass
+
             out: List[ActionProposal] = [
                 ActionProposal(
                     proposal_id=f"att-mnt-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}",
@@ -390,52 +480,99 @@ class CoordinatedSwarmPolicy:
                     action_type="ATTEST_MAINTENANCE",
                     expected_rev=obs.state_rev,
                     expires_at_tick=obs.world_tick + 2,
-                    veto_assets=vetoed,
+                    veto_assets=tuple(vetoed_list),
                 )
             ]
-            if prop.action_type == "repair_asset":
-                out.append(
-                    ActionProposal(
-                        proposal_id=f"prop-mnt-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-{prop.action_type}",
-                        origin="maintenance",
-                        asset_id=prop.asset_id,
-                        action_type=prop.action_type,
-                        params=dict(prop.params),
-                        resource_req=dict(prop.resource_req),
-                        precondition=dict(prop.precondition),
-                        expected_rev=obs.state_rev,
-                        expires_at_tick=prop.expires_at_tick,
-                        ttl_ms=prop.ttl_ms,
-                        priority=max(95, prop.priority),
-                        expected_post=_infer_expected_post(prop, obs),
-                        advisor_meta=dict(prop.advisor_meta),
+            scheduled_repairs: set[str] = set()
+            for aid in imminent_assets:
+                parts_avail = float(obs.resources.get("parts", 0.0))
+                if parts_avail >= 1.0 and ctx.can_propose(aid, ENERGY_KWH_TO_KJ, 0.0, is_repair=True, parts=1.0):
+                    out.append(
+                        ActionProposal(
+                            proposal_id=f"prop-mnt-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-INSPECT_AND_CONDITION-{aid}",
+                            origin="maintenance",
+                            asset_id=aid,
+                            action_type="INSPECT_AND_CONDITION",
+                            resource_req={"energy_kj": ENERGY_KWH_TO_KJ, "parts": 1.0},
+                            expected_rev=obs.state_rev,
+                            expires_at_tick=obs.world_tick + 2,
+                            priority=96,
+                        )
                     )
-                )
+                    scheduled_repairs.add(aid)
+
+            for p in props:
+                if p.action_type in REPAIR_ACTIONS and p.asset_id not in scheduled_repairs:
+                    out.append(
+                        ActionProposal(
+                            proposal_id=f"prop-mnt-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-{p.action_type}",
+                            origin="maintenance",
+                            asset_id=p.asset_id,
+                            action_type=p.action_type,
+                            params=dict(p.params),
+                            resource_req=dict(p.resource_req),
+                            precondition=dict(p.precondition),
+                            expected_rev=obs.state_rev,
+                            expires_at_tick=p.expires_at_tick,
+                            ttl_ms=p.ttl_ms,
+                            priority=max(95, p.priority),
+                            expected_post=_infer_expected_post(p, obs),
+                            advisor_meta=dict(p.advisor_meta),
+                        )
+                    )
+                    scheduled_repairs.add(p.asset_id)
             return out
 
         def _operations(ctx: Any) -> List[ActionProposal]:
-            if prop.action_type == "repair_asset":
-                return []
-            e_req = float(prop.resource_req.get("energy_kj", 0.0))
-            if not ctx.can_propose(prop.asset_id, e_req, 0.0, is_repair=False):
-                return []
-            return [
-                ActionProposal(
-                    proposal_id=f"prop-ops-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-{prop.action_type}",
-                    origin="operations",
-                    asset_id=prop.asset_id,
-                    action_type=prop.action_type,
-                    params=dict(prop.params),
-                    resource_req=dict(prop.resource_req),
-                    precondition=dict(prop.precondition),
-                    expected_rev=obs.state_rev,
-                    expires_at_tick=prop.expires_at_tick,
-                    ttl_ms=prop.ttl_ms,
-                    priority=prop.priority,
-                    expected_post=_infer_expected_post(prop, obs),
-                    advisor_meta=dict(prop.advisor_meta),
+            ops_out: List[ActionProposal] = []
+            # If energy_cap_hint_kj was applied by logistics, ctx.energy_remaining_kj was capped to cap_hint;
+            # also ensure we stay below (cap_hint - energy_reserve) if cap_hint was set on ATTEST_LOGISTICS.
+            e_rsv = float(obs.reserves.get("energy_kj", 0.0))
+            rem_e = float(ctx.energy_remaining_kj)
+            for prev_p in ctx.proposals_so_far:
+                if prev_p.energy_cap_hint_kj is not None:
+                    rem_e = min(rem_e, max(0.0, float(prev_p.energy_cap_hint_kj) - e_rsv))
+            rem_ore = float(ctx.ore_remaining)
+            rem_map = dict(getattr(ctx, "resources_remaining", {}))
+            claimed = set(ctx.claimed_assets)
+            for p in props:
+                if p.action_type in REPAIR_ACTIONS:
+                    continue
+                if p.asset_id in ctx.vetoed_assets or p.asset_id in claimed:
+                    continue
+                e_req = float(p.resource_req.get("energy_kj", 0.0))
+                o_req = float(p.resource_req.get("ore", p.resource_req.get("raw_ore", 0.0)))
+                m_req = float(p.resource_req.get("metal", 0.0))
+                p_req = float(p.resource_req.get("parts", 0.0))
+                if e_req > rem_e + 1e-9 or o_req > rem_ore + 1e-9:
+                    continue
+                if rem_map and (m_req > rem_map.get("metal", 0.0) + 1e-9 or p_req > rem_map.get("parts", 0.0) + 1e-9):
+                    continue
+                claimed.add(p.asset_id)
+                rem_e = max(0.0, round(rem_e - e_req, 3))
+                rem_ore = max(0.0, rem_ore - o_req)
+                if rem_map:
+                    for rk, rv in p.resource_req.items():
+                        if rk in rem_map and isinstance(rv, (int, float)):
+                            rem_map[rk] = max(0.0, round(rem_map[rk] - float(rv), 6))
+                ops_out.append(
+                    ActionProposal(
+                        proposal_id=f"prop-ops-{obs.match_id}-r{obs.state_rev}-t{obs.world_tick}-{p.action_type}",
+                        origin="operations",
+                        asset_id=p.asset_id,
+                        action_type=p.action_type,
+                        params=dict(p.params),
+                        resource_req=dict(p.resource_req),
+                        precondition=dict(p.precondition),
+                        expected_rev=obs.state_rev,
+                        expires_at_tick=p.expires_at_tick,
+                        ttl_ms=p.ttl_ms,
+                        priority=p.priority,
+                        expected_post=_infer_expected_post(p, obs),
+                        advisor_meta=dict(p.advisor_meta),
+                    )
                 )
-            ]
+            return ops_out
 
         return {
             "logistics": _logistics,
@@ -495,19 +632,37 @@ class PACEControlPolicy:
         for idx, cand in enumerate(self._candidates):
             cand.reset(scenario_meta=scenario_meta, seed=seed + idx, cache_mode=cache_mode)
 
-    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+    def act_batch(
+        self,
+        obs: ObservationEnvelope,
+        max_actions: Optional[int] = None,
+    ) -> List[ActionProposal]:
+        if max_actions is not None and int(max_actions) <= 0:
+            return []
         self._decisions += 1
-        # Budget-matched independent candidate sampling + verifier-backed selection (0 LLM calls)
         scored: List[Tuple[int, ActionProposal]] = []
         for idx in range(self.n_samples):
             cand = self._candidates[idx % len(self._candidates)]
-            prop = cand.act(obs)
-            if prop is not None:
+            for prop in dispatch_act_batch(cand, obs, max_actions=max_actions):
                 scored.append((int(prop.priority), prop))
         if not scored:
-            return None
+            return []
         scored.sort(key=lambda item: (-item[0], item[1].action_type, item[1].asset_id))
-        return scored[0][1]
+        out: List[ActionProposal] = []
+        used: set[str] = set()
+        limit = None if max_actions is None else int(max_actions)
+        for _, p in scored:
+            if p.asset_id in used:
+                continue
+            used.add(p.asset_id)
+            out.append(p)
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+        batch = self.act_batch(obs, max_actions=1)
+        return batch[0] if batch else None
 
     def on_receipt(self, receipt: Dict[str, Any]) -> None:
         for cand in self._candidates:
@@ -523,6 +678,98 @@ class PACEControlPolicy:
             "tokens_out": 0,
             "cost_usd": 0.0,
         }
+
+
+class SynthesizedFactoryPolicy:
+    """COS<=3 build-time synthesized deterministic PolicyProtocol (0 LLM calls) for V5_FACTORY_SWARM."""
+
+    def __init__(self, variant_id: str = "V5_FACTORY_SWARM_COS3", max_rounds: int = 3) -> None:
+        self.variant_id = variant_id
+        self.max_rounds = min(3, max(1, int(max_rounds)))
+        self.tick_ms: int = 1000
+        self.max_stale_ticks: int = 0
+        self.synthesis_rounds: int = 0
+        self.setup_build_time_s: float = 0.0
+        self.selected_horizon_cap: int = 6
+        self._inner = HybridPlannerPolicy(variant_id=variant_id)
+        self._synthesize_and_verify()
+
+    def _synthesize_and_verify(self) -> None:
+        from swarm_rocket.verify_action import (
+            DEFAULT_RECIPES_PATH,
+            Goal,
+            Snapshot,
+            load_recipes_yaml,
+            verify_action,
+        )
+
+        t0 = time.perf_counter()
+        ind_recipes = load_recipes_yaml(DEFAULT_RECIPES_PATH, domain="industry")
+        mis_recipes = load_recipes_yaml(DEFAULT_RECIPES_PATH, domain="mission")
+
+        snap_ind = Snapshot(
+            tick=0, state_rev=1, model_rev=1, domain="industry", milestone_idx=0,
+            resources=(("batches", 0), ("energy", 6), ("metal", 2), ("ore", 2), ("parts", 1)),
+            reserves=(("energy", 1), ("parts", 0)),
+            assets=(("aux_unit", "ACTIVE"), ("extractor", "ACTIVE"), ("main_shop", "DAMAGED"), ("refinery", "ACTIVE")),
+            capacities=(("aux_unit", 1), ("extractor", 1), ("main_shop", 1), ("refinery", 1)),
+            queues=(), obs_ages=(), solar_gen=2, battery_cap=12, horizon_deadline=6,
+        )
+        snap_mis = Snapshot(
+            tick=0, state_rev=1, model_rev=1, domain="mission", milestone_idx=0,
+            resources=(("energy", 8), ("fuel", 11)),
+            reserves=(("energy", 2), ("fuel", 2)),
+            assets=(("pad_isru", "ACTIVE"), ("solar", "ACTIVE"), ("thruster", "ACTIVE"), ("vehicle", "ACTIVE")),
+            capacities=(("pad_isru", 1), ("solar", 1), ("thruster", 1), ("vehicle", 1)),
+            queues=(), obs_ages=(), solar_gen=1, battery_cap=15, horizon_deadline=9,
+        )
+
+        best_score = -1
+        best_h = 6
+        candidates_h = (5, 6, 5)[: self.max_rounds]
+        for rnd, h_cap in enumerate(candidates_h, start=1):
+            self.synthesis_rounds = rnd
+            if not _planner_mode_is_fsm_only():
+                from swarm_rocket.planner_industry_milp import Budget
+                from swarm_rocket.planner_mission_astar import rhc_astar
+
+                p_ind = self._inner.industry_policy.daemon.solve(
+                    snap_ind, Goal(target_batches=6, deadline_tick=6), ind_recipes, budget=Budget(horizon_cap=h_cap)
+                )
+                p_mis = rhc_astar(snap_mis, Goal(target_milestone=6, deadline_tick=9), mis_recipes, horizon_cap=h_cap)
+                ok_ind = p_ind.first_action is not None and verify_action(snap_ind, p_ind.first_action, ind_recipes).ok
+                ok_mis = p_mis.first_action is not None and verify_action(snap_mis, p_mis.first_action, mis_recipes).ok
+                if ok_ind and ok_mis:
+                    score = (-p_ind.estimated_cost[0]) + (-p_mis.estimated_cost[0])
+                    if score > best_score:
+                        best_score = score
+                        best_h = h_cap
+        self.selected_horizon_cap = best_h
+        if not _planner_mode_is_fsm_only() and hasattr(self._inner.industry_policy, "horizon_cap"):
+            self._inner.industry_policy.horizon_cap = best_h
+        if not _planner_mode_is_fsm_only() and hasattr(self._inner.mission_policy, "horizon_cap"):
+            self._inner.mission_policy.horizon_cap = best_h
+        self.setup_build_time_s = round(max(1e-6, time.perf_counter() - t0), 6)
+
+    def reset(self, scenario_meta: Optional[Dict[str, Any]] = None, seed: int = 0, cache_mode: str = "cold") -> None:
+        self._inner.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
+
+    def act_batch(self, obs: ObservationEnvelope, max_actions: Optional[int] = None) -> List[ActionProposal]:
+        return self._inner.act_batch(obs, max_actions=max_actions)
+
+    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+        return self._inner.act(obs)
+
+    def on_receipt(self, receipt: Dict[str, Any]) -> None:
+        self._inner.on_receipt(receipt)
+
+    def telemetry_snapshot(self) -> Dict[str, Any]:
+        tel = self._inner.telemetry_snapshot()
+        tel["synthesis_rounds"] = self.synthesis_rounds
+        tel["setup_build_time_s"] = self.setup_build_time_s
+        tel["selected_horizon_cap"] = self.selected_horizon_cap
+        tel["api_calls"] = 0
+        return tel
 
 
 VariantFactory = Callable[[], Any]
@@ -565,11 +812,12 @@ def resolve_variant(variant_id: str) -> Any:
             use_advisor_layer=True,
         )
     if base_id == "V5_FACTORY_SWARM":
+        syn_pol = SynthesizedFactoryPolicy(variant_id=f"{variant_id}_COS3", max_rounds=3)
         return CoordinatedSwarmPolicy(
             variant_id=variant_id,
-            backbone=HybridPlannerPolicy(variant_id=f"{variant_id}_PLANNER"),
+            backbone=syn_pol,
             use_advisor_layer=False,
-            setup_build_time_s=0.0,
+            setup_build_time_s=syn_pol.setup_build_time_s,
         )
     if base_id == "PACE_CONTROL":
         return PACEControlPolicy(variant_id=variant_id)
@@ -582,6 +830,27 @@ def resolve_variant(variant_id: str) -> Any:
 def compute_final_milestone(scenario_id: str, world: Any) -> int:
     """Map scenario state to canonical final_milestone in 0..4."""
     state = getattr(world, "state", {})
+    if scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS"):
+        batches = int(state.get("batches", 0))
+        if scenario_id == "S10_PARALLEL_PLANT_M6_16":
+            if batches >= 36:
+                return 4
+            if batches >= 24:
+                return 3
+            if batches >= 12:
+                return 2
+            if batches >= 4:
+                return 1
+            return 0
+        if batches >= 28:
+            return 4
+        if batches >= 20:
+            return 3
+        if batches >= 12:
+            return 2
+        if batches >= 4:
+            return 1
+        return 0
     if scenario_id in _INDUSTRY_SCENARIOS:
         if bool(state.get("success", False)):
             return 4
@@ -722,6 +991,28 @@ class EpisodeSpec:
     is_probe: bool = False
 
 
+def _deterministic_wall_clock_sim_ms(variant_id: str, policy: Any, dt_dec_ms: float) -> float:
+    """Return a deterministic simulated decision latency (ms) preserving A/A parity."""
+    if _planner_mode_is_fsm_only():
+        return 15.0
+    base_id = str(variant_id).split("#", 1)[0]
+    profiles = {
+        "V1_RULES_FSM": 15.0,
+        "V2_RHC_ASTAR": 60.0,
+        "V2_SEARCH_HORIZON": 60.0,
+        "V3_SWARM_COORD": 90.0,
+        "V4A_HYBRID_ADV_OFF": 90.0,
+        "V4B_HYBRID_ADV_ON": 120.0,
+        "V5_FACTORY_SWARM": 90.0,
+        "PACE_CONTROL": 105.0,
+    }
+    if base_id in profiles:
+        return profiles[base_id]
+    if getattr(policy, "uses_coordinator", False):
+        return 160.0
+    return 40.0
+
+
 def run_single_episode(
     spec: EpisodeSpec,
     run_id: str,
@@ -731,6 +1022,8 @@ def run_single_episode(
     max_wall_s: float = 45.0,
     policy_instance: Optional[Any] = None,
     transport_hook: Optional[Callable[[Any], None]] = None,
+    scenario_params: Optional[Mapping[str, Any]] = None,
+    max_actions_per_tick: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute one episode through SwarmAdapter (and SequentialSwarmCoordinator for V3-V5) and emit canonical record."""
     episode_id = f"{run_id}-{spec.scenario_id}-s{spec.seed}-{spec.variant_id}-{spec.clock_mode}-{spec.knowledge_regime}-{spec.cache_phase}"
@@ -738,7 +1031,13 @@ def run_single_episode(
     t_ep_start = time.perf_counter()
 
     try:
-        world = create_scenario_world(spec.scenario_id, match_id=episode_id, seed=spec.seed, crn=crn)
+        world = create_scenario_world(
+            spec.scenario_id,
+            match_id=episode_id,
+            seed=spec.seed,
+            crn=crn,
+            params=scenario_params,
+        )
         tick_ms = int(getattr(world.clock, "tick_ms", 1000))
         support_rev = bool(getattr(world, "support_revision", True))
         support_idem = bool(getattr(world, "support_idempotency", True))
@@ -783,6 +1082,15 @@ def run_single_episode(
         failure_codes: List[str] = []
 
         use_coord = bool(getattr(policy, "uses_coordinator", False))
+        eff_max_actions: Optional[int] = (
+            max_actions_per_tick
+            if max_actions_per_tick is not None
+            else (
+                None
+                if spec.scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS")
+                else 1
+            )
+        )
         max_steps = int(world.state.get("max_ticks", 25)) * 2 + 10
         steps = 0
 
@@ -797,13 +1105,27 @@ def run_single_episode(
                 jsonl_path=str(ledger_dir / "ledger.jsonl"),
             )
             env_wrapper = AdapterEnvWrapper(adapter, unit_id=unit_id)
-            coordinator = create_coordinator(
-                "swarm-3",
-                env=env_wrapper,
-                ledger=ledger,
-                unit_id=unit_id,
-                auto_confirm_accepted=True,
+            from swarm_rocket.coordinator import SingleWriterCoordinator
+            from swarm_rocket.coordinator_swarm import SequentialSwarmCoordinator
+
+            coord_cap = (
+                int(eff_max_actions)
+                if eff_max_actions is not None
+                else max(1, len(raw_init.get("assets", {})))
             )
+            coord_kwargs: Dict[str, Any] = {
+                "env": env_wrapper,
+                "ledger": ledger,
+                "unit_id": unit_id,
+                "auto_confirm_accepted": False,
+                "max_actions_per_cycle": coord_cap,
+            }
+            if (
+                "confirm_mode" in inspect.signature(SingleWriterCoordinator.__init__).parameters
+                and "confirm_mode" in inspect.signature(SequentialSwarmCoordinator.__init__).parameters
+            ):
+                coord_kwargs["confirm_mode"] = "next_obs"
+            coordinator = create_coordinator("swarm-3", **coord_kwargs)
 
         try:
             while not world.state.get("done", False) and steps < max_steps:
@@ -814,18 +1136,27 @@ def run_single_episode(
                 obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
 
                 t_dec0 = time.perf_counter()
-                prop = policy.act(obs)
+                proposals = dispatch_act_batch(policy, obs, max_actions=eff_max_actions)
                 dt_dec_ms = (time.perf_counter() - t_dec0) * 1000.0
                 decision_latencies_ms.append(dt_dec_ms)
+                prop = proposals[0] if proposals else None
 
                 if spec.clock_mode in ("wall_clock_sim", "wall_clock_real") and hasattr(world, "advance_world"):
-                    sim_dt_ms = int(round(dt_dec_ms))
-                    if sim_dt_ms > 0:
+                    if spec.clock_mode == "wall_clock_sim":
+                        sim_dt_ms = _deterministic_wall_clock_sim_ms(spec.variant_id, policy, dt_dec_ms)
+                    else:
+                        sim_dt_ms = (
+                            float(dt_dec_ms)
+                            if hasattr(world, "_accum_ms")
+                            else float(int(round(dt_dec_ms)))
+                        )
+                    if sim_dt_ms > 0.0:
                         world.advance_world(sim_dt_ms)
                         if world.state.get("done", False):
                             break
 
-                if prop is None:
+                has_private_channels = spec.scenario_id == "S11_SHIPYARD_PRIVATE_CHANNELS" and use_coord
+                if not proposals and not has_private_channels:
                     if hasattr(world, "step_tick"):
                         world.step_tick()
                     else:
@@ -837,7 +1168,19 @@ def run_single_episode(
 
                 if use_coord and coordinator is not None:
                     t_rec0 = time.perf_counter()
-                    spec_fns = policy.build_specialist_fns(obs, prop)
+                    if "role_obs_fn" in inspect.signature(policy.build_specialist_fns).parameters:
+                        spec_fns = policy.build_specialist_fns(
+                            obs,
+                            proposals,
+                            role_obs_fn=lambda role: adapter.observe(role, current_world_ms=world.clock.world_ts_ms),
+                        )
+                    else:
+                        if prop is None:
+                            if hasattr(world, "step_tick"):
+                                world.step_tick()
+                            steps += 1
+                            continue
+                        spec_fns = policy.build_specialist_fns(obs, prop)
                     cycle_res = asyncio.run(coordinator.execute_cycle(episode_id, spec_fns))
                     policy.record_cycle_stats(cycle_res)
 
@@ -863,33 +1206,104 @@ def run_single_episode(
                                     recovery_max_ms = max(recovery_max_ms, rec_ms)
 
                     next_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
+                    rec_outcomes = asyncio.run(
+                        coordinator.reconcile_unresolved(
+                            episode_id,
+                            live_obs=next_obs,
+                            include_pre_dispatch=False,
+                        )
+                    )
+                    if hasattr(coordinator, "archive"):
+                        existing_aids = {
+                            str(e.extra.get("action_id", ""))
+                            for e in coordinator.archive.top_k(episode_id, k=1000)
+                        }
+                        from swarm_rocket.verified_archive import make_strategy_hash
+
+                        for r_aid, r_st in rec_outcomes:
+                            if (
+                                r_st in (AckStatus.RECONCILED_APPLIED.value, AckStatus.COMMITTED.value)
+                                and r_aid not in existing_aids
+                            ):
+                                intent_row = ledger.get_intent(r_aid) if ledger is not None else None
+                                act_name = str(intent_row["action_type"]) if intent_row else (prop.action_type if prop else "UNKNOWN")
+                                a_id = str(intent_row["asset_id"]) if intent_row else (prop.asset_id if prop else unit_id)
+                                orig = str(intent_row["origin"]) if intent_row else (prop.origin if prop else unit_id)
+                                steps_t = (act_name,)
+                                coordinator.archive.record_verified(
+                                    match_id=episode_id,
+                                    milestone=len(next_obs.milestones),
+                                    cycles=int(next_obs.world_tick),
+                                    energy_margin_kj=float(next_obs.resources.get("energy_kj", 0.0)),
+                                    strategy_hash=make_strategy_hash(steps_t),
+                                    verified_steps=steps_t,
+                                    extra={
+                                        "action_id": r_aid,
+                                        "asset_id": a_id,
+                                        "origin": orig,
+                                        "mode": getattr(coordinator, "mode", "swarm-3"),
+                                        "reconciled": True,
+                                    },
+                                    verified=True,
+                                )
+                                existing_aids.add(r_aid)
+                        if hasattr(policy, "_archive_entries"):
+                            policy._archive_entries = max(
+                                int(policy._archive_entries),
+                                int(coordinator.archive.count(episode_id)),
+                            )
                     approved_ids = cycle_res.get("approved", ())
-                    ev_aid = str(approved_ids[0]) if approved_ids else prop.proposal_id
+                    ev_aid = str(approved_ids[0]) if approved_ids else (prop.proposal_id if prop else "cycle")
                 else:
-                    cmd, local_rej = adapter.validate(obs, prop, current_world_ms=world.clock.world_ts_ms)
-                    if local_rej is not None or cmd is None:
-                        rejected_actions += 1
+                    submitted_cmds = []
+                    for p_idx, cur_prop in enumerate(proposals):
+                        cur_obs = obs if p_idx == 0 else adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
+                        if p_idx > 0 and cur_prop.expected_rev != cur_obs.state_rev:
+                            cur_prop = ActionProposal(
+                                proposal_id=cur_prop.proposal_id,
+                                origin=cur_prop.origin,
+                                asset_id=cur_prop.asset_id,
+                                action_type=cur_prop.action_type,
+                                params=dict(cur_prop.params),
+                                resource_req=dict(cur_prop.resource_req),
+                                precondition=dict(cur_prop.precondition),
+                                expected_rev=cur_obs.state_rev,
+                                expires_at_tick=cur_prop.expires_at_tick,
+                                ttl_ms=cur_prop.ttl_ms,
+                                priority=cur_prop.priority,
+                                veto_assets=cur_prop.veto_assets,
+                                expected_post=dict(cur_prop.expected_post),
+                                evidence=dict(cur_prop.evidence),
+                                advisor_meta=dict(cur_prop.advisor_meta),
+                            )
+                        cmd, local_rej = adapter.validate(cur_obs, cur_prop, current_world_ms=world.clock.world_ts_ms)
+                        if local_rej is not None or cmd is None:
+                            rejected_actions += 1
+                            if hasattr(policy, "on_receipt"):
+                                policy.on_receipt(local_rej.to_dict() if local_rej else {"state": "LOCAL_REJECT_INVALID"})
+                            continue
+
+                        t_rec0 = time.perf_counter()
+                        receipt = adapter.submit(cmd)
+                        submitted_cmds.append(cmd)
                         if hasattr(policy, "on_receipt"):
-                            policy.on_receipt(local_rej.to_dict() if local_rej else {"state": "LOCAL_REJECT_INVALID"})
+                            policy.on_receipt(receipt.to_dict())
+
+                        if receipt.state in (
+                            AckStatus.REJECTED_STALE.value,
+                            AckStatus.REJECTED_CONFLICT.value,
+                            AckStatus.REJECTED_INVALID.value,
+                            AckStatus.EXPIRED.value,
+                        ):
+                            rejected_actions += 1
+                            if receipt.state == AckStatus.REJECTED_STALE.value and "F_REV_CONFLICT" not in failure_codes:
+                                failure_codes.append("F_REV_CONFLICT")
+
+                    if not submitted_cmds:
                         if hasattr(world, "step_tick"):
                             world.step_tick()
                         steps += 1
                         continue
-
-                    t_rec0 = time.perf_counter()
-                    receipt = adapter.submit(cmd)
-                    if hasattr(policy, "on_receipt"):
-                        policy.on_receipt(receipt.to_dict())
-
-                    if receipt.state in (
-                        AckStatus.REJECTED_STALE.value,
-                        AckStatus.REJECTED_CONFLICT.value,
-                        AckStatus.REJECTED_INVALID.value,
-                        AckStatus.EXPIRED.value,
-                    ):
-                        rejected_actions += 1
-                        if receipt.state == AckStatus.REJECTED_STALE.value and "F_REV_CONFLICT" not in failure_codes:
-                            failure_codes.append("F_REV_CONFLICT")
 
                     next_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
                     outcomes: List[ReconcileOutcome] = adapter.reconcile(next_obs)
@@ -898,7 +1312,7 @@ def run_single_episode(
                             recovery_count += 1
                             rec_ms = (time.perf_counter() - t_rec0) * 1000.0
                             recovery_max_ms = max(recovery_max_ms, rec_ms)
-                    ev_aid = cmd.action_id
+                    ev_aid = submitted_cmds[0].action_id
 
                 cur_m = compute_final_milestone(spec.scenario_id, world)
                 if cur_m >= 1 and ttfh_world_s is None:
@@ -916,10 +1330,19 @@ def run_single_episode(
 
                 steps += 1
         finally:
-            if ledger is not None:
-                ledger.close()
-            if ledger_tmp_dir is not None:
-                ledger_tmp_dir.cleanup()
+            try:
+                if coordinator is not None and ledger is not None:
+                    asyncio.run(coordinator.reconcile_unresolved(episode_id))
+                    if hasattr(coordinator, "archive") and hasattr(policy, "_archive_entries"):
+                        policy._archive_entries = max(
+                            int(policy._archive_entries),
+                            int(coordinator.archive.count(episode_id)),
+                        )
+            finally:
+                if ledger is not None:
+                    ledger.close()
+                if ledger_tmp_dir is not None:
+                    ledger_tmp_dir.cleanup()
 
         final_obs = adapter.observe(unit_id, current_world_ms=world.clock.world_ts_ms)
         raw_m = compute_final_milestone(spec.scenario_id, world)
@@ -967,7 +1390,15 @@ def run_single_episode(
             "final_milestone": int(m),
             "completed": int(c),
             "internal_score": float(s_int),
-            "score_official": None,
+            "score_official": (
+                round(
+                    float(world.state.get("batches", 0))
+                    + 2.0 * float(max(0, int(world.state.get("solar_arrays", 1)) - 1)),
+                    2,
+                )
+                if spec.scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS")
+                else None
+            ),
             "world_clock_s": float(w_s),
             "ttfh_world_s": ttfh_world_s,
             "ttfh_starter_min": None,
@@ -1108,16 +1539,32 @@ def build_episode_specs(
                     for know in knows:
                         cells.append((sid, s, clk, know, False))
     else:
+        if suite == "e5_ensemble" and holdout_dir is None and not allow_builtin_holdout:
+            raise ValueError(
+                "Suite 'e5_ensemble' includes holdout S5-S8 scenarios; pass --holdout-dir from unseal_archive()"
+            )
+
+        holdout_data = _load_holdout_dir(holdout_dir) if holdout_dir is not None else None
         scen_list = list(PUBLIC_SCENARIOS)
-        if holdout_dir is not None or allow_builtin_holdout:
+        if suite == "e5_ensemble" or holdout_dir is not None or allow_builtin_holdout:
             scen_list.extend(HOLDOUT_SCENARIOS)
-        seed_blocks = eval_alloc.get("smoke_test", {}).get("seed_blocks", {})
+
+        smoke_seed_blocks = eval_alloc.get("smoke_test", {}).get("seed_blocks", {})
+        sel_seed_blocks = eval_alloc.get("selection_benchmark", {}).get("seed_blocks", {})
+        holdout_seed_blocks = holdout_data.get("seed_blocks", {}) if holdout_data is not None else {}
+
         for idx, sid in enumerate(scen_list):
             sc_meta = scenarios_cfg.get(sid, {})
             clks = list(clock_modes) if clock_modes else [str(sc_meta.get("clock_mode", "sim_clock"))]
             knows = list(knowledge_regimes) if knowledge_regimes else [str(sc_meta.get("knowledge_regime", "known"))]
-            lo, hi = seed_blocks.get(sid, [20000 + idx * 100, 20003 + idx * 100])
-            for s in range(int(lo), int(hi) + 1):
+            if sid in HOLDOUT_SCENARIOS:
+                default_lo = 34000 + (idx - len(PUBLIC_SCENARIOS)) * 1000
+                lo, hi = holdout_seed_blocks.get(sid, sel_seed_blocks.get(sid, [default_lo, default_lo + 59]))
+                hi_slice = min(int(hi), int(lo) + 3)
+            else:
+                lo, hi = smoke_seed_blocks.get(sid, [20000 + idx * 100, 20003 + idx * 100])
+                hi_slice = min(int(hi), int(lo) + 3)
+            for s in range(int(lo), hi_slice + 1):
                 for clk in clks:
                     for know in knows:
                         cells.append((sid, s, clk, know, False))
@@ -1170,6 +1617,9 @@ def run_evaluation(
     run_id = f"run-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:6]}"
 
     hdir = Path(holdout_dir) if holdout_dir is not None else None
+    holdout_params: Dict[str, Any] = {}
+    if hdir is not None:
+        holdout_params = dict(_load_holdout_dir(hdir).get("parameters", {}))
     specs = build_episode_specs(
         manifest=manifest,
         suite=suite,
@@ -1200,6 +1650,7 @@ def run_evaluation(
                     horizon_s=horizon_s,
                     max_wall_s=max_wall_s,
                     policy_instance=policy_cache[key],
+                    scenario_params=holdout_params.get(sp.scenario_id),
                 )
             )
     elif workers > 1:
@@ -1211,6 +1662,7 @@ def run_evaluation(
                 config_sha256=config_sha,
                 horizon_s=horizon_s,
                 max_wall_s=max_wall_s,
+                scenario_params=holdout_params.get(sp.scenario_id),
             )
 
         with ThreadPoolExecutor(max_workers=int(workers)) as pool:
@@ -1224,6 +1676,7 @@ def run_evaluation(
                 config_sha256=config_sha,
                 horizon_s=horizon_s,
                 max_wall_s=max_wall_s,
+                scenario_params=holdout_params.get(sp.scenario_id),
             )
             for sp in specs
         ]

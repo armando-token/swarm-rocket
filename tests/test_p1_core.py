@@ -1050,3 +1050,324 @@ def test_b7_challenger_scenario_c_nivel0_second_action_lost_ack(tmp_path: Path) 
 
     asyncio.run(_run())
 
+
+# ---------------------------------------------------------------------------
+# 8. Milestone 2 (M3 & M6): Retry Nonce, confirm_mode, Solar Tolerance, Reserves
+# ---------------------------------------------------------------------------
+def test_m6_retry_nonce_action_id_and_ledger_prepare_retry(tmp_path: Path) -> None:
+    from swarm_rocket.ledger import make_retry_proposal_id
+
+    base_aid = make_action_id("match-asp-042", 15, "maintenance", "fab_press_1", "INSPECT_AND_CONDITION")
+    assert base_aid == "act-8261b85087d61788"
+    att1_aid = make_action_id("match-asp-042", 15, "maintenance", "fab_press_1", "INSPECT_AND_CONDITION", attempt=1)
+    att2_aid = make_action_id("match-asp-042", 15, "maintenance", "fab_press_1", "INSPECT_AND_CONDITION", attempt=2)
+    assert att1_aid != base_aid and att2_aid != att1_aid
+    assert make_retry_proposal_id("prop-1", 1) == "prop-1#att1"
+    assert make_retry_proposal_id("prop-1#att1", 2) == "prop-1#att2"
+
+    ledger = DurableLedger(str(tmp_path / "retry.sqlite"), str(tmp_path / "retry.jsonl"))
+    try:
+        cmd0 = ActionCommand(
+            match_id="match-retry",
+            action_id=make_action_id("match-retry", 5, "ops", "miner-1", "mine_ore"),
+            proposal_id="prop-mine",
+            origin="ops",
+            asset_id="miner-1",
+            action_type="mine_ore",
+            resource_req={"energy_kj": 7200.0},
+            expected_rev=5,
+            expires_at_tick=8,
+        )
+        ok0, r0 = ledger.write_intent(cmd0, {"state_rev": 5})
+        assert ok0 and r0 == "OK"
+
+        # Active intent cannot be retried
+        with pytest.raises(ValueError):
+            ledger.prepare_retry(cmd0)
+
+        # Explicitly rejected intent CAN be retried at the same state_rev without uq_prop collision
+        ledger.update_status(cmd0.action_id, AckStatus.RECONCILED_NOT_APPLIED.value, 5, {"reason": "REJECTED_CONFLICT"})
+        cmd1 = ledger.prepare_retry(cmd0)
+        assert cmd1.proposal_id == "prop-mine#att1"
+        assert cmd1.action_id == make_action_id("match-retry", 5, "ops", "miner-1", "mine_ore", attempt=1)
+        ok1, r1 = ledger.write_intent(cmd1, {"state_rev": 5})
+        assert ok1 and r1 == "OK"
+
+        ledger.update_status(cmd1.action_id, AckStatus.RECONCILED_NOT_APPLIED.value, 5, {"reason": "EXPIRED"})
+        cmd2 = ledger.prepare_retry(cmd1)
+        assert cmd2.proposal_id == "prop-mine#att2"
+        ok2, r2 = ledger.write_intent(cmd2, {"state_rev": 5})
+        assert ok2 and r2 == "OK"
+    finally:
+        ledger.close()
+
+
+def test_m3_adapter_confirm_mode_next_obs_and_solar_nivel0_tolerance(tmp_path: Path) -> None:
+    class _SilentRejectTransport:
+        supports_action_lookup = False
+
+        def __init__(self) -> None:
+            self.tick = 1
+            self.rev = 10
+            self.apply_effect = False
+
+        def observe(self, unit_id: str) -> Dict[str, Any]:
+            return {
+                "match_id": "m-nextobs",
+                "state_rev": self.rev,
+                "world_tick": self.tick,
+                "world_ts_ms": self.tick * 1000,
+                "observed_at_world_ms": self.tick * 1000,
+                "unit_id": unit_id,
+                "phase": "INDUSTRIAL",
+                "resources": {"energy_kj": 21600.0, "ore": 2.0, "parts": 1.0},
+                "assets": {"miner-1": {"asset_id": "miner-1", "kind": "miner", "availability": "IDLE"}},
+                "state": {"ore": 2.0},
+                "last_applied_action_ids": [],
+            }
+
+        def submit(self, cmd: ActionCommand) -> SubmitReceipt:
+            return SubmitReceipt(
+                match_id=cmd.match_id,
+                action_id=cmd.action_id,
+                state=AckStatus.ACCEPTED.value,
+                server_revision=self.rev,
+                server_world_tick=self.tick,
+            )
+
+    ledger = DurableLedger(str(tmp_path / "nextobs.sqlite"), str(tmp_path / "nextobs.jsonl"))
+    try:
+        tr = _SilentRejectTransport()
+        ad = SwarmAdapter(
+            tr,
+            tick_ms=1000,
+            max_obs_age_ms=2000,
+            server_supports_revision=False,
+            server_supports_idempotency=False,
+            ledger=ledger,
+            confirm_mode="next_obs",
+        )
+        o0 = ad.observe("ops", current_world_ms=1000)
+        prop = ActionProposal(
+            proposal_id="p-mine-nextobs",
+            origin="ops",
+            asset_id="miner-1",
+            action_type="mine_ore",
+            resource_req={"energy_kj": 7200.0},
+            expected_rev=10,
+            expires_at_tick=3,
+            ttl_ms=2000,
+        )
+        cmd, rej = ad.validate(o0, prop, current_world_ms=1000)
+        assert rej is None and cmd is not None
+        rec = ad.submit(cmd)
+        assert rec.state == AckStatus.ACCEPTED.value
+        assert ledger.get_intent(cmd.action_id)["status"] == "IN_FLIGHT_ACKED"
+
+        # Pre-expiry with NO observed effect: remains IN_FLIGHT_ACKED / PENDING
+        tr.tick = 2
+        out1 = ad.reconcile(ad.observe("ops", current_world_ms=2000))
+        assert len(out1) == 1 and out1[0].state == AckStatus.PENDING.value
+        assert ledger.get_intent(cmd.action_id)["status"] == "IN_FLIGHT_ACKED"
+
+        # Post-expiry without effect: transitions cleanly to RECONCILED_NOT_APPLIED
+        tr.tick = 4
+        out2 = ad.reconcile(ad.observe("ops", current_world_ms=4000))
+        assert len(out2) == 1 and out2[0].state == AckStatus.RECONCILED_NOT_APPLIED.value
+        assert ledger.get_intent(cmd.action_id)["status"] == AckStatus.RECONCILED_NOT_APPLIED.value
+
+        # Passive solar recharge in ScenarioC Nivel 0 must reconcile cleanly (no AMBIGUOUS_HALT)
+        wc = ScenarioCIndustrialOps("m-solar", seed=99, support_revision=False, support_idempotency=False)
+        for _ in range(wc.fault_trigger_tick):
+            wc.step_tick()
+        tr_c = LocalSimTransport(wc, supports_action_lookup=False)
+        ad_c = SwarmAdapter(
+            tr_c,
+            tick_ms=1000,
+            max_obs_age_ms=2000,
+            server_supports_revision=False,
+            server_supports_idempotency=False,
+            ledger=ledger,
+            confirm_mode="next_obs",
+        )
+        oc0 = ad_c.observe("maint", current_world_ms=wc.clock.world_ts_ms)
+        prop_rep = ActionProposal(
+            proposal_id="p-rep-solar",
+            origin="maint",
+            asset_id="fab-1",
+            action_type="repair_asset",
+            resource_req={"energy_kj": 2.0 * ENERGY_KWH_TO_KJ, "parts": 1.0},
+            expected_post={"availability": "IDLE", "fault_code": None},
+            ttl_ms=2000,
+        )
+        cmd_rep, _ = ad_c.validate(oc0, prop_rep, current_world_ms=wc.clock.world_ts_ms)
+        assert cmd_rep is not None
+        ad_c.submit(cmd_rep)
+        wc.step_tick()  # Adds +3 kWh solar recharge (+10800 kJ) before next_obs!
+        oc1 = ad_c.observe("maint", current_world_ms=wc.clock.world_ts_ms)
+        out_solar = ad_c.reconcile(oc1)
+        assert len(out_solar) == 1 and out_solar[0].state == AckStatus.RECONCILED_APPLIED.value
+        assert ledger.get_intent(cmd_rep.action_id)["status"] == AckStatus.COMMITTED.value
+    finally:
+        ledger.close()
+
+
+def test_m3_m6_coordinator_reserves_archive_gating_and_adapter_wrapper(tmp_path: Path) -> None:
+    async def _run() -> None:
+        ledger = DurableLedger(str(tmp_path / "m6.sqlite"), str(tmp_path / "m6.jsonl"))
+        env = AsyncMockEnv(supports_idempotency=False, supports_action_lookup=False, initial_energy_kj=36000.0)
+        coord = SingleWriterCoordinator(env, ledger, max_actions_per_cycle=2, confirm_mode="next_obs")
+        assert coord.auto_confirm_accepted is False
+
+        snap = {
+            "match_id": "m-rsv",
+            "state_rev": 1,
+            "world_tick": 0,
+            "resources": {
+                "energy_kj": 10000.0,
+                "fuel_kg": 25.0,
+                "propellant_kg": 15.0,
+                "ore": 4.0,
+                "refined": 2.0,
+                "metal": 3.0,
+                "parts": 2.0,
+            },
+            "reserves": {
+                "energy_kj": 3600.0,
+                "fuel_kg": 18.0,
+                "propellant_kg": 10.0,
+                "ore": 2.0,
+                "refined": 1.0,
+                "metal": 2.0,
+                "parts": 1.0,
+            },
+            "assets": {
+                "a1": {"asset_id": "a1", "kind": "k", "availability": "IDLE"},
+                "a2": {"asset_id": "a2", "kind": "k", "availability": "IDLE"},
+                "a3": {"asset_id": "a3", "kind": "k", "availability": "IDLE"},
+                "a4": {"asset_id": "a4", "kind": "k", "availability": "IDLE"},
+            },
+        }
+        proposals = [
+            ActionProposal("p-log", "logistics", "bus", "ATTEST_ENERGY", expected_rev=1),
+            ActionProposal("p-mnt", "maintenance", "bus", "ATTEST_HEALTH", expected_rev=1),
+            # Exceeds fuel_kg reserve (25 - 18 = 7 alloc < 10)
+            ActionProposal("p-fuel", "operations", "a1", "mine_ore", resource_req={"fuel_kg": 10.0}, expected_rev=1, priority=90),
+            # Exceeds parts reserve (2 - 1 = 1 alloc < 2)
+            ActionProposal("p-parts", "operations", "a2", "mine_ore", resource_req={"parts": 2.0}, expected_rev=1, priority=85),
+            # Fits within propellant_kg reserve (15 - 10 = 5 alloc >= 4) and refined reserve (2 - 1 = 1 >= 1)
+            ActionProposal(
+                "p-ok",
+                "operations",
+                "a3",
+                "mine_ore",
+                resource_req={"propellant_kg": 4.0, "refined": 1.0},
+                expected_rev=1,
+                priority=80,
+            ),
+            # Fails because refined remaining after p-ok is 1 - 1 = 0 < reserve 1 (alloc=0)
+            ActionProposal(
+                "p-ref-2",
+                "operations",
+                "a4",
+                "mine_ore",
+                resource_req={"refined": 1.0},
+                expected_rev=1,
+                priority=70,
+            ),
+        ]
+        approved, rejected, _ = coord.arbitrate(proposals, snap)
+        assert [c.proposal_id for c in approved] == ["p-ok"]
+        rej_reasons = [r for _, r in rejected]
+        assert "INSUFFICIENT_FUEL_KG_RESERVE" in rej_reasons
+        assert "INSUFFICIENT_PARTS_RESERVE" in rej_reasons
+        assert "INSUFFICIENT_REFINED_RESERVE" in rej_reasons
+
+        # SequentialSwarmCoordinator with confirm_mode="next_obs" gates VerifiedArchive on reconcile
+        wc = ScenarioCIndustrialOps("m-swarm-nextobs", seed=99, support_revision=False, support_idempotency=False)
+        tr_c = LocalSimTransport(wc, supports_action_lookup=False)
+        ad_c = SwarmAdapter(
+            tr_c,
+            tick_ms=1000,
+            max_obs_age_ms=2000,
+            server_supports_revision=False,
+            server_supports_idempotency=False,
+            ledger=ledger,
+            confirm_mode="next_obs",
+        )
+        c3 = create_coordinator("swarm-3", env=ad_c, ledger=ledger, confirm_mode="next_obs", unit_id="coordinator")
+        assert c3.auto_confirm_accepted is False
+
+        s0 = ad_c.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
+        res = await c3.execute_cycle(
+            "m-swarm-nextobs",
+            {
+                "logistics": lambda _ctx: [ActionProposal("pl", "logistics", "miner-1", "ATTEST_L", expected_rev=s0.state_rev)],
+                "maintenance": lambda _ctx: [ActionProposal("pm", "maintenance", "miner-1", "ATTEST_M", expected_rev=s0.state_rev)],
+                "operations": lambda _ctx: [
+                    ActionProposal(
+                        "po",
+                        "operations",
+                        "miner-1",
+                        "mine_ore",
+                        resource_req={"energy_kj": 7200.0},
+                        expected_rev=s0.state_rev,
+                        expires_at_tick=s0.world_tick + 2,
+                    )
+                ],
+            },
+        )
+        # Before reconcile_unresolved, ACCEPTED is IN_FLIGHT_ACKED and NOT yet in VerifiedArchive
+        assert res["archive_entries"] == []
+        assert c3.archive.count("m-swarm-nextobs") == 0
+        assert len(ledger.unresolved("m-swarm-nextobs")) == 1
+        assert len(ad_c.journal) >= 1  # AdapterEnvWrapper routed through adapter.submit()
+
+        # Advance tick with passive solar recharge (+10800 kJ) and reconcile -> commits & archives!
+        wc.step_tick()
+        rec_out = await c3.reconcile_unresolved("m-swarm-nextobs")
+        assert rec_out == [(res["approved"][0], AckStatus.RECONCILED_APPLIED.value)]
+        assert ledger.unresolved("m-swarm-nextobs") == []
+        assert c3.archive.count("m-swarm-nextobs") == 1
+        ledger.close()
+
+    asyncio.run(_run())
+
+
+def test_sdk_http_4xx_receipt_and_runner_bridge_with_ledger(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/actions":
+            data = json.loads(request.content.decode("utf-8"))
+            if data["action_type"] == "bad_req":
+                return httpx.Response(400, json={"reason_code": "bad_payload"})
+            if data["action_type"] == "conflict_req":
+                return httpx.Response(409, json={"reason_code": "asset_busy"})
+            if data["action_type"] == "stale_req":
+                return httpx.Response(422, json={"detail": "stale revision"})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tr = SDKHttpTransport(base_url="http://mock.local", client=client)
+    for act, expected_st in (
+        ("bad_req", AckStatus.REJECTED_INVALID.value),
+        ("conflict_req", AckStatus.REJECTED_CONFLICT.value),
+        ("stale_req", AckStatus.REJECTED_STALE.value),
+    ):
+        cmd = ActionCommand("m", f"a-{act}", f"p-{act}", "ops", "a1", act)
+        rcpt = tr.submit(cmd)
+        assert rcpt.state == expected_st
+    client.close()
+
+    # LocalRunnerBridge with ledger & confirm_mode="next_obs"
+    w = ScenarioAMilestones("match-bridge-ledger", seed=42)
+    ad = SwarmAdapter(LocalSimTransport(w), tick_ms=1000, confirm_mode="next_obs")
+    ledger = DurableLedger(str(tmp_path / "bridge.sqlite"), str(tmp_path / "bridge.jsonl"))
+    bridge = LocalRunnerBridge(ad, milestone_policy, clock_fn=lambda: w.clock.world_ts_ms, ledger=ledger)
+    r0 = bridge.step_once("commander-1")
+    assert r0 is not None and r0.state == AckStatus.ACCEPTED.value
+    assert ledger.unresolved("match-bridge-ledger") == []
+    row = ledger.get_intent(r0.action_id)
+    assert row is not None and row["status"] == AckStatus.COMMITTED.value
+    ledger.close()
+
+

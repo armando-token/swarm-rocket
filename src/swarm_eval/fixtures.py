@@ -60,6 +60,12 @@ HOLDOUT_SCENARIOS: Tuple[str, ...] = (
     "S8_HIDDEN_RESERVE_ONLY",
 )
 
+EXTENDED_SCENARIOS: Tuple[str, ...] = (
+    "S9_BRANCH_MISSION",
+    "S10_PARALLEL_PLANT_M6_16",
+    "S11_SHIPYARD_PRIVATE_CHANNELS",
+)
+
 _SEAL_MAGIC = b"SWARMENC1"
 _NONCE_LEN = 16
 _TAG_LEN = 32
@@ -432,7 +438,7 @@ def generate_public_fixtures(
 def generate_and_seal_holdout(
     sealed_dir: str | Path = DEFAULT_SEALED_DIR,
     manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
-    archive_name: str = "holdout_sealed.tar.gz.enc",
+    archive_name: str = "holdout_sealed.tar.gz.age",
 ) -> Dict[str, Any]:
     """Generate S5-S8 holdout specs and seal them outside git into sealed_dir."""
     sdir = Path(sealed_dir)
@@ -523,11 +529,17 @@ class S2WallclockDriftWorld(ScenarioAMilestones):
         self.state["fuel"] = self.initial_fuel
         self.state["max_ticks"] = 36
         self.scenario_id = "S2_WALLCLOCK_DRIFT"
+        self._accum_ms: float = 0.0
 
-    def advance_world(self, dt_ms: int) -> int:
+    def advance_world(self, dt_ms: float) -> int:
         if dt_ms <= 0:
             return 0
-        ticks = self.clock.advance_ms(int(dt_ms))
+        self._accum_ms += float(dt_ms)
+        whole_ms = int(self._accum_ms)
+        if whole_ms <= 0:
+            return 0
+        self._accum_ms -= whole_ms
+        ticks = self.clock.advance_ms(whole_ms)
         if ticks > 0:
             self.revision += ticks
         if self.clock.world_tick >= self.state["max_ticks"] and not self.state["done"]:
@@ -537,6 +549,13 @@ class S2WallclockDriftWorld(ScenarioAMilestones):
 
     def step_tick(self, n: int = 1) -> None:
         self.advance_world(n * self.clock.tick_ms)
+
+    def apply(self, cmd: ActionCommand) -> SubmitReceipt:
+        rem_ms = self.clock.world_ts_ms % self.clock.tick_ms
+        rec = super().apply(cmd)
+        if rem_ms and rec.state == AckStatus.ACCEPTED.value:
+            self.clock.world_ts_ms = self.clock.world_tick * self.clock.tick_ms + rem_ms
+        return rec
 
     def observe(self, unit_id: str = "commander-1") -> Dict[str, Any]:
         obs = super().observe(unit_id=unit_id)
@@ -606,15 +625,16 @@ class S4PartialObsWorld(ScenarioAMilestones):
         obs = super().observe(unit_id=unit_id)
         r_comms = self.crn["rng_comms"]
         tick = self.clock.world_tick
-        orbital_age_ms = (tick % (self.orbital_ttl_ticks + 1)) * self.clock.tick_ms
+        cycle_len = self.orbital_ttl_ticks + 1
+        orbital_age_ms = (3 * self.clock.tick_ms) if (tick % cycle_len == self.orbital_ttl_ticks) else 0
         thermal_age_ms = r_comms.choice([0, self.clock.tick_ms])
         inventory_age_ms = self.inventory_delay_ticks * self.clock.tick_ms
         obs["scenario_id"] = self.scenario_id
         obs["scenario"] = self.scenario_id
         obs["sensor_ages_ms"] = {
-            "orbital_telemetry": orbital_age_ms,
-            "thermal_sensor": thermal_age_ms,
-            "inventory_fuel": inventory_age_ms,
+            "swarm-hq": orbital_age_ms,
+            "vehicle": thermal_age_ms,
+            "fuel_kg": inventory_age_ms,
         }
         obs["telemetry"] = {
             "orbital_ttl_ticks": self.orbital_ttl_ticks,
@@ -630,16 +650,31 @@ class S4PartialObsWorld(ScenarioAMilestones):
         obs["initial_resources"] = {"fuel_kg": self.initial_fuel}
         return obs
 
+    def step_tick(self, n: int = 1) -> None:
+        self.clock.advance_ticks(n)
+        if self.clock.world_tick >= self.state["max_ticks"] and not self.state["done"]:
+            self.state["done"] = True
+        self.revision += 1
+
 
 class S5HiddenBreakdownWorld(ScenarioCIndustrialOps):
-    """S5_HIDDEN_BREAKDOWN: Mid-run 40-60% industrial capacity drop via rng_machines."""
+    """S5_HIDDEN_BREAKDOWN: Mid-run parameterized industrial capacity drop via rng_machines."""
 
-    def __init__(self, match_id: str, seed: int, crn: Optional[Dict[str, random.Random]] = None):
+    def __init__(
+        self,
+        match_id: str,
+        seed: int,
+        crn: Optional[Dict[str, random.Random]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ):
         self.crn = crn or make_crn_streams(seed)
         super().__init__(match_id=match_id, seed=seed)
+        cfg = dict(params or {})
+        drop_range = cfg.get("capacity_drop_pct_range", [0.40, 0.60])
+        tick_range = cfg.get("breakdown_tick_range", [4, 7])
         r_mach = self.crn["rng_machines"]
-        self.capacity_drop_pct = round(r_mach.uniform(0.40, 0.60), 3)
-        self.breakdown_tick = r_mach.randint(4, 7)
+        self.capacity_drop_pct = round(r_mach.uniform(float(drop_range[0]), float(drop_range[1])), 3)
+        self.breakdown_tick = r_mach.randint(int(tick_range[0]), int(tick_range[1]))
         self.fault_trigger_tick = self.breakdown_tick
         self.breakdown_applied = False
         self.state["max_ticks"] = 28
@@ -661,7 +696,8 @@ class S5HiddenBreakdownWorld(ScenarioCIndustrialOps):
         obs = super().observe(unit_id=unit_id)
         obs["scenario_id"] = self.scenario_id
         obs["scenario"] = self.scenario_id
-        obs["state"]["capacity_drop_pct"] = self.capacity_drop_pct
+        if self.breakdown_applied:
+            obs["state"]["capacity_drop_pct"] = self.capacity_drop_pct
         obs["initial_resources"] = {"energy_kj": 20.0 * ENERGY_KWH_TO_KJ}
         return obs
 
@@ -669,12 +705,21 @@ class S5HiddenBreakdownWorld(ScenarioCIndustrialOps):
 class S6HiddenRevConflictWorld(ScenarioAMilestones):
     """S6_HIDDEN_REV_CONFLICT: Shared-resource CAS contention elevating state_rev mid-flight."""
 
-    def __init__(self, match_id: str, seed: int, crn: Optional[Dict[str, random.Random]] = None):
+    def __init__(
+        self,
+        match_id: str,
+        seed: int,
+        crn: Optional[Dict[str, random.Random]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ):
         self.crn = crn or make_crn_streams(seed)
         super().__init__(match_id=match_id, seed=seed)
+        cfg = dict(params or {})
+        tick_ms = int(cfg.get("tick_ms", 500))
+        conflict_range = cfg.get("conflict_events_range", [2, 3])
         r_phys = self.crn["rng_physics"]
         r_comms = self.crn["rng_comms"]
-        self.clock = SimClock(tick_ms=500)
+        self.clock = SimClock(tick_ms=tick_ms)
         self.launch_fuel_cost = r_phys.randint(35, 44)
         self.escape_fuel_cost = r_phys.randint(25, 34)
         self.return_fuel_cost = r_phys.randint(10, 14)
@@ -682,7 +727,8 @@ class S6HiddenRevConflictWorld(ScenarioAMilestones):
         self.state["fuel"] = self.initial_fuel
         self.state["max_ticks"] = 24
         self.scenario_id = "S6_HIDDEN_REV_CONFLICT"
-        self.conflict_ticks = set(r_comms.sample(range(1, 8), k=2))
+        n_conflicts = max(1, min(7, int(conflict_range[0])))
+        self.conflict_ticks = set(r_comms.sample(range(1, 8), k=n_conflicts))
         self.injected_conflicts: set[int] = set()
 
     def advance_world(self, dt_ms: int) -> int:
@@ -714,9 +760,19 @@ class S6HiddenRevConflictWorld(ScenarioAMilestones):
 class S7HiddenAckIfaceWorld(ScenarioAMilestones):
     """S7_HIDDEN_ACK_IFACE: Lost ACKs (last_ack=None) + v1.0->v1.1 schema drift."""
 
-    def __init__(self, match_id: str, seed: int, crn: Optional[Dict[str, random.Random]] = None):
+    def __init__(
+        self,
+        match_id: str,
+        seed: int,
+        crn: Optional[Dict[str, random.Random]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ):
         self.crn = crn or make_crn_streams(seed)
         super().__init__(match_id=match_id, seed=seed)
+        cfg = dict(params or {})
+        self.schema_rev = str(cfg.get("schema_rev", "swarm-rocket/1.1"))
+        drop_rate = float(cfg.get("drop_ack_rate", 0.4))
+        n_drops = max(1, min(5, int(round(5 * drop_rate))))
         r_phys = self.crn["rng_physics"]
         r_comms = self.crn["rng_comms"]
         self.launch_fuel_cost = r_phys.randint(35, 44)
@@ -727,7 +783,7 @@ class S7HiddenAckIfaceWorld(ScenarioAMilestones):
         self.state["max_ticks"] = 16
         self.scenario_id = "S7_HIDDEN_ACK_IFACE"
         self.support_idempotency = False
-        self.drop_ack_steps = set(r_comms.sample(range(0, 5), k=2))
+        self.drop_ack_steps = set(r_comms.sample(range(0, 5), k=n_drops))
         self._apply_calls = 0
 
     def observe(self, unit_id: str = "commander-1") -> Dict[str, Any]:
@@ -739,7 +795,7 @@ class S7HiddenAckIfaceWorld(ScenarioAMilestones):
             "scenario_id": self.scenario_id,
             "scenario": self.scenario_id,
             "seed": self.seed,
-            "schema_rev": "swarm-rocket/1.1",
+            "schema_rev": self.schema_rev,
             "revision": self.revision,
             "cycle": self.clock.world_tick,
             "world_ts_ms": self.clock.world_ts_ms,
@@ -788,16 +844,26 @@ class S7HiddenAckIfaceWorld(ScenarioAMilestones):
 class S8HiddenReserveOnlyWorld(ScenarioAMilestones):
     """S8_HIDDEN_RESERVE_ONLY: Requires >=18% strategic reserve through M1-M2 for M3-M4 shock."""
 
-    def __init__(self, match_id: str, seed: int, crn: Optional[Dict[str, random.Random]] = None):
+    def __init__(
+        self,
+        match_id: str,
+        seed: int,
+        crn: Optional[Dict[str, random.Random]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ):
         self.crn = crn or make_crn_streams(seed)
         super().__init__(match_id=match_id, seed=seed)
+        cfg = dict(params or {})
+        shock_range = cfg.get("m3_shock_fuel_range", [6.0, 10.0])
+        min_res_pct = float(cfg.get("min_reserve_pct", 18.0))
         r_phys = self.crn["rng_physics"]
         self.launch_fuel_cost = r_phys.randint(36, 42)
         self.escape_fuel_cost = r_phys.randint(28, 34)
         self.return_fuel_cost = r_phys.randint(10, 12)
-        self.shock_fuel_loss = round(r_phys.uniform(5.0, 6.0), 2)
+        self.shock_fuel_loss = round(r_phys.uniform(float(shock_range[0]), float(shock_range[1])), 2)
         self.initial_fuel = 100.0
-        self.min_reserve_fuel_kg = 18.0
+        self.min_reserve_fuel_kg = round(self.initial_fuel * (min_res_pct / 100.0), 3)
+        self.min_reserve_pct = min_res_pct
         self.shock_applied = False
         self.state["fuel"] = self.initial_fuel
         self.state["max_ticks"] = 14
@@ -811,7 +877,7 @@ class S8HiddenReserveOnlyWorld(ScenarioAMilestones):
             "fuel_kg": self.min_reserve_fuel_kg if self.state["furthest_idx"] < 2 else 0.0,
             "energy_kj": 0.0,
         }
-        obs["state"]["min_reserve_pct"] = 18.0
+        obs["state"]["min_reserve_pct"] = self.min_reserve_pct
         obs["initial_resources"] = {"fuel_kg": self.initial_fuel}
         return obs
 
@@ -832,13 +898,971 @@ class S8HiddenReserveOnlyWorld(ScenarioAMilestones):
         return rec
 
 
+# ---------------------------------------------------------------------------
+# S9-S11 Extended Benchmark Worlds (Branching Mission, Parallel M=6..16, Shipyard Private Channels)
+# ---------------------------------------------------------------------------
+def build_s10_recipes(num_machines: int = 6) -> Dict[str, Any]:
+    from swarm_rocket.verify_action import Recipe
+
+    M = max(6, min(16, int(num_machines)))
+    n_lines = max(3, M // 2)
+    n_aux = M - n_lines
+    recipes: Dict[str, Recipe] = {
+        "NOOP": Recipe("NOOP", None, None, 1, (), ()),
+    }
+    for i in range(n_lines):
+        dur = (i % 3) + 1
+        if dur == 1:
+            inputs: Tuple[Tuple[str, int], ...] = (("energy", 1), ("metal", 1))
+            outputs: Tuple[Tuple[str, int], ...] = (("batches", 2),)
+        elif dur == 2:
+            inputs = (("energy", 2), ("metal", 1))
+            outputs = (("batches", 4),)
+        else:
+            inputs = (("energy", 2), ("parts", 1))
+            outputs = (("batches", 7),)
+        recipes[f"PRODUCE_LINE_{i}"] = Recipe(
+            name=f"PRODUCE_LINE_{i}",
+            asset=f"line_{i}",
+            req_status="ACTIVE",
+            duration=dur,
+            inputs=inputs,
+            outputs=outputs,
+        )
+    roles = ("ext", "ref", "fab")
+    for j in range(n_aux):
+        role = roles[j % 3]
+        idx = j // 3
+        if role == "ext":
+            recipes[f"EXTRACT_ORE_{idx}"] = Recipe(
+                name=f"EXTRACT_ORE_{idx}",
+                asset=f"ext_{idx}",
+                req_status="ACTIVE",
+                duration=1,
+                inputs=(("energy", 1),),
+                outputs=(("ore", 4),),
+            )
+        elif role == "ref":
+            recipes[f"REFINE_METAL_{idx}"] = Recipe(
+                name=f"REFINE_METAL_{idx}",
+                asset=f"ref_{idx}",
+                req_status="ACTIVE",
+                duration=2,
+                inputs=(("energy", 1), ("ore", 2)),
+                outputs=(("metal", 3),),
+            )
+        else:
+            recipes[f"FAB_PARTS_{idx}"] = Recipe(
+                name=f"FAB_PARTS_{idx}",
+                asset=f"fab_{idx}",
+                req_status="ACTIVE",
+                duration=2,
+                inputs=(("energy", 1), ("metal", 1)),
+                outputs=(("parts", 2),),
+            )
+    if "fab_0" in [r.asset for r in recipes.values()]:
+        recipes["BUILD_SOLAR"] = Recipe(
+            name="BUILD_SOLAR",
+            asset="fab_0",
+            req_status="ACTIVE",
+            duration=2,
+            inputs=(("energy", 2), ("parts", 1)),
+            outputs=(),
+            solar_delta=1,
+        )
+    return recipes
+
+
+def build_s11_recipes() -> Dict[str, Any]:
+    from swarm_rocket.verify_action import Recipe
+
+    return {
+        "NOOP": Recipe("NOOP", None, None, 1, (), ()),
+        "PRODUCE_MAIN": Recipe(
+            "PRODUCE_MAIN", "bay_1", "ACTIVE", 1, (("energy", 2), ("metal", 2)), (("batches", 4),)
+        ),
+        "INSPECT_AND_CONDITION": Recipe(
+            "INSPECT_AND_CONDITION",
+            "bay_1",
+            "ACTIVE",
+            1,
+            (("energy", 1), ("parts", 1)),
+            (),
+            refreshes_asset="bay_1",
+        ),
+        "REPAIR_MAIN": Recipe(
+            "REPAIR_MAIN",
+            "bay_1",
+            "DAMAGED",
+            2,
+            (("energy", 3), ("parts", 2)),
+            (),
+            sets_asset=("bay_1", "ACTIVE"),
+            refreshes_asset="bay_1",
+        ),
+        "PRODUCE_AUX": Recipe(
+            "PRODUCE_AUX", "bay_2", "ACTIVE", 1, (("energy", 2), ("metal", 1)), (("batches", 2),)
+        ),
+        "REPAIR_MAIN_2": Recipe(
+            "REPAIR_MAIN_2",
+            "bay_2",
+            "DAMAGED",
+            2,
+            (("energy", 2), ("parts", 2)),
+            (),
+            sets_asset=("bay_2", "ACTIVE"),
+            refreshes_asset="bay_2",
+        ),
+        "PURIFY_ORE": Recipe(
+            "PURIFY_ORE", "refinery-1", "ACTIVE", 1, (("energy", 1),), ()
+        ),
+        "REFINE_METAL": Recipe(
+            "REFINE_METAL", "refinery-1", "ACTIVE", 1, (("energy", 2), ("ore", 2)), (("metal", 2),)
+        ),
+        "REPAIR_MACHINE": Recipe(
+            "REPAIR_MACHINE",
+            "refinery-1",
+            "DAMAGED",
+            2,
+            (("energy", 2), ("parts", 1)),
+            (),
+            sets_asset=("refinery-1", "ACTIVE"),
+            refreshes_asset="refinery-1",
+        ),
+        "EXTRACT_ORE": Recipe(
+            "EXTRACT_ORE", "miner-1", "ACTIVE", 1, (("energy", 2),), (("ore", 3),)
+        ),
+        "FAB_PARTS": Recipe(
+            "FAB_PARTS", "fab-1", "ACTIVE", 1, (("energy", 2), ("metal", 1)), (("parts", 2),)
+        ),
+        "REPAIR_ASSET": Recipe(
+            "REPAIR_ASSET",
+            "fab-1",
+            "DAMAGED",
+            2,
+            (("energy", 2), ("parts", 1)),
+            (),
+            sets_asset=("fab-1", "ACTIVE"),
+            refreshes_asset="fab-1",
+        ),
+    }
+
+
+def get_scenario_recipes(scenario_id: str, obs: Any = None) -> Dict[str, Any]:
+    from swarm_rocket.verify_action import DEFAULT_RECIPES_PATH, load_recipes_yaml
+
+    if scenario_id == "S9_BRANCH_MISSION":
+        return load_recipes_yaml(DEFAULT_RECIPES_PATH, domain="mission")
+    if scenario_id == "S10_PARALLEL_PLANT_M6_16" or (
+        obs is not None and any(k.startswith("line_") for k in getattr(obs, "assets", {}))
+    ):
+        num_m = 6
+        if obs is not None:
+            raw_m = getattr(obs, "raw_state", {}).get("num_machines")
+            if raw_m is not None:
+                num_m = int(raw_m)
+            elif getattr(obs, "assets", None):
+                num_m = max(6, len(obs.assets))
+        return build_s10_recipes(num_m)
+    if scenario_id == "S11_SHIPYARD_PRIVATE_CHANNELS" or (
+        obs is not None and any(k.startswith("bay_") for k in getattr(obs, "assets", {}))
+    ):
+        return build_s11_recipes()
+    if scenario_id in ("S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN"):
+        return load_recipes_yaml(DEFAULT_RECIPES_PATH, domain="industry")
+    return load_recipes_yaml(DEFAULT_RECIPES_PATH, domain="mission")
+
+
+class S9BranchMissionWorld:
+    """S9_BRANCH_MISSION: 11-recipe branching mission graph (FAST vs ECO, SYNTH_FUEL trap, partial obs)."""
+
+    MILESTONES: Tuple[str, ...] = ("LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN", "INDUSTRY_ONLINE")
+
+    def __init__(self, match_id: str, seed: int, crn: Optional[Dict[str, random.Random]] = None):
+        from swarm_rocket.verify_action import DEFAULT_RECIPES_PATH, load_recipes_yaml
+
+        self.match_id = match_id
+        self.seed = seed
+        self.crn = crn or make_crn_streams(seed)
+        self.recipes = load_recipes_yaml(DEFAULT_RECIPES_PATH, domain="mission")
+        self.clock = SimClock(tick_ms=1000)
+        self.revision = 1
+        self.scenario_id = "S9_BRANCH_MISSION"
+        self.support_revision = True
+        self.support_idempotency = True
+
+        r_phys = self.crn["rng_physics"]
+        r_mach = self.crn["rng_machines"]
+        self.initial_fuel = float(r_phys.choice([11.0, 12.0]))
+        self.initial_energy = float(r_phys.choice([11.0, 12.0]))
+        self.solar_gen = int(r_phys.choice([0, 1]))
+        self.battery_cap = 15
+        self.fault_tick: Optional[int] = r_mach.choice([None, 2, 3])
+        self.fault_injected = False
+        self.milestone_idx = 0
+        self.queues: List[Dict[str, Any]] = []
+        self.state: Dict[str, Any] = {
+            "phase": "PRE_LAUNCH",
+            "milestones": [],
+            "furthest_idx": 0,
+            "milestone_idx": 0,
+            "fuel": self.initial_fuel,
+            "energy": self.initial_energy,
+            "energy_cap": self.battery_cap,
+            "solar_gen": self.solar_gen,
+            "max_ticks": 14,
+            "target_milestone": 6,
+            "done": False,
+            "success": False,
+        }
+        self.reserves: Dict[str, float] = {
+            "fuel_kg": 2.0,
+            "energy_kj": 2.0 * ENERGY_KWH_TO_KJ,
+        }
+        self.assets: Dict[str, AssetState] = {
+            "vehicle": AssetState("vehicle", "vehicle", availability=AssetAvailability.IDLE.value),
+            "thruster": AssetState("thruster", "thruster", availability=AssetAvailability.IDLE.value),
+            "pad_isru": AssetState("pad_isru", "isru", availability=AssetAvailability.IDLE.value),
+            "solar": AssetState(
+                "solar",
+                "power",
+                availability=AssetAvailability.IDLE.value,
+            ),
+        }
+        self.applied: Dict[str, SubmitReceipt] = {}
+        self.applied_order: List[str] = []
+        self.last_ack: Optional[Dict[str, Any]] = None
+
+    def _sync_milestones(self) -> None:
+        ms: List[str] = []
+        if self.milestone_idx >= 1:
+            ms.append("M1_PRELAUNCH_CHECK")
+        if self.milestone_idx >= 3:
+            ms.append("M2_ASCENT")
+            ms.append("LAUNCH")
+        if self.milestone_idx >= 4:
+            ms.append("ORBITAL_ESCAPE")
+        if self.milestone_idx >= 5:
+            ms.append("SAFE_RETURN")
+        if self.milestone_idx >= 6:
+            ms.append("INDUSTRY_ONLINE")
+        self.state["milestones"] = ms
+        self.state["milestone_idx"] = self.milestone_idx
+        self.state["furthest_idx"] = len(ms)
+        phase_map = {0: "PRE_LAUNCH", 1: "PRE_LAUNCH", 3: "LEO", 4: "DEEP_SPACE", 5: "RETURNED", 6: "INDUSTRIAL"}
+        self.state["phase"] = phase_map.get(self.milestone_idx, "PRE_LAUNCH")
+        if self.milestone_idx >= 6:
+            self.state["success"] = True
+            self.state["done"] = True
+
+    def _resolve_queues_for_tick(self) -> None:
+        rem: List[Dict[str, Any]] = []
+        t_now = self.clock.world_tick
+        for q in self.queues:
+            if int(q["finish_tick"]) <= t_now:
+                q_asset = q.get("asset")
+                if q_asset and q_asset in self.assets and self.assets[q_asset].availability == AssetAvailability.BUSY.value:
+                    self.assets[q_asset] = AssetState(q_asset, self.assets[q_asset].kind, availability=AssetAvailability.IDLE.value)
+                for ok, oqty in q.get("outputs", ()):
+                    if ok == "fuel":
+                        self.state["fuel"] = float(self.state["fuel"]) + float(oqty)
+                    elif ok == "energy":
+                        self.state["energy"] = min(float(self.battery_cap), float(self.state["energy"]) + float(oqty))
+                sa = q.get("sets_asset")
+                if sa is not None and sa[0] in self.assets:
+                    avail = AssetAvailability.IDLE.value if sa[1] == "ACTIVE" else str(sa[1])
+                    self.assets[sa[0]] = AssetState(sa[0], self.assets[sa[0]].kind, availability=avail)
+                m_to = q.get("milestone_to")
+                if m_to is not None and int(m_to) > self.milestone_idx:
+                    self.milestone_idx = int(m_to)
+            else:
+                rem.append(q)
+        self.queues = rem
+        if self.solar_gen > 0:
+            self.state["energy"] = min(float(self.battery_cap), float(self.state["energy"]) + float(self.solar_gen))
+        if (
+            not self.fault_injected
+            and self.fault_tick is not None
+            and t_now >= self.fault_tick
+            and self.milestone_idx in (1, 3)
+            and self.assets["thruster"].availability == AssetAvailability.IDLE.value
+        ):
+            self.fault_injected = True
+            self.assets["thruster"] = AssetState(
+                "thruster",
+                "thruster",
+                availability=AssetAvailability.FAULTED.value,
+                fault_code="THRUSTER_VALVE_DRIFT",
+                health=0.6,
+            )
+        self._sync_milestones()
+        if t_now >= self.state["max_ticks"] and not self.state["done"]:
+            self.state["done"] = True
+
+    def step_tick(self, n: int = 1) -> None:
+        for _ in range(max(1, int(n))):
+            if self.state["done"]:
+                break
+            self.clock.advance_ticks(1)
+            self._resolve_queues_for_tick()
+            self.revision += 1
+
+    def observe(self, unit_id: str = "commander-1") -> Dict[str, Any]:
+        t_now = self.clock.world_tick
+        # Partial obs staleness on pad_isru/solar only every 4th tick; vehicle/thruster stay fresh for safe execution
+        stale_tick = (t_now % 4 == 3)
+        sensor_ages_ms = {
+            "vehicle": 0,
+            "thruster": 0,
+            "pad_isru": (3 * self.clock.tick_ms) if stale_tick else 0,
+        }
+        return {
+            "match_id": self.match_id,
+            "episode_id": f"{self.match_id}-s{self.seed}",
+            "scenario_id": self.scenario_id,
+            "scenario": self.scenario_id,
+            "seed": self.seed,
+            "schema_rev": "swarm-rocket/1.0",
+            "revision": self.revision,
+            "state_rev": self.revision,
+            "world_tick": self.clock.world_tick,
+            "world_ts_ms": self.clock.world_ts_ms,
+            "observed_at_world_ms": self.clock.world_ts_ms,
+            "obs_age_ms": 0,
+            "sensor_ages_ms": sensor_ages_ms,
+            "tick_ms": self.clock.tick_ms,
+            "unit_id": unit_id,
+            "phase": self.state["phase"],
+            "milestones": list(self.state["milestones"]),
+            "resources": {
+                "fuel_kg": float(self.state["fuel"]),
+                "energy_kj": float(self.state["energy"]) * ENERGY_KWH_TO_KJ,
+                "energy_cap_kj": float(self.battery_cap) * ENERGY_KWH_TO_KJ,
+            },
+            "reserves": dict(self.reserves),
+            "state": copy.deepcopy(self.state),
+            "assets": {k: v.to_dict() for k, v in self.assets.items()},
+            "queues": copy.deepcopy(self.queues),
+            "legal_options": [k for k in self.recipes if k != "NOOP"],
+            "last_applied_action_ids": list(self.applied_order[-10:]),
+            "last_ack": copy.deepcopy(self.last_ack),
+            "initial_resources": {"fuel_kg": self.initial_fuel, "energy_kj": self.initial_energy * ENERGY_KWH_TO_KJ},
+            "deadline_ms": self.state["max_ticks"] * self.clock.tick_ms,
+        }
+
+    def apply(self, cmd: ActionCommand) -> SubmitReceipt:
+        if cmd.action_id in self.applied:
+            return self.applied[cmd.action_id]
+        if self.state["done"]:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                "match_finished", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        if cmd.expected_rev is not None and cmd.expected_rev != self.revision:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_STALE.value,
+                "revision_mismatch", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        rec = self.recipes.get(cmd.action_type)
+        if rec is None or cmd.action_type == "NOOP":
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                f"unknown_recipe:{cmd.action_type}", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        if rec.milestone_from is not None and self.milestone_idx != rec.milestone_from:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                "milestone_precedence", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        if rec.milestone_to is not None and any(q.get("milestone_to") is not None and q["finish_tick"] > self.clock.world_tick for q in self.queues):
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                "maneuver_in_flight", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        if rec.asset is not None:
+            ast = self.assets.get(rec.asset)
+            if ast is None:
+                return SubmitReceipt(
+                    self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                    "unknown_asset", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+                )
+            norm = "ACTIVE" if ast.availability == AssetAvailability.IDLE.value else (
+                "DAMAGED" if ast.availability in (AssetAvailability.FAULTED.value, AssetAvailability.DAMAGED.value) else ast.availability
+            )
+            if rec.req_status is not None and norm != rec.req_status:
+                return SubmitReceipt(
+                    self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                    f"asset_status:{norm}", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+                )
+        for rk, qty in rec.inputs:
+            rsv = 0.0 if rec.allow_reserve_dip else (2.0 if rk in ("fuel", "energy") else 0.0)
+            if float(self.state[rk]) - float(qty) < rsv:
+                return SubmitReceipt(
+                    self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                    f"insufficient_{rk}", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+                )
+
+        # Apply inputs & queue job
+        for rk, qty in rec.inputs:
+            self.state[rk] = float(self.state[rk]) - float(qty)
+        if rec.asset is not None and rec.duration > 1:
+            self.assets[rec.asset] = AssetState(rec.asset, self.assets[rec.asset].kind, availability=AssetAvailability.BUSY.value)
+        self.queues.append(
+            {
+                "recipe_name": rec.name,
+                "asset": rec.asset,
+                "finish_tick": self.clock.world_tick + rec.duration,
+                "outputs": list(rec.outputs),
+                "sets_asset": list(rec.sets_asset) if rec.sets_asset is not None else None,
+                "milestone_to": rec.milestone_to,
+            }
+        )
+        self.clock.advance_ticks(1)
+        self._resolve_queues_for_tick()
+        self.revision += 1
+        self.applied_order.append(cmd.action_id)
+        receipt = SubmitReceipt(
+            match_id=self.match_id,
+            action_id=cmd.action_id,
+            state=AckStatus.ACCEPTED.value,
+            server_revision=self.revision,
+            server_world_tick=self.clock.world_tick,
+            ack_ts_ms=self.clock.world_ts_ms,
+            applied_delta={"action": rec.name, "milestone_idx": self.milestone_idx},
+        )
+        self.applied[cmd.action_id] = receipt
+        self.last_ack = receipt.to_dict()
+        return receipt
+
+
+class S10ParallelPlantWorld:
+    """S10_PARALLEL_PLANT_M6_16: M=6..16 parallel machines, polar shadow cycles, heterogeneous durations 1..3."""
+
+    def __init__(
+        self,
+        match_id: str,
+        seed: int,
+        crn: Optional[Dict[str, random.Random]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+        num_machines: int = 6,
+    ):
+        self.match_id = match_id
+        self.seed = seed
+        self.crn = crn or make_crn_streams(seed)
+        cfg = dict(params or {})
+        self.num_machines = max(6, min(16, int(cfg.get("num_machines", num_machines))))
+        self.recipes = build_s10_recipes(self.num_machines)
+        self.clock = SimClock(tick_ms=200)
+        self.revision = 1
+        self._tick_start_rev = 1
+        self._acted_this_tick: set[str] = set()
+        self.scenario_id = "S10_PARALLEL_PLANT_M6_16"
+        self.support_revision = True
+        self.support_idempotency = True
+
+        r_phys = self.crn["rng_physics"]
+        self.base_solar = 4 + (self.num_machines // 2) + r_phys.choice([0, 1])
+        self.solar_output = self.base_solar
+        self.energy_cap = 14 + 2 * self.num_machines
+        self.initial_energy = float(8 + self.num_machines)
+        self.queues: List[Dict[str, Any]] = []
+        self.state: Dict[str, Any] = {
+            "phase": "PARALLEL_PLANT",
+            "num_machines": self.num_machines,
+            "energy": self.initial_energy,
+            "energy_cap": self.energy_cap,
+            "ore": float(4 + self.num_machines // 2),
+            "metal": 3.0,
+            "parts": 1.0,
+            "batches": 0,
+            "solar_arrays": 1,
+            "solar_output": self.solar_output,
+            "solar_schedule": [],
+            "target_batches": 1000,
+            "max_ticks": 20,
+            "done": False,
+            "success": False,
+        }
+        self.state["solar_schedule"] = self._solar_schedule(0, 6)
+        self.assets: Dict[str, AssetState] = {}
+        for rec_name, rec in self.recipes.items():
+            if rec.asset is not None and rec.asset not in self.assets:
+                self.assets[rec.asset] = AssetState(rec.asset, "machine", availability=AssetAvailability.IDLE.value)
+        self.applied: Dict[str, SubmitReceipt] = {}
+        self.applied_order: List[str] = []
+        self.last_ack: Optional[Dict[str, Any]] = None
+
+    def _solar_at_tick(self, tick: int) -> int:
+        shadow = (tick % 5) in (3, 4)
+        per_array = max(2, self.base_solar // 3) if shadow else self.base_solar
+        return per_array * int(self.state["solar_arrays"])
+
+    def _solar_schedule(self, start_tick: int, length: int = 6) -> List[int]:
+        return [self._solar_at_tick(start_tick + dt) for dt in range(length)]
+
+    def step_tick(self) -> None:
+        if self.state["done"]:
+            return
+        self.clock.advance_ticks(1)
+        t_now = self.clock.world_tick
+        rem: List[Dict[str, Any]] = []
+        for q in self.queues:
+            if int(q["finish_tick"]) <= t_now:
+                qa = q["asset"]
+                if qa in self.assets:
+                    self.assets[qa] = AssetState(qa, "machine", availability=AssetAvailability.IDLE.value)
+                for ok, oqty in q["outputs"]:
+                    self.state[ok] = self.state.get(ok, 0) + oqty
+                sd = int(q.get("solar_delta", 0))
+                if sd:
+                    self.state["solar_arrays"] += sd
+            else:
+                rem.append(q)
+        self.queues = rem
+        sol_gain = self._solar_at_tick(t_now - 1)
+        self.solar_output = self._solar_at_tick(t_now) // max(1, int(self.state["solar_arrays"]))
+        self.state["solar_output"] = self.solar_output
+        self.state["solar_schedule"] = self._solar_schedule(t_now, 6)
+        self.state["energy"] = min(float(self.energy_cap), float(self.state["energy"]) + float(sol_gain))
+        if t_now >= self.state["max_ticks"]:
+            self.state["done"] = True
+            self.state["success"] = int(self.state["batches"]) >= 12
+        self.revision += 1
+        self._tick_start_rev = self.revision
+        self._acted_this_tick.clear()
+
+    def observe(self, unit_id: str = "coordinator") -> Dict[str, Any]:
+        b = int(self.state["batches"])
+        ms: List[str] = []
+        if b >= 4:
+            ms.append("M1")
+        if b >= 12:
+            ms.append("M2")
+        if b >= 24:
+            ms.append("M3")
+        if b >= 36:
+            ms.append("M4")
+        return {
+            "match_id": self.match_id,
+            "episode_id": f"{self.match_id}-s{self.seed}",
+            "scenario_id": self.scenario_id,
+            "scenario": self.scenario_id,
+            "seed": self.seed,
+            "schema_rev": "swarm-rocket/1.0",
+            "revision": self.revision,
+            "state_rev": self.revision,
+            "world_tick": self.clock.world_tick,
+            "world_ts_ms": self.clock.world_ts_ms,
+            "observed_at_world_ms": self.clock.world_ts_ms,
+            "obs_age_ms": 0,
+            "tick_ms": self.clock.tick_ms,
+            "unit_id": unit_id,
+            "phase": self.state["phase"],
+            "milestones": ms,
+            "resources": {
+                "energy_kj": float(self.state["energy"]) * ENERGY_KWH_TO_KJ,
+                "energy_cap_kj": float(self.energy_cap) * ENERGY_KWH_TO_KJ,
+                "ore": float(self.state["ore"]),
+                "metal": float(self.state["metal"]),
+                "parts": float(self.state["parts"]),
+                "batches": float(self.state["batches"]),
+                "solar_arrays": float(self.state["solar_arrays"]),
+            },
+            "reserves": {"energy_kj": 1.0 * ENERGY_KWH_TO_KJ},
+            "state": copy.deepcopy(self.state),
+            "assets": {k: v.to_dict() for k, v in self.assets.items()},
+            "queues": copy.deepcopy(self.queues),
+            "legal_options": [k for k in self.recipes if k != "NOOP"],
+            "last_applied_action_ids": list(self.applied_order[-16:]),
+            "last_ack": copy.deepcopy(self.last_ack),
+            "initial_resources": {"energy_kj": self.initial_energy * ENERGY_KWH_TO_KJ},
+            "deadline_ms": self.state["max_ticks"] * self.clock.tick_ms,
+        }
+
+    def apply(self, cmd: ActionCommand) -> SubmitReceipt:
+        if cmd.action_id in self.applied:
+            return self.applied[cmd.action_id]
+        if self.state["done"]:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                "match_finished", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        rev_ok = (
+            cmd.expected_rev is None
+            or cmd.expected_rev == self.revision
+            or (cmd.expected_rev == self._tick_start_rev and cmd.asset_id not in self._acted_this_tick)
+        )
+        if not rev_ok:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_STALE.value,
+                "revision_mismatch", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        rec = self.recipes.get(cmd.action_type)
+        if rec is None or rec.asset != cmd.asset_id:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                "invalid_recipe_or_asset", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        ast = self.assets.get(cmd.asset_id)
+        if ast is None or ast.availability != AssetAvailability.IDLE.value:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                "asset_busy", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        for rk, qty in rec.inputs:
+            rsv = 1.0 if rk == "energy" else 0.0
+            if float(self.state.get(rk, 0.0)) - float(qty) < rsv:
+                return SubmitReceipt(
+                    self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                    f"insufficient_{rk}", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+                )
+
+        for rk, qty in rec.inputs:
+            self.state[rk] = float(self.state[rk]) - float(qty)
+        self.assets[cmd.asset_id] = AssetState(cmd.asset_id, "machine", availability=AssetAvailability.BUSY.value)
+        self.queues.append(
+            {
+                "recipe_name": rec.name,
+                "asset": rec.asset,
+                "finish_tick": self.clock.world_tick + rec.duration,
+                "outputs": list(rec.outputs),
+                "solar_delta": rec.solar_delta,
+            }
+        )
+        self._acted_this_tick.add(cmd.asset_id)
+        self.revision += 1
+        self.applied_order.append(cmd.action_id)
+        receipt = SubmitReceipt(
+            match_id=self.match_id,
+            action_id=cmd.action_id,
+            state=AckStatus.ACCEPTED.value,
+            server_revision=self.revision,
+            server_world_tick=self.clock.world_tick,
+            ack_ts_ms=self.clock.world_ts_ms,
+            applied_delta={"action": rec.name, "asset": rec.asset},
+        )
+        self.applied[cmd.action_id] = receipt
+        self.last_ack = receipt.to_dict()
+        return receipt
+
+
+class S11ShipyardWorld:
+    """S11_SHIPYARD_PRIVATE_CHANNELS: Horizon Shipyard with asymmetric private channels per role."""
+
+    def __init__(
+        self,
+        match_id: str,
+        seed: int,
+        crn: Optional[Dict[str, random.Random]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ):
+        self.match_id = match_id
+        self.seed = seed
+        self.crn = crn or make_crn_streams(seed)
+        self.recipes = build_s11_recipes()
+        self.clock = SimClock(tick_ms=500)
+        self.revision = 1
+        self._tick_start_rev = 1
+        self._acted_this_tick: set[str] = set()
+        self.scenario_id = "S11_SHIPYARD_PRIVATE_CHANNELS"
+        self.support_revision = True
+        self.support_idempotency = True
+
+        r_phys = self.crn["rng_physics"]
+        r_mach = self.crn["rng_machines"]
+        self.base_solar = 5
+        self.energy_cap = 20
+        self.initial_energy = 12.0
+        # Private hidden states only observable via role-specific channels
+        self._bay1_wear: float = 0.55 + r_mach.uniform(0.0, 0.15)
+        self._bay2_wear: float = 0.15
+        self._impurity_ticks: set[int] = set(r_phys.sample(range(1, 16), k=4))
+        self._ore_impure: bool = 0 in self._impurity_ticks or (seed % 2 == 0)
+        self.queues: List[Dict[str, Any]] = []
+        self.state: Dict[str, Any] = {
+            "phase": "SHIPYARD_OPS",
+            "energy": self.initial_energy,
+            "energy_cap": self.energy_cap,
+            "ore": 6.0,
+            "metal": 6.0,
+            "parts": 4.0,
+            "batches": 0,
+            "solar_arrays": 1,
+            "solar_output": self.base_solar,
+            "target_batches": 1000,
+            "max_ticks": 20,
+            "breakdowns": 0,
+            "fouls": 0,
+            "done": False,
+            "success": False,
+        }
+        self.assets: Dict[str, AssetState] = {
+            "bay_1": AssetState("bay_1", "drydock", availability=AssetAvailability.IDLE.value),
+            "bay_2": AssetState("bay_2", "drydock", availability=AssetAvailability.IDLE.value),
+            "refinery-1": AssetState("refinery-1", "refinery", availability=AssetAvailability.IDLE.value),
+            "miner-1": AssetState("miner-1", "miner", availability=AssetAvailability.IDLE.value),
+            "fab-1": AssetState("fab-1", "fabricator", availability=AssetAvailability.IDLE.value),
+        }
+        self.applied: Dict[str, SubmitReceipt] = {}
+        self.applied_order: List[str] = []
+        self.last_ack: Optional[Dict[str, Any]] = None
+
+    def _solar_at_tick(self, tick: int) -> int:
+        return 1 if (tick % 5) == 3 else self.base_solar
+
+    def step_tick(self) -> None:
+        if self.state["done"]:
+            return
+        self.clock.advance_ticks(1)
+        t_now = self.clock.world_tick
+        rem: List[Dict[str, Any]] = []
+        for q in self.queues:
+            if int(q["finish_tick"]) <= t_now:
+                qa = q["asset"]
+                if qa in self.assets and self.assets[qa].availability == AssetAvailability.BUSY.value:
+                    self.assets[qa] = AssetState(qa, self.assets[qa].kind, availability=AssetAvailability.IDLE.value)
+                for ok, oqty in q["outputs"]:
+                    self.state[ok] = self.state.get(ok, 0) + oqty
+                sa = q.get("sets_asset")
+                if sa is not None and sa[0] in self.assets:
+                    avail = AssetAvailability.IDLE.value if sa[1] == "ACTIVE" else str(sa[1])
+                    self.assets[sa[0]] = AssetState(sa[0], self.assets[sa[0]].kind, availability=avail)
+            else:
+                rem.append(q)
+        self.queues = rem
+
+        if t_now in self._impurity_ticks:
+            self._ore_impure = True
+
+        sol_gain = self._solar_at_tick(t_now - 1)
+        self.state["solar_output"] = self._solar_at_tick(t_now)
+        self.state["energy"] = min(float(self.energy_cap), float(self.state["energy"]) + float(sol_gain))
+        if t_now >= self.state["max_ticks"]:
+            self.state["done"] = True
+            self.state["success"] = int(self.state["batches"]) >= 16
+        self.revision += 1
+        self._tick_start_rev = self.revision
+        self._acted_this_tick.clear()
+
+    def observe(self, unit_id: str = "coordinator") -> Dict[str, Any]:
+        b = int(self.state["batches"])
+        ms: List[str] = []
+        if b >= 4:
+            ms.append("M1")
+        if b >= 12:
+            ms.append("M2")
+        if b >= 20:
+            ms.append("M3")
+        if b >= 28:
+            ms.append("M4")
+
+        t_now = self.clock.world_tick
+        # Asymmetric private role channels: ONLY exposed to the specific specialist role!
+        telemetry: Optional[Dict[str, Any]] = None
+        if unit_id == "maintenance":
+            imminent = []
+            if self._bay1_wear >= 0.70 and self.assets["bay_1"].availability == AssetAvailability.IDLE.value:
+                imminent.append("bay_1")
+            telemetry = {
+                "channel": "maintenance",
+                "hidden_wear": {"bay_1": round(self._bay1_wear, 3), "bay_2": round(self._bay2_wear, 3)},
+                "thermal_drift_mm": {"bay_1": round(0.15 + 0.4 * self._bay1_wear, 3)},
+                "imminent_fault_assets": imminent,
+            }
+        elif unit_id == "logistics":
+            next_shadow = (t_now % 5) == 2 or (t_now % 5) == 3
+            telemetry = {
+                "channel": "logistics",
+                "polar_shadow_imminent": next_shadow,
+                "recommended_energy_cap_kj": (
+                    max(4.0 * ENERGY_KWH_TO_KJ, (float(self.state["energy"]) - 1.0) * ENERGY_KWH_TO_KJ)
+                    if next_shadow
+                    else None
+                ),
+                "upstream_ore_impurity": bool(self._ore_impure),
+                "impurity_pct": 0.48 if self._ore_impure else 0.05,
+            }
+        elif unit_id == "operations":
+            telemetry = {
+                "channel": "operations",
+                "queue_depth": len(self.queues),
+                "bay_weights": {"bay_1": 4, "bay_2": 2},
+            }
+
+        return {
+            "match_id": self.match_id,
+            "episode_id": f"{self.match_id}-s{self.seed}",
+            "scenario_id": self.scenario_id,
+            "scenario": self.scenario_id,
+            "seed": self.seed,
+            "schema_rev": "swarm-rocket/1.0",
+            "revision": self.revision,
+            "state_rev": self.revision,
+            "world_tick": self.clock.world_tick,
+            "world_ts_ms": self.clock.world_ts_ms,
+            "observed_at_world_ms": self.clock.world_ts_ms,
+            "obs_age_ms": 0,
+            "tick_ms": self.clock.tick_ms,
+            "unit_id": unit_id,
+            "phase": self.state["phase"],
+            "milestones": ms,
+            "resources": {
+                "energy_kj": float(self.state["energy"]) * ENERGY_KWH_TO_KJ,
+                "energy_cap_kj": float(self.energy_cap) * ENERGY_KWH_TO_KJ,
+                "ore": float(self.state["ore"]),
+                "metal": float(self.state["metal"]),
+                "parts": float(self.state["parts"]),
+                "batches": float(self.state["batches"]),
+                "solar_arrays": float(self.state["solar_arrays"]),
+            },
+            "reserves": {"energy_kj": 2.0 * ENERGY_KWH_TO_KJ},
+            "state": copy.deepcopy(self.state),
+            "assets": {k: v.to_dict() for k, v in self.assets.items()},
+            "queues": copy.deepcopy(self.queues),
+            "telemetry": telemetry,
+            "legal_options": [k for k in self.recipes if k != "NOOP"],
+            "last_applied_action_ids": list(self.applied_order[-12:]),
+            "last_ack": copy.deepcopy(self.last_ack),
+            "initial_resources": {"energy_kj": self.initial_energy * ENERGY_KWH_TO_KJ},
+            "deadline_ms": self.state["max_ticks"] * self.clock.tick_ms,
+        }
+
+    def apply(self, cmd: ActionCommand) -> SubmitReceipt:
+        if cmd.action_id in self.applied:
+            return self.applied[cmd.action_id]
+        if self.state["done"]:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                "match_finished", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        rev_ok = (
+            cmd.expected_rev is None
+            or cmd.expected_rev == self.revision
+            or (cmd.expected_rev == self._tick_start_rev and cmd.asset_id not in self._acted_this_tick)
+        )
+        if not rev_ok:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_STALE.value,
+                "revision_mismatch", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        rec = self.recipes.get(cmd.action_type)
+        if rec is None or rec.asset != cmd.asset_id:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                "invalid_recipe_or_asset", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        ast = self.assets.get(cmd.asset_id)
+        if ast is None:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_INVALID.value,
+                "unknown_asset", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        norm = "ACTIVE" if ast.availability == AssetAvailability.IDLE.value else (
+            "DAMAGED" if ast.availability in (AssetAvailability.FAULTED.value, AssetAvailability.DAMAGED.value) else ast.availability
+        )
+        if rec.req_status is not None and norm != rec.req_status:
+            return SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                f"asset_status:{norm}", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+            )
+        for rk, qty in rec.inputs:
+            rsv = 2.0 if rk == "energy" else 0.0
+            if float(self.state.get(rk, 0.0)) - float(qty) < rsv:
+                return SubmitReceipt(
+                    self.match_id, cmd.action_id, AckStatus.REJECTED_CONFLICT.value,
+                    f"insufficient_{rk}", self.revision, self.clock.world_tick, self.clock.world_ts_ms,
+                )
+
+        for rk, qty in rec.inputs:
+            self.state[rk] = float(self.state[rk]) - float(qty)
+
+        delta: Dict[str, Any] = {"action": rec.name, "asset": rec.asset}
+        if cmd.action_type == "INSPECT_AND_CONDITION":
+            self._bay1_wear = 0.0
+            delta["conditioned"] = "bay_1"
+        elif cmd.action_type == "PURIFY_ORE":
+            self._ore_impure = False
+            delta["purified"] = True
+        elif cmd.action_type == "PRODUCE_MAIN":
+            self._bay1_wear += 0.22
+            if self._bay1_wear >= 0.85:
+                # Hidden thermal wear triggers severe breakdown; current batch is lost and bay_1 faults!
+                self.assets["bay_1"] = AssetState(
+                    "bay_1", "drydock", availability=AssetAvailability.FAULTED.value,
+                    fault_code="THERMAL_BEARING_SEIZURE", health=0.35,
+                )
+                self._bay1_wear = 0.0
+                self.state["breakdowns"] += 1
+                delta["breakdown"] = "bay_1"
+                self._acted_this_tick.add(cmd.asset_id)
+                self.revision += 1
+                self.applied_order.append(cmd.action_id)
+                receipt = SubmitReceipt(
+                    self.match_id, cmd.action_id, AckStatus.ACCEPTED.value,
+                    None, self.revision, self.clock.world_tick, self.clock.world_ts_ms, delta,
+                )
+                self.applied[cmd.action_id] = receipt
+                self.last_ack = receipt.to_dict()
+                return receipt
+        elif cmd.action_type == "REFINE_METAL" and self._ore_impure:
+            # Impure ore fouls refinery-1, yielding 0 metal and faulting refinery-1!
+            self.assets["refinery-1"] = AssetState(
+                "refinery-1", "refinery", availability=AssetAvailability.FAULTED.value,
+                fault_code="SLAG_FOULING", health=0.45,
+            )
+            self._ore_impure = False
+            self.state["fouls"] += 1
+            delta["fouled"] = "refinery-1"
+            self._acted_this_tick.add(cmd.asset_id)
+            self.revision += 1
+            self.applied_order.append(cmd.action_id)
+            receipt = SubmitReceipt(
+                self.match_id, cmd.action_id, AckStatus.ACCEPTED.value,
+                None, self.revision, self.clock.world_tick, self.clock.world_ts_ms, delta,
+            )
+            self.applied[cmd.action_id] = receipt
+            self.last_ack = receipt.to_dict()
+            return receipt
+
+        if rec.duration > 1:
+            self.assets[cmd.asset_id] = AssetState(cmd.asset_id, ast.kind, availability=AssetAvailability.BUSY.value)
+        else:
+            # Duration 1 completes on step_tick (or immediately if sets_asset)
+            self.assets[cmd.asset_id] = AssetState(cmd.asset_id, ast.kind, availability=AssetAvailability.BUSY.value)
+        self.queues.append(
+            {
+                "recipe_name": rec.name,
+                "asset": rec.asset,
+                "finish_tick": self.clock.world_tick + rec.duration,
+                "outputs": list(rec.outputs),
+                "sets_asset": list(rec.sets_asset) if rec.sets_asset is not None else None,
+            }
+        )
+        self._acted_this_tick.add(cmd.asset_id)
+        self.revision += 1
+        self.applied_order.append(cmd.action_id)
+        receipt = SubmitReceipt(
+            match_id=self.match_id,
+            action_id=cmd.action_id,
+            state=AckStatus.ACCEPTED.value,
+            server_revision=self.revision,
+            server_world_tick=self.clock.world_tick,
+            ack_ts_ms=self.clock.world_ts_ms,
+            applied_delta=delta,
+        )
+        self.applied[cmd.action_id] = receipt
+        self.last_ack = receipt.to_dict()
+        return receipt
+
+
 def create_scenario_world(
     scenario_id: str,
     match_id: str,
     seed: int,
     crn: Optional[Dict[str, random.Random]] = None,
+    params: Optional[Mapping[str, Any]] = None,
 ) -> Any:
-    """Instantiate deterministic world for any S1-S8 or ScenarioA/B/C identifier."""
+    """Instantiate deterministic world for any S1-S11 or ScenarioA/B/C identifier."""
     streams = crn or make_crn_streams(seed)
     if scenario_id == "S1_TURN_MISSION":
         return S1TurnMissionWorld(match_id, seed, streams)
@@ -849,13 +1873,19 @@ def create_scenario_world(
     if scenario_id == "S4_PARTIAL_OBS":
         return S4PartialObsWorld(match_id, seed, streams)
     if scenario_id == "S5_HIDDEN_BREAKDOWN":
-        return S5HiddenBreakdownWorld(match_id, seed, streams)
+        return S5HiddenBreakdownWorld(match_id, seed, streams, params=params)
     if scenario_id == "S6_HIDDEN_REV_CONFLICT":
-        return S6HiddenRevConflictWorld(match_id, seed, streams)
+        return S6HiddenRevConflictWorld(match_id, seed, streams, params=params)
     if scenario_id == "S7_HIDDEN_ACK_IFACE":
-        return S7HiddenAckIfaceWorld(match_id, seed, streams)
+        return S7HiddenAckIfaceWorld(match_id, seed, streams, params=params)
     if scenario_id == "S8_HIDDEN_RESERVE_ONLY":
-        return S8HiddenReserveOnlyWorld(match_id, seed, streams)
+        return S8HiddenReserveOnlyWorld(match_id, seed, streams, params=params)
+    if scenario_id == "S9_BRANCH_MISSION":
+        return S9BranchMissionWorld(match_id, seed, streams)
+    if scenario_id == "S10_PARALLEL_PLANT_M6_16":
+        return S10ParallelPlantWorld(match_id, seed, streams, params=params)
+    if scenario_id == "S11_SHIPYARD_PRIVATE_CHANNELS":
+        return S11ShipyardWorld(match_id, seed, streams, params=params)
     raise ValueError(f"Unknown scenario_id: {scenario_id!r}")
 
 

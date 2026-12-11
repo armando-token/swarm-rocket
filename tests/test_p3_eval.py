@@ -152,7 +152,11 @@ def test_seal_unseal_roundtrip_and_tamper_raises_holdout_integrity_error(tmp_pat
 
 def test_real_sealed_holdout_directory_exists_and_unseals(tmp_path: Path) -> None:
     key_path = DEFAULT_SEALED_DIR / ".holdout.key"
-    arc_path = DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc"
+    arc_path = (
+        DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.age"
+        if (DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.age").exists()
+        else DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc"
+    )
     manifest_hash = DEFAULT_SEALED_DIR / "holdout_manifest.sha256"
 
     assert key_path.exists()
@@ -297,8 +301,13 @@ def test_runner_cache_phases_randomize_aa_pace_and_unsealed_holdout(tmp_path: Pa
     # Unseal holdout into read-only dir and run selection_benchmark subset via custom holdout test
     dest = tmp_path / "holdout_ro"
     try:
+        arc_path = (
+            DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.age"
+            if (DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.age").exists()
+            else DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc"
+        )
         unseal_archive(
-            DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc",
+            arc_path,
             DEFAULT_SEALED_DIR / ".holdout.key",
             dest,
             read_only=True,
@@ -667,4 +676,151 @@ def test_timing_propagation_and_genuine_duplicate_effects_tracking() -> None:
         transport_hook=_inject_duplicate,
     )
     assert rec_dup["duplicate_effects"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 1C Regressions: M1 Dashboard, M2 Holdout/Leaks/Solar, M7 Scenarios & CLI
+# ---------------------------------------------------------------------------
+def test_m1_dashboard_warm_p95_quantile_and_scenario_summary(tmp_path: Path) -> None:
+    jsonl = tmp_path / "m1.jsonl"
+    rows = []
+    for i in range(20):
+        warm_val = 100.0 if i == 19 else 0.1
+        rows.append(_make_row("V2_RHC_ASTAR", "S3_IND_MAINT", 20200 + i, 99.0, 1, warm_p95=warm_val))
+        rows.append(_make_row("V1_RULES_FSM", "S1_TURN_MISSION", 20000 + i, 99.0, 1, warm_p95=0.1))
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    bundle = build_min_dashboard(jsonl, baseline="V1_RULES_FSM", print_output=False)
+    summary_df = bundle["summary"].set_index("variant_id")
+    # 95th percentile of 19x 0.1 + 1x 100.0 must be 5.1 (not median 0.1!)
+    assert float(summary_df.loc["V2_RHC_ASTAR", "warm_p95_ms"]) > 1.0
+    assert "scenario_summary" in bundle
+    scen_df = bundle["scenario_summary"]
+    assert list(scen_df.columns) == [
+        "scenario_id",
+        "variant_id",
+        "n_eps",
+        "comp_pct",
+        "mean_score",
+        "warm_p50_ms",
+        "warm_p95_ms",
+        "cold_p95_ms",
+    ]
+    assert "### Per-Scenario Breakdown" in bundle["rendered"]
+
+
+def test_m2_holdout_gating_s5_no_tick0_leak_age_roundtrip_and_expand_solar(tmp_path: Path) -> None:
+    from swarm_eval.fixtures import load_manifest
+    from swarm_eval.runner import build_episode_specs
+    from swarm_rocket.verify_action import verify_action
+
+    manifest = load_manifest(DEFAULT_MANIFEST_PATH)
+
+    # e5_ensemble must raise ValueError when holdout_dir is None and allow_builtin_holdout=False
+    with pytest.raises(ValueError, match="e5_ensemble"):
+        build_episode_specs(manifest, suite="e5_ensemble", variants=["V1_RULES_FSM"])
+
+    # e1_policy without holdout_dir runs PUBLIC_SCENARIOS only (4x4 = 16 specs)
+    e1_pub = build_episode_specs(manifest, suite="e1_policy", variants=["V1_RULES_FSM"])
+    assert {s.scenario_id for s in e1_pub} == set(PUBLIC_SCENARIOS)
+    assert len(e1_pub) == 16
+
+    # Unseal real age archive & verify e5_ensemble + e1_policy slice 4 holdout seeds (lo..lo+3)
+    dest = tmp_path / "holdout_ro"
+    arc_path = (
+        DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.age"
+        if (DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.age").exists()
+        else DEFAULT_SEALED_DIR / "holdout_sealed.tar.gz.enc"
+    )
+    try:
+        unseal_archive(arc_path, DEFAULT_SEALED_DIR / ".holdout.key", dest, read_only=True)
+        e5_specs = build_episode_specs(manifest, suite="e5_ensemble", variants=["V1_RULES_FSM"], holdout_dir=dest)
+        assert {s.scenario_id for s in e5_specs} == set(PUBLIC_SCENARIOS) | set(HOLDOUT_SCENARIOS)
+        s5_seeds = sorted({s.seed for s in e5_specs if s.scenario_id == "S5_HIDDEN_BREAKDOWN"})
+        assert s5_seeds == [34000, 34001, 34002, 34003]
+
+        e1_hold = build_episode_specs(manifest, suite="e1_policy", variants=["V1_RULES_FSM"], holdout_dir=dest)
+        assert {s.scenario_id for s in e1_hold} == set(PUBLIC_SCENARIOS) | set(HOLDOUT_SCENARIOS)
+        assert len(e1_hold) == 32
+    finally:
+        _rm_readonly_tree(dest)
+
+    # age seal/unseal & tamper check if age binary is available
+    if shutil.which("age") and shutil.which("age-keygen"):
+        src_age = tmp_path / "age_src"
+        src_age.mkdir()
+        (src_age / "holdout_specs.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+        age_arc = tmp_path / "test.tar.gz.age"
+        age_key = tmp_path / ".age.key"
+        age_mh = tmp_path / "age.sha256"
+        info = seal_archive(src_age, age_arc, age_key, age_mh, use_age_if_available=True)
+        assert info["backend"] == "age"
+        bad_key = tmp_path / ".bad.key"
+        bad_key.write_text("AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n", encoding="utf-8")
+        with pytest.raises(HoldoutIntegrityError):
+            unseal_archive(age_arc, bad_key, tmp_path / "bad_out", read_only=False)
+
+    # S5 must NOT leak capacity_drop_pct at tick 0; only after breakdown_applied
+    w5 = create_scenario_world("S5_HIDDEN_BREAKDOWN", "m-s5-noleak", 34001)
+    obs0 = w5.observe()
+    assert "capacity_drop_pct" not in obs0["state"]
+    while not w5.breakdown_applied:
+        w5.step_tick()
+    obs_post = w5.observe()
+    assert obs_post["state"]["capacity_drop_pct"] == w5.capacity_drop_pct
+
+    # FSMRulesPolicy._act_scenario_c proposes expand_solar when solar_arrays < 2 and parts >= 2
+    w5_solar = create_scenario_world("S5_HIDDEN_BREAKDOWN", "m-s5-solar", 34001)
+    ad5 = SwarmAdapter(LocalSimTransport(w5_solar), tick_ms=1000, max_obs_age_ms=2000)
+    pol = FSMRulesPolicy()
+    pol.reset({"scenario_id": "S5_HIDDEN_BREAKDOWN"}, seed=34001)
+    prop0 = pol.act(ad5.observe("coordinator", current_world_ms=w5_solar.clock.world_ts_ms))
+    assert prop0 is not None and prop0.action_type == "expand_solar"
+
+
+def test_m7_s2_accum_ms_s4_canonical_keys_s8_shock_and_sim_lab_variant(tmp_path: Path) -> None:
+    from swarm_rocket.fsm_rules import _scenario_a_recipes
+    from swarm_rocket.sim_lab import main as sim_lab_main
+    from swarm_rocket.verify_action import envelope_to_snapshot, verify_action
+
+    # S2 sub-ms accumulator + wall_clock_sim divergence while keeping A/A identical
+    w2 = create_scenario_world("S2_WALLCLOCK_DRIFT", "m-s2-acc", 20100)
+    assert w2.advance_world(0.4) == 0
+    assert w2.advance_world(0.4) == 0
+    w2.advance_world(0.4)
+    assert w2.clock.world_ts_ms == 1
+
+    cfg_sha = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+    r_v1 = run_single_episode(EpisodeSpec("S2_WALLCLOCK_DRIFT", "public", 20100, "V1_RULES_FSM#AA1", "wall_clock_sim", "known", "cold"), "r1", "sha", cfg_sha)
+    r_v1b = run_single_episode(EpisodeSpec("S2_WALLCLOCK_DRIFT", "public", 20100, "V1_RULES_FSM#AA2", "wall_clock_sim", "known", "cold"), "r1", "sha", cfg_sha)
+    r_v4b = run_single_episode(EpisodeSpec("S2_WALLCLOCK_DRIFT", "public", 20100, "V4B_HYBRID_ADV_ON", "wall_clock_sim", "known", "cold"), "r1", "sha", cfg_sha)
+    assert r_v1["completed"] == 1 and r_v4b["completed"] == 1
+    assert r_v1["world_clock_s"] == r_v1b["world_clock_s"]
+    assert r_v4b["world_clock_s"] > r_v1["world_clock_s"]
+
+    # S4 exact 3 canonical keys & real STALE_PRECONDITION on stale tick
+    w4 = create_scenario_world("S4_PARTIAL_OBS", "m-s4-keys", 20300)
+    ad4 = SwarmAdapter(LocalSimTransport(w4), tick_ms=1000, max_obs_age_ms=5000)
+    rec4 = _scenario_a_recipes()
+    o0 = ad4.observe("commander-1", current_world_ms=w4.clock.world_ts_ms)
+    assert set(o0.sensor_ages_ms.keys()) == {"swarm-hq", "vehicle", "fuel_kg"}
+    w4.step_tick(2)  # tick=2 -> orbital stale (3*tick_ms > max_stale_ticks=2)
+    o2 = ad4.observe("commander-1", current_world_ms=w4.clock.world_ts_ms)
+    snap2 = envelope_to_snapshot(o2, 1000, "mission", rec4, 14)
+    vr2 = verify_action(snap2, "build_vehicle", rec4, max_stale_ticks=2)
+    assert not vr2.ok and vr2.code == "STALE_PRECONDITION"
+
+    # S8 shock range [6.0, 10.0]
+    shocks = [create_scenario_world("S8_HIDDEN_RESERVE_ONLY", f"m-s8-{s}", s).shock_fuel_loss for s in range(37000, 37020)]
+    assert all(6.0 <= x <= 10.0 for x in shocks)
+    assert any(x > 6.0 for x in shocks)
+
+    # sim_lab honors --variant across A, B1, B2, C
+    for sc in ("A", "B1", "B2", "C"):
+        out_f = tmp_path / f"sim_{sc}.json"
+        rc = sim_lab_main(["--scenario", sc, "--seed", "42", "--variant", "V2_RHC_ASTAR", "--out", str(out_f)])
+        assert rc == 0
+        rows = [json.loads(ln) for ln in out_f.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert rows[-1]["variant"] == "V2_RHC_ASTAR"
+        assert rows[-1]["planner_class"] == "HybridPlannerPolicy"
 

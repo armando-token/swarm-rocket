@@ -1158,18 +1158,40 @@ def test_sequential_swarm_level1_revision_check_disjoint_commits(tmp_path: Path)
     asyncio.run(_run())
 
 
-def test_rhc_milp_policy_s3_and_s5_hidden_breakdown_beats_v1() -> None:
-    """RHCMILPPolicy solves S3_IND_MAINT & S5_HIDDEN_BREAKDOWN via highspy daemon and beats V1_RULES_FSM."""
+def test_rhc_milp_policy_s3_and_synthetic_parametric_breakdown() -> None:
+    """RHCMILPPolicy solves S3_IND_MAINT & synthetic parametric breakdown via highspy daemon with 5/5 determinism."""
     from swarm_eval.fixtures import create_scenario_world
     from swarm_rocket.fsm_rules import FSMRulesPolicy
+    from swarm_rocket.sim_lab import ScenarioCIndustrialOps
+
+    class _SyntheticBreakdownWorld(ScenarioCIndustrialOps):
+        def __init__(self, match_id: str, seed: int, capacity_drop_pct: float = 0.50, breakdown_tick: int = 5):
+            super().__init__(match_id=match_id, seed=seed)
+            self.capacity_drop_pct = float(capacity_drop_pct)
+            self.breakdown_tick = int(breakdown_tick)
+            self.fault_trigger_tick = self.breakdown_tick
+            self.breakdown_applied = False
+            self.state["max_ticks"] = 28
+            self.state["parts"] = 2
+            self.scenario_id = "ScenarioC"
+
+        def step_tick(self) -> None:
+            super().step_tick()
+            if not self.breakdown_applied and self.clock.world_tick >= self.breakdown_tick:
+                self.breakdown_applied = True
+                scale = 1.0 - self.capacity_drop_pct
+                new_cap = max(8, int(round(self.state["energy_cap"] * scale)))
+                self.state["energy_cap"] = new_cap
+                self.state["energy"] = min(self.state["energy"], new_cap)
+                self.solar_output = max(2, int(round(self.solar_output * scale)))
+                self.state["capacity_drop_pct"] = self.capacity_drop_pct
 
     pol_milp = RHCMILPPolicy()
     pol_v1 = FSMRulesPolicy()
 
-    def _run_episode(policy: Any, scenario_id: str, seed: int) -> tuple[bool, int]:
-        w = create_scenario_world(scenario_id, f"m-{scenario_id}-{seed}", seed)
+    def _run_world(policy: Any, w: Any, scenario_id: str) -> tuple[bool, int]:
         ad = SwarmAdapter(LocalSimTransport(w), tick_ms=1000, max_obs_age_ms=2000)
-        policy.reset({"scenario_id": scenario_id}, seed=seed)
+        policy.reset({"scenario_id": scenario_id}, seed=w.seed)
         decisions = 0
         while not w.state["done"]:
             obs = ad.observe("coordinator", current_world_ms=w.clock.world_ts_ms)
@@ -1187,7 +1209,7 @@ def test_rhc_milp_policy_s3_and_s5_hidden_breakdown_beats_v1() -> None:
     before_solves = pol_milp.daemon.solve_count
     s3_wins = 0
     for s in range(32000, 32005):
-        ok, dec = _run_episode(pol_milp, "S3_IND_MAINT", s)
+        ok, dec = _run_world(pol_milp, create_scenario_world("S3_IND_MAINT", f"m-S3-{s}", s), "S3_IND_MAINT")
         assert dec > 0
         s3_wins += int(ok)
     assert s3_wins == 5
@@ -1196,53 +1218,62 @@ def test_rhc_milp_policy_s3_and_s5_hidden_breakdown_beats_v1() -> None:
     assert tel_s3["decisions"] > 0
     assert pol_milp.daemon.solve_count > before_solves
 
-    # 2. S5_HIDDEN_BREAKDOWN across seeds 34000..34009: RHCMILPPolicy >= 90% (10/10) and strictly beats V1
-    s5_milp_wins = 0
-    s5_v1_wins = 0
-    for s in range(34000, 34010):
-        ok_m, dec_m = _run_episode(pol_milp, "S5_HIDDEN_BREAKDOWN", s)
-        ok_v, _ = _run_episode(pol_v1, "S5_HIDDEN_BREAKDOWN", s)
+    # 2. Synthetic parametric capacity breakdown across tune seeds 10500..10505 (no hardcoded holdout seeds)
+    synth_cases = [
+        (10500, 0.42, 4),
+        (10501, 0.50, 5),
+        (10502, 0.58, 4),
+        (10503, 0.55, 6),
+        (10504, 0.48, 7),
+        (10505, 0.60, 5),
+    ]
+    milp_wins = 0
+    v1_wins = 0
+    for s, drop_pct, bt in synth_cases:
+        ok_m, dec_m = _run_world(
+            pol_milp,
+            _SyntheticBreakdownWorld(f"m-syn-m-{s}", s, capacity_drop_pct=drop_pct, breakdown_tick=bt),
+            "ScenarioC",
+        )
+        ok_v, _ = _run_world(
+            pol_v1,
+            _SyntheticBreakdownWorld(f"m-syn-v-{s}", s, capacity_drop_pct=drop_pct, breakdown_tick=bt),
+            "ScenarioC",
+        )
         assert dec_m > 0
-        s5_milp_wins += int(ok_m)
-        s5_v1_wins += int(ok_v)
-    assert s5_milp_wins >= 9
-    assert s5_milp_wins >= s5_v1_wins
+        milp_wins += int(ok_m)
+        v1_wins += int(ok_v)
+    assert milp_wins == len(synth_cases)
+    assert milp_wins >= v1_wins
 
-    # 3. Tight post-breakdown capacity seeds where V1 fails (0/5) while RHCMILPPolicy succeeds (5/5)
-    tight_seeds = (34002, 34017, 34020, 34021, 34026)
-    tight_milp = sum(int(_run_episode(pol_milp, "S5_HIDDEN_BREAKDOWN", s)[0]) for s in tight_seeds)
-    tight_v1 = sum(int(_run_episode(pol_v1, "S5_HIDDEN_BREAKDOWN", s)[0]) for s in tight_seeds)
-    assert tight_v1 == 0
-    assert tight_milp == 5
-
-    # 4. 5/5 bit-identical determinism on S5 seed=34002
-    w_det = create_scenario_world("S5_HIDDEN_BREAKDOWN", "m-det", 34002)
+    # 3. 5/5 bit-identical determinism on synthetic parametric breakdown
+    w_det = _SyntheticBreakdownWorld("m-det", 10502, capacity_drop_pct=0.58, breakdown_tick=4)
     ad_det = SwarmAdapter(LocalSimTransport(w_det), tick_ms=1000, max_obs_age_ms=2000)
     obs_det = ad_det.observe("coordinator", current_world_ms=w_det.clock.world_ts_ms)
     actions_5x = []
     for _ in range(5):
         p_det = RHCMILPPolicy()
-        p_det.reset({"scenario_id": "S5_HIDDEN_BREAKDOWN"}, seed=34002)
+        p_det.reset({"scenario_id": "ScenarioC"}, seed=10502)
         pr = p_det.act(obs_det)
         actions_5x.append(pr.action_type if pr else None)
     assert all(a == actions_5x[0] for a in actions_5x)
 
 
-def test_rhc_milp_policy_s5_seed_34020_5x_determinism() -> None:
-    """5 consecutive full episodes of RHCMILPPolicy(tick_ms=1000) on S5 seeds (34002, 34017, 34020) are bit-identical."""
+def test_rhc_milp_policy_synthetic_breakdown_5x_determinism() -> None:
+    """5 consecutive full episodes of RHCMILPPolicy(tick_ms=1000) on S3 and synthetic breakdown are bit-identical."""
     from swarm_eval.fixtures import create_scenario_world
     from swarm_eval.runner import compute_final_milestone
 
-    for seed in (34002, 34017, 34020):
+    for seed in (20200, 20201, 32000):
         trajectories = []
         milestones = []
         for _ in range(5):
             pol = RHCMILPPolicy(variant_id="V2_RHC_MILP", tick_ms=1000)
             assert pol.time_limit_ms == pytest.approx(200.0)
             assert pol.horizon_cap == 6
-            w = create_scenario_world("S5_HIDDEN_BREAKDOWN", f"m-{seed}", seed)
+            w = create_scenario_world("S3_IND_MAINT", f"m-{seed}", seed)
             ad = SwarmAdapter(LocalSimTransport(w), tick_ms=1000, max_obs_age_ms=2000)
-            pol.reset({"scenario_id": "S5_HIDDEN_BREAKDOWN"}, seed=seed)
+            pol.reset({"scenario_id": "S3_IND_MAINT"}, seed=seed)
             actions: List[Optional[str]] = []
             while not w.state["done"]:
                 obs = ad.observe("coordinator", current_world_ms=w.clock.world_ts_ms)
@@ -1256,7 +1287,7 @@ def test_rhc_milp_policy_s5_seed_34020_5x_determinism() -> None:
                     pol.on_receipt(rec.to_dict())
                 w.step_tick()
             assert w.state["success"] is True
-            m_end = compute_final_milestone("S5_HIDDEN_BREAKDOWN", w)
+            m_end = compute_final_milestone("S3_IND_MAINT", w)
             assert m_end == 4
             trajectories.append(tuple(actions))
             milestones.append(m_end)

@@ -65,6 +65,7 @@ class Snapshot:
     solar_gen: int
     battery_cap: int
     horizon_deadline: int
+    scale: int = 1
 
 
 @dataclass(frozen=True)
@@ -210,31 +211,35 @@ def envelope_to_snapshot(
     recipes: Dict[str, Recipe],
     horizon_deadline: int,
     model_rev: int = 1,
+    scale: int = 1,
 ) -> Snapshot:
     """Convert an ObservationEnvelope (float SI) to an integer canonical Snapshot."""
     safe_tick_ms = max(1, int(tick_ms))
+    eff_scale = max(1, int(scale))
 
     # Quantize resources conservatively using math.floor
     res_map: Dict[str, int] = {}
     for k, v in env.resources.items():
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            res_map[str(k)] = math.floor(float(v))
+            res_map[str(k)] = math.floor(float(v) * eff_scale)
     if "energy_kj" in env.resources and "energy" not in res_map:
-        res_map["energy"] = math.floor(float(env.resources["energy_kj"]) / ENERGY_KWH_TO_KJ)
+        res_map["energy"] = math.floor((float(env.resources["energy_kj"]) / ENERGY_KWH_TO_KJ) * eff_scale)
     if "fuel_kg" in env.resources and "fuel" not in res_map:
-        res_map["fuel"] = math.floor(float(env.resources["fuel_kg"]))
+        res_map["fuel"] = math.floor(float(env.resources["fuel_kg"]) * eff_scale)
     if "propellant_kg" in env.resources and "propellant" not in res_map:
-        res_map["propellant"] = math.floor(float(env.resources["propellant_kg"]))
+        res_map["propellant"] = math.floor(float(env.resources["propellant_kg"]) * eff_scale)
 
     # Quantize reserves conservatively using math.ceil
     rsv_map: Dict[str, int] = {}
     for k, v in env.reserves.items():
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            rsv_map[str(k)] = math.ceil(float(v))
+            rsv_map[str(k)] = math.ceil(float(v) * eff_scale)
     if "energy_kj" in env.reserves and "energy" not in rsv_map:
-        rsv_map["energy"] = math.ceil(float(env.reserves["energy_kj"]) / ENERGY_KWH_TO_KJ)
+        rsv_map["energy"] = math.ceil((float(env.reserves["energy_kj"]) / ENERGY_KWH_TO_KJ) * eff_scale)
     if "fuel_kg" in env.reserves and "fuel" not in rsv_map:
-        rsv_map["fuel"] = math.ceil(float(env.reserves["fuel_kg"]))
+        rsv_map["fuel"] = math.ceil(float(env.reserves["fuel_kg"]) * eff_scale)
+    if "propellant_kg" in env.reserves and "propellant" not in rsv_map:
+        rsv_map["propellant"] = math.ceil(float(env.reserves["propellant_kg"]) * eff_scale)
 
     # Normalize assets & capacities
     assets_map: Dict[str, str] = {}
@@ -294,18 +299,24 @@ def envelope_to_snapshot(
             )
         )
 
-    solar_gen = int(
+    raw_solar = env.raw_state.get(
+        "solar_gen",
         env.raw_state.get(
-            "solar_gen",
-            env.raw_state.get("solar_output", res_map.get("solar_arrays", 0)),
-        )
+            "solar_output",
+            env.resources.get("solar_arrays", 0),
+        ),
     )
+    solar_gen = int(raw_solar) if eff_scale == 1 else math.floor(float(raw_solar) * eff_scale)
     if "energy_cap" in env.raw_state:
-        battery_cap = int(env.raw_state["energy_cap"])
+        battery_cap = (
+            int(env.raw_state["energy_cap"])
+            if eff_scale == 1
+            else math.floor(float(env.raw_state["energy_cap"]) * eff_scale)
+        )
     elif "energy_cap_kj" in env.resources:
-        battery_cap = math.floor(float(env.resources["energy_cap_kj"]) / ENERGY_KWH_TO_KJ)
+        battery_cap = math.floor((float(env.resources["energy_cap_kj"]) / ENERGY_KWH_TO_KJ) * eff_scale)
     else:
-        battery_cap = max(100, res_map.get("energy", 0))
+        battery_cap = max(100 * eff_scale, res_map.get("energy", 0))
 
     return Snapshot(
         tick=int(env.world_tick),
@@ -322,23 +333,21 @@ def envelope_to_snapshot(
         solar_gen=solar_gen,
         battery_cap=battery_cap,
         horizon_deadline=int(horizon_deadline),
+        scale=eff_scale,
     )
 
 
-def plan_result_to_proposal(
+def _build_action_proposal_for_name(
+    action_name: str,
     plan: PlanResult,
     env: ObservationEnvelope,
     recipes: Dict[str, Recipe],
     origin: str,
     default_asset_id: str,
-    tick_ms: int = 1000,
-    ttl_ms: int = 2000,
-    priority: int = 80,
-) -> Optional[ActionProposal]:
-    """Convert a PlanResult into a canonical SI ActionProposal (or None for NOOP/empty)."""
-    if plan.first_action is None or plan.first_action == "NOOP":
-        return None
-    action_name = plan.first_action
+    tick_ms: int,
+    ttl_ms: int,
+    priority: int,
+) -> Tuple[str, ActionProposal]:
     rec = recipes.get(action_name)
     asset_id = rec.asset if (rec is not None and rec.asset is not None) else default_asset_id
 
@@ -363,7 +372,7 @@ def plan_result_to_proposal(
 
     safe_tick_ms = max(1, int(tick_ms))
     expires_at_tick = int(env.world_tick) + max(1, int(math.ceil(ttl_ms / safe_tick_ms)))
-    return ActionProposal(
+    prop = ActionProposal(
         proposal_id=f"prop-{env.match_id}-r{env.state_rev}-{action_name}",
         origin=origin,
         asset_id=asset_id,
@@ -382,6 +391,82 @@ def plan_result_to_proposal(
             "estimated_cost": list(plan.estimated_cost),
         },
     )
+    return asset_id, prop
+
+
+def plan_result_to_proposal(
+    plan: PlanResult,
+    env: ObservationEnvelope,
+    recipes: Dict[str, Recipe],
+    origin: str,
+    default_asset_id: str,
+    tick_ms: int = 1000,
+    ttl_ms: int = 2000,
+    priority: int = 80,
+) -> Optional[ActionProposal]:
+    """Convert a PlanResult into a canonical SI ActionProposal (or None for NOOP/empty)."""
+    if plan.first_action is None or plan.first_action == "NOOP":
+        return None
+    _, prop = _build_action_proposal_for_name(
+        plan.first_action,
+        plan,
+        env,
+        recipes,
+        origin,
+        default_asset_id,
+        tick_ms,
+        ttl_ms,
+        priority,
+    )
+    return prop
+
+
+def plan_result_to_proposals(
+    plan: PlanResult,
+    env: ObservationEnvelope,
+    recipes: Dict[str, Recipe],
+    origin: str,
+    default_asset_id: str,
+    tick_ms: int = 1000,
+    ttl_ms: int = 2000,
+    priority: int = 80,
+    max_actions: Optional[int] = None,
+) -> List[ActionProposal]:
+    """Convert t=0 parallel_schedule actions of PlanResult into disjoint-asset ActionProposals."""
+    if max_actions is not None and int(max_actions) <= 0:
+        return []
+    sched = plan.diagnostics.get("parallel_schedule")
+    if isinstance(sched, (list, tuple)) and len(sched) > 0 and isinstance(sched[0], (list, tuple)):
+        t0_actions = list(sched[0])
+    elif plan.first_action is not None:
+        t0_actions = [plan.first_action]
+    else:
+        t0_actions = []
+
+    out: List[ActionProposal] = []
+    used_assets: set[str] = set()
+    limit = None if max_actions is None else int(max_actions)
+    for action_name in t0_actions:
+        if not action_name or action_name == "NOOP":
+            continue
+        asset_id, prop = _build_action_proposal_for_name(
+            str(action_name),
+            plan,
+            env,
+            recipes,
+            origin,
+            default_asset_id,
+            tick_ms,
+            ttl_ms,
+            priority,
+        )
+        if asset_id in used_assets:
+            continue
+        used_assets.add(asset_id)
+        out.append(prop)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -454,15 +539,17 @@ def verify_action(
             )
 
     # 5. Resource balance & reserve floors
+    eff_scale = max(1, int(getattr(snap, "scale", 1)))
     for rk, qty in rec.inputs:
+        scaled_qty = qty * eff_scale
         floor = 0 if rec.allow_reserve_dip else reserves.get(rk, 0)
         avail = res.get(rk, 0)
-        if avail - qty < floor:
+        if avail - scaled_qty < floor:
             return VerificationResult(
                 False,
                 "IMPOSSIBLE",
                 "RESOURCE_OR_RESERVE_VIOLATION",
-                f"{rk}: available={avail}, needs={qty}+reserve={floor}",
+                f"{rk}: available={avail}, needs={scaled_qty}+reserve={floor}",
             )
 
     # 6. Deadline bound
@@ -498,14 +585,16 @@ def step_snapshot(
     queues = list(snap.queues)
     solar_gen = snap.solar_gen
     milestone_idx = snap.milestone_idx
+    eff_scale = max(1, int(getattr(snap, "scale", 1)))
 
     if action_name != "NOOP":
         for rk, qty in rec.inputs:
-            res[rk] = res.get(rk, 0) - qty
+            scaled_qty = qty * eff_scale
+            res[rk] = res.get(rk, 0) - scaled_qty
             if rk == "energy" and "energy_kj" in res:
-                res["energy_kj"] = max(0, res["energy_kj"] - qty * int(ENERGY_KWH_TO_KJ))
+                res["energy_kj"] = max(0, res["energy_kj"] - scaled_qty * int(ENERGY_KWH_TO_KJ))
             elif rk == "fuel" and "fuel_kg" in res:
-                res["fuel_kg"] = max(0, res["fuel_kg"] - qty)
+                res["fuel_kg"] = max(0, res["fuel_kg"] - scaled_qty)
         queues.append(
             JobInFlight(
                 recipe_name=rec.name,
@@ -524,16 +613,17 @@ def step_snapshot(
         for job in queues:
             if job.finish_tick <= next_tick:
                 for ok, oqty in job.outputs:
-                    res[ok] = res.get(ok, 0) + oqty
+                    scaled_out = oqty * eff_scale
+                    res[ok] = res.get(ok, 0) + scaled_out
                     if ok == "energy" and "energy_kj" in res:
-                        res["energy_kj"] = res["energy_kj"] + oqty * int(ENERGY_KWH_TO_KJ)
+                        res["energy_kj"] = res["energy_kj"] + scaled_out * int(ENERGY_KWH_TO_KJ)
                     elif ok == "fuel" and "fuel_kg" in res:
-                        res["fuel_kg"] = res["fuel_kg"] + oqty
+                        res["fuel_kg"] = res["fuel_kg"] + scaled_out
                 if job.sets_asset is not None:
                     assets[job.sets_asset[0]] = job.sets_asset[1]
                     ages[job.sets_asset[0]] = 0
                 if job.solar_delta:
-                    solar_gen += job.solar_delta
+                    solar_gen += job.solar_delta * eff_scale
                 if job.milestone_to is not None and job.milestone_to > milestone_idx:
                     milestone_idx = job.milestone_to
             else:
@@ -569,6 +659,7 @@ def step_snapshot(
         solar_gen=solar_gen,
         battery_cap=snap.battery_cap,
         horizon_deadline=snap.horizon_deadline,
+        scale=eff_scale,
     )
 
 
@@ -581,7 +672,8 @@ def _is_goal_reached(snap: Snapshot, goal: Optional[Goal]) -> bool:
     if snap.domain == "mission":
         return snap.milestone_idx >= goal.target_milestone
     res = dict(snap.resources)
-    return res.get("batches", 0) >= goal.target_batches
+    eff_scale = max(1, int(getattr(snap, "scale", 1)))
+    return res.get("batches", 0) >= goal.target_batches * eff_scale
 
 
 def verify_plan(
@@ -643,6 +735,7 @@ def diagnose_infeasibility(
         else snap.horizon_deadline
     )
     h_rem = max(0, effective_deadline - snap.tick)
+    eff_scale = max(1, int(getattr(snap, "scale", 1)))
     e0 = res.get("energy", 0)
     energy_ceiling = e0 + snap.solar_gen * h_rem
 
@@ -664,10 +757,11 @@ def diagnose_infeasibility(
             missing: Dict[str, int] = {}
             if repair_rec is not None:
                 for rk, qty in repair_rec.inputs:
+                    s_qty = qty * eff_scale
                     floor = 0 if repair_rec.allow_reserve_dip else rsv.get(rk, 0)
                     avail_max = (energy_ceiling if rk == "energy" else res.get(rk, 0))
-                    if avail_max - qty < floor:
-                        missing[rk] = (qty + floor) - avail_max
+                    if avail_max - s_qty < floor:
+                        missing[rk] = (s_qty + floor) - avail_max
             damaged_assets[aid] = {
                 "status": st,
                 "repair_recipe": repair_rec.name if repair_rec else None,
@@ -703,29 +797,29 @@ def diagnose_infeasibility(
             if shop_st == "DAMAGED" and rep_name in recipes:
                 rep_r = recipes[rep_name]
                 rep_ticks = rep_r.duration
-                rep_e = dict(rep_r.inputs).get("energy", 0)
-                rep_parts = dict(rep_r.inputs).get("parts", 0)
+                rep_e = dict(rep_r.inputs).get("energy", 0) * eff_scale
+                rep_parts = dict(rep_r.inputs).get("parts", 0) * eff_scale
                 parts_avail = res.get("parts", 0)
                 if parts_avail - rep_parts < rsv.get("parts", 0):
                     fab_r = recipes.get("FAB_PARTS")
                     can_fab = False
                     if fab_r is not None and assets.get("fabricator") == "ACTIVE":
-                        fab_m = dict(fab_r.inputs).get("metal", 0)
-                        fab_e = dict(fab_r.inputs).get("energy", 0)
+                        fab_m = dict(fab_r.inputs).get("metal", 0) * eff_scale
+                        fab_e = dict(fab_r.inputs).get("energy", 0) * eff_scale
                         if res.get("metal", 0) >= fab_m and alloc_e >= fab_e + rep_e and h_rem >= fab_r.duration + rep_ticks + prod_r.duration:
                             can_fab = True
                     rep_ok = can_fab
                 else:
                     rep_ok = h_rem >= rep_ticks + prod_r.duration and alloc_e >= rep_e
             if rep_ok:
-                prod_e = max(1, dict(prod_r.inputs).get("energy", 1))
-                prod_m = dict(prod_r.inputs).get("metal", 0)
-                prod_out = dict(prod_r.outputs).get("batches", 0)
+                prod_e = max(eff_scale, dict(prod_r.inputs).get("energy", 1) * eff_scale)
+                prod_m = dict(prod_r.inputs).get("metal", 0) * eff_scale
+                prod_out = dict(prod_r.outputs).get("batches", 0) * eff_scale
                 ticks_left = max(0, h_rem - rep_ticks)
                 e_left = max(0, alloc_e - rep_e)
                 n_runs = min(ticks_left, e_left // prod_e)
                 if prod_m > 0:
-                    max_metal = res.get("metal", 0) + (res.get("ore", 0) // 2) * 2
+                    max_metal = res.get("metal", 0) + (res.get("ore", 0) // (2 * eff_scale)) * (2 * eff_scale)
                     n_runs = min(n_runs, max_metal // prod_m)
                 shop_cap_batches += n_runs * prod_out
 
@@ -733,12 +827,12 @@ def diagnose_infeasibility(
         aux_batches = 0
         if "PRODUCE_AUX" in recipes and assets.get("aux_unit") == "ACTIVE":
             aux_r = recipes["PRODUCE_AUX"]
-            aux_e = max(1, dict(aux_r.inputs).get("energy", 1))
-            aux_m = dict(aux_r.inputs).get("metal", 0)
-            aux_out = dict(aux_r.outputs).get("batches", 0)
+            aux_e = max(eff_scale, dict(aux_r.inputs).get("energy", 1) * eff_scale)
+            aux_m = dict(aux_r.inputs).get("metal", 0) * eff_scale
+            aux_out = dict(aux_r.outputs).get("batches", 0) * eff_scale
             aux_runs = min(h_rem, alloc_e // aux_e)
             if aux_m > 0:
-                max_metal = res.get("metal", 0) + (res.get("ore", 0) // 2) * 2
+                max_metal = res.get("metal", 0) + (res.get("ore", 0) // (2 * eff_scale)) * (2 * eff_scale)
                 aux_runs = min(aux_runs, max_metal // aux_m)
             aux_batches = aux_runs * aux_out
 
@@ -747,23 +841,37 @@ def diagnose_infeasibility(
         if "ASSEMBLE_BATCH" in recipes:
             asm_st = assets.get("assembler", "OFFLINE")
             asm_r = recipes["ASSEMBLE_BATCH"]
-            asm_e = max(1, dict(asm_r.inputs).get("energy", 1))
-            asm_out = dict(asm_r.outputs).get("batches", 0)
+            asm_e = max(eff_scale, dict(asm_r.inputs).get("energy", 1) * eff_scale)
+            asm_out = dict(asm_r.outputs).get("batches", 0) * eff_scale
             if asm_st == "ACTIVE":
-                asm_batches = min(h_rem, alloc_e // asm_e, res.get("parts", 0)) * asm_out
+                asm_batches = min(h_rem, alloc_e // asm_e, res.get("parts", 0) // eff_scale) * asm_out
             elif asm_st == "OFFLINE" and "BUILD_ASSEMBLER" in recipes:
                 b_r = recipes["BUILD_ASSEMBLER"]
-                b_m = dict(b_r.inputs).get("metal", 0)
-                b_e = dict(b_r.inputs).get("energy", 0)
+                b_m = dict(b_r.inputs).get("metal", 0) * eff_scale
+                b_e = dict(b_r.inputs).get("energy", 0) * eff_scale
                 if res.get("metal", 0) >= b_m and alloc_e >= b_e + asm_e and h_rem >= b_r.duration + asm_r.duration:
-                    asm_batches = min(h_rem - b_r.duration, (alloc_e - b_e) // asm_e, res.get("parts", 0)) * asm_out
+                    asm_batches = min(h_rem - b_r.duration, (alloc_e - b_e) // asm_e, res.get("parts", 0) // eff_scale) * asm_out
+
+        # Generic batch recipes (e.g. S10 parallel lines / S11 shipyard bays)
+        generic_batches = 0
+        for rname, r in recipes.items():
+            if rname in ("PRODUCE_MAIN_2", "PRODUCE_MAIN", "PRODUCE_AUX", "ASSEMBLE_BATCH"):
+                continue
+            b_out = dict(r.outputs).get("batches", 0) * eff_scale
+            if b_out <= 0:
+                continue
+            r_e = max(eff_scale, dict(r.inputs).get("energy", 1) * eff_scale)
+            runs = min(h_rem // max(1, r.duration), alloc_e // r_e)
+            generic_batches += runs * b_out
 
         max_extra = max(shop_cap_batches, aux_batches, asm_batches)
         if shop_cap_batches > 0 and aux_batches > 0:
             max_extra = shop_cap_batches + aux_batches
+        max_extra = max(max_extra, generic_batches)
         max_reachable = cur_batches + max_extra
-        feasible = max_reachable >= goal.target_batches
-        reasons.insert(0, f"max_batches={max_reachable}<{goal.target_batches}")
+        scaled_target = goal.target_batches * eff_scale
+        feasible = max_reachable >= scaled_target
+        reasons.insert(0, f"max_batches={max_reachable}<{scaled_target}")
         reasons.append(f"energy_ceiling={energy_ceiling}")
         return {
             "feasible": feasible,
@@ -771,7 +879,7 @@ def diagnose_infeasibility(
             "horizon_remaining": h_rem,
             "energy_ceiling": energy_ceiling,
             "max_reachable": max_reachable,
-            "target": goal.target_batches,
+            "target": scaled_target,
             "damaged_assets": damaged_assets,
             "stale_assets": stale_assets,
             "reserve_blocks": reserve_blocks,
@@ -792,47 +900,47 @@ def diagnose_infeasibility(
         reserve_blocks.append(f"energy={e0}(res={res_energy})")
 
     max_m = snap.milestone_idx
-    can_synth = (max_m == 1 and assets.get("pad_isru") == "ACTIVE" and alloc_energy >= 2)
-    sim_fuel = alloc_fuel + (4 * h_rem if can_synth else 0)
+    can_synth = (max_m == 1 and assets.get("pad_isru") == "ACTIVE" and alloc_energy >= 2 * eff_scale)
+    sim_fuel = alloc_fuel + (4 * eff_scale * h_rem if can_synth else 0)
     sim_e = alloc_energy
     ticks_rem = h_rem
 
-    if max_m == 0 and ticks_rem >= 1 and sim_e >= 1 and assets.get("vehicle") == "ACTIVE":
+    if max_m == 0 and ticks_rem >= 1 and sim_e >= 1 * eff_scale and assets.get("vehicle") == "ACTIVE":
         max_m = 1
-        sim_e -= 1
+        sim_e -= 1 * eff_scale
         ticks_rem -= 1
     if max_m == 1 and ticks_rem >= 1:
         # Need thruster ACTIVE (or repairable)
         thr_ok = assets.get("thruster") == "ACTIVE"
-        if not thr_ok and assets.get("thruster") == "DAMAGED" and sim_e >= 2 and ticks_rem >= 2:
+        if not thr_ok and assets.get("thruster") == "DAMAGED" and sim_e >= 2 * eff_scale and ticks_rem >= 2:
             thr_ok = True
-            sim_e -= 2
+            sim_e -= 2 * eff_scale
             ticks_rem -= 1
-        if thr_ok and ((sim_fuel >= 4 and sim_e >= 2 and ticks_rem >= 2) or (sim_fuel >= 7 and sim_e >= 1 and ticks_rem >= 1)):
-            cost_f = 4 if (sim_fuel >= 4 and ticks_rem >= 2 and sim_fuel < 7) else 7
-            cost_e = 2 if cost_f == 4 else 1
-            cost_t = 2 if cost_f == 4 else 1
+        if thr_ok and ((sim_fuel >= 4 * eff_scale and sim_e >= 2 * eff_scale and ticks_rem >= 2) or (sim_fuel >= 7 * eff_scale and sim_e >= 1 * eff_scale and ticks_rem >= 1)):
+            cost_f = 4 * eff_scale if (sim_fuel >= 4 * eff_scale and ticks_rem >= 2 and sim_fuel < 7 * eff_scale) else 7 * eff_scale
+            cost_e = 2 * eff_scale if cost_f == 4 * eff_scale else 1 * eff_scale
+            cost_t = 2 if cost_f == 4 * eff_scale else 1
             max_m = 3
             sim_fuel -= cost_f
             sim_e -= cost_e
             ticks_rem -= cost_t
     if max_m == 3 and ticks_rem >= 1:
-        if assets.get("vehicle") == "ACTIVE" and sim_fuel >= 2 and sim_e >= 2 and ticks_rem >= 2:
+        if assets.get("vehicle") == "ACTIVE" and sim_fuel >= 2 * eff_scale and sim_e >= 2 * eff_scale and ticks_rem >= 2:
             max_m = 4
-            sim_fuel -= 2
-            sim_e -= 2
+            sim_fuel -= 2 * eff_scale
+            sim_e -= 2 * eff_scale
             ticks_rem -= 2
-        elif assets.get("thruster") == "ACTIVE" and sim_fuel >= 4 and sim_e >= 2 and ticks_rem >= 1:
+        elif assets.get("thruster") == "ACTIVE" and sim_fuel >= 4 * eff_scale and sim_e >= 2 * eff_scale and ticks_rem >= 1:
             max_m = 4
-            sim_fuel -= 4
-            sim_e -= 2
+            sim_fuel -= 4 * eff_scale
+            sim_e -= 2 * eff_scale
             ticks_rem -= 1
-    if max_m == 4 and ticks_rem >= 1 and assets.get("vehicle") == "ACTIVE" and sim_fuel >= 3 and sim_e >= 2:
+    if max_m == 4 and ticks_rem >= 1 and assets.get("vehicle") == "ACTIVE" and sim_fuel >= 3 * eff_scale and sim_e >= 2 * eff_scale:
         max_m = 5
-        sim_fuel -= 3
-        sim_e -= 2
+        sim_fuel -= 3 * eff_scale
+        sim_e -= 2 * eff_scale
         ticks_rem -= 1
-    if max_m == 5 and ticks_rem >= 1 and assets.get("vehicle") == "ACTIVE" and sim_e >= 2:
+    if max_m == 5 and ticks_rem >= 1 and assets.get("vehicle") == "ACTIVE" and sim_e >= 2 * eff_scale:
         max_m = 6
 
     target_m = goal.target_milestone or 6

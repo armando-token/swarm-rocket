@@ -15,6 +15,7 @@ from .contracts import (
 )
 from .verify_action import (
     Budget,
+    DEFAULT_RECIPES_PATH,
     Goal,
     PlanResult,
     Recipe,
@@ -22,6 +23,7 @@ from .verify_action import (
     VerificationResult,
     diagnose_infeasibility,
     envelope_to_snapshot,
+    load_recipes_yaml,
     step_snapshot,
     verify_action,
 )
@@ -43,6 +45,35 @@ class PolicyProtocol(Protocol):
     def on_receipt(self, receipt: Dict[str, Any]) -> None: ...
 
     def telemetry_snapshot(self) -> Dict[str, Any]: ...
+
+
+def dispatch_act_batch(
+    policy: Any,
+    obs: ObservationEnvelope,
+    max_actions: Optional[int] = None,
+) -> List[ActionProposal]:
+    """Dispatch multi-action batch if supported, else fall back to single-action policy.act(obs)."""
+    if max_actions is not None and int(max_actions) <= 0:
+        return []
+    if hasattr(policy, "act_batch") and callable(getattr(policy, "act_batch")):
+        raw = list(policy.act_batch(obs, max_actions=max_actions))
+    else:
+        single = policy.act(obs)
+        raw = [single] if single is not None else []
+
+    out: List[ActionProposal] = []
+    used_assets: set[str] = set()
+    limit = None if max_actions is None else int(max_actions)
+    for prop in raw:
+        if prop is None:
+            continue
+        if prop.asset_id in used_assets:
+            continue
+        used_assets.add(prop.asset_id)
+        out.append(prop)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +398,38 @@ def _select_industry_step(
         if ok_fb:
             return act, vr_fb, meta
 
+    # 9. Generic parallel/shipyard industry recipes (e.g. S10 / S11)
+    if not any(k in recipes for k in ("PRODUCE_MAIN", "PRODUCE_MAIN_2", "ASSEMBLE_BATCH")) or "bay_1" in assets:
+        generic_repairs: List[str] = []
+        generic_batch: List[Tuple[float, str]] = []
+        generic_parts: List[str] = []
+        generic_metal: List[str] = []
+        generic_ore: List[str] = []
+        generic_other: List[str] = []
+        for rname, rec in sorted(recipes.items()):
+            if rname == "NOOP":
+                continue
+            outs = dict(rec.outputs)
+            if rec.sets_asset is not None and rec.sets_asset[1] == "ACTIVE":
+                if h_rem >= rec.duration + 1:
+                    generic_repairs.append(rname)
+            elif outs.get("batches", 0) > 0:
+                rate = float(outs["batches"]) / max(1, rec.duration)
+                generic_batch.append((-rate, rname))
+            elif outs.get("parts", 0) > 0:
+                generic_parts.append(rname)
+            elif outs.get("metal", 0) > 0:
+                generic_metal.append(rname)
+            elif outs.get("ore", 0) > 0:
+                generic_ore.append(rname)
+            else:
+                generic_other.append(rname)
+        generic_batch.sort()
+        for rname in generic_repairs + [x[1] for x in generic_batch] + generic_parts + generic_metal + generic_ore + generic_other:
+            ok_g, vr_g = _check(rname, allow_tent=False)
+            if ok_g:
+                return rname, vr_g, meta
+
     if allow_tentative:
         for act in ("PRODUCE_MAIN_2", "PRODUCE_MAIN", "ASSEMBLE_BATCH", "PRODUCE_AUX", "REFINE_METAL", "EXTRACT_ORE"):
             ok_t, vr_t = _check(act, allow_tent=True)
@@ -562,6 +625,12 @@ class FSMRulesPolicy:
         self._verifier_violations: int = 0
         self._last_decision_ms: float = 0.0
         self._last_receipt: Optional[Dict[str, Any]] = None
+        self._all_yaml_recipes: Optional[Dict[str, Dict[str, Recipe]]] = None
+
+    def _get_yaml_recipes(self, dom: str) -> Dict[str, Recipe]:
+        if self._all_yaml_recipes is None:
+            self._all_yaml_recipes = load_recipes_yaml(DEFAULT_RECIPES_PATH)
+        return self._all_yaml_recipes[dom]
 
     def reset(
         self,
@@ -675,8 +744,10 @@ class FSMRulesPolicy:
         ore = res.get("ore", 0)
         refined = res.get("refined", 0)
         parts = res.get("parts", 0)
+        solar_arrays = res.get("solar_arrays", int(obs.raw_state.get("solar_arrays", 1)))
         sustained_ticks = int(obs.raw_state.get("sustained_ticks", 0))
         sustained_target = int(obs.raw_state.get("sustained_target", 5))
+        remaining_ticks = max(0, max_ticks - int(obs.world_tick))
 
         # 1. Repair any damaged/faulted asset first (preserving energy reserve)
         for aid in ("fab-1", "refinery-1", "miner-1", "solar-1"):
@@ -694,6 +765,26 @@ class FSMRulesPolicy:
 
         fab_st = obs.assets.get("fab-1")
         fab_active = fab_st is not None and normalize_asset_status(fab_st.availability) == "ACTIVE"
+
+        # 1b. Expand solar capacity when payback justifies it without breaking an active streak
+        if (
+            fab_active
+            and solar_arrays < 2
+            and parts >= 2
+            and e_units - 4 >= e_res
+            and sustained_ticks == 0
+            and remaining_ticks >= max(6, sustained_target + 1)
+            and (parts >= 3 or refined >= 1 or int(obs.world_tick) >= 7)
+        ):
+            vr = verify_action(snap, "expand_solar", rec_map, max_stale_ticks=self.max_stale_ticks)
+            if vr.ok:
+                return self._make_proposal(
+                    obs,
+                    "fab-1",
+                    "expand_solar",
+                    resource_req={"energy_kj": 4.0 * ENERGY_KWH_TO_KJ, "parts": 2.0},
+                    priority=88,
+                )
 
         # 2. If enough refined is stockpiled to finish the unbroken sustained streak, fabricate_part!
         need_more = max(1, sustained_target - sustained_ticks)
@@ -760,7 +851,7 @@ class FSMRulesPolicy:
                 horizon_deadline=max_ticks,
             )
             goal = (
-                Goal(target_milestone=6, deadline_tick=max_ticks)
+                Goal(target_milestone=int(obs.raw_state.get("target_milestone", 6)), deadline_tick=max_ticks)
                 if self.domain == "mission"
                 else Goal(target_batches=int(obs.raw_state.get("target_batches", 6)), deadline_tick=max_ticks)
             )
@@ -776,16 +867,66 @@ class FSMRulesPolicy:
                 tick_ms=self.tick_ms,
                 ttl_ms=self.ttl_ms,
             )
+        elif obs.scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS") or any(
+            k.startswith("line_") or k.startswith("bay_") for k in obs.assets
+        ):
+            from .verify_action import plan_result_to_proposal
+
+            rec_map = self._scenario_meta.get("recipes")
+            if rec_map is None:
+                from swarm_eval.fixtures import get_scenario_recipes
+
+                rec_map = get_scenario_recipes(obs.scenario_id, obs)
+            max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 24)))
+            snap = envelope_to_snapshot(obs, tick_ms=self.tick_ms, domain="industry", recipes=rec_map, horizon_deadline=max_ticks)
+            goal = Goal(target_batches=int(obs.raw_state.get("target_batches", 1000)), deadline_tick=max_ticks)
+            plan = fsm_smart_rules(snap, goal, rec_map, budget=Budget(max_stale_ticks=self.max_stale_ticks, allow_tentative=False))
+            prop = plan_result_to_proposal(
+                plan,
+                obs,
+                rec_map,
+                origin=obs.unit_id,
+                default_asset_id=next(iter(obs.assets.keys()), "line_0"),
+                tick_ms=self.tick_ms,
+                ttl_ms=self.ttl_ms,
+            )
         elif obs.scenario_id == "ScenarioA" or "swarm-hq" in obs.assets:
             prop = self._act_scenario_a(obs)
         elif obs.scenario_id in ("ScenarioB1", "ScenarioB2") or "rocket-1" in obs.assets:
             prop = self._act_scenario_b(obs)
         elif obs.scenario_id == "ScenarioC" or "fab-1" in obs.assets:
             prop = self._act_scenario_c(obs)
+        elif obs.scenario_id == "S9_BRANCH_MISSION" or "vehicle" in obs.assets or "thruster" in obs.assets:
+            from .verify_action import plan_result_to_proposal
+
+            rec_map = self._scenario_meta.get("recipes") or self._get_yaml_recipes("mission")
+            max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 20)))
+            snap = envelope_to_snapshot(obs, tick_ms=self.tick_ms, domain="mission", recipes=rec_map, horizon_deadline=max_ticks)
+            goal = Goal(target_milestone=int(obs.raw_state.get("target_milestone", 6)), deadline_tick=max_ticks)
+            plan = fsm_smart_rules(snap, goal, rec_map, budget=Budget(max_stale_ticks=self.max_stale_ticks, allow_tentative=False))
+            prop = plan_result_to_proposal(
+                plan,
+                obs,
+                rec_map,
+                origin=obs.unit_id,
+                default_asset_id=next(iter(obs.assets.keys()), "vehicle"),
+                tick_ms=self.tick_ms,
+                ttl_ms=self.ttl_ms,
+            )
 
         self._decisions += 1
         self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
         return prop
+
+    def act_batch(
+        self,
+        obs: ObservationEnvelope,
+        max_actions: Optional[int] = None,
+    ) -> List[ActionProposal]:
+        if max_actions is not None and int(max_actions) <= 0:
+            return []
+        prop = self.act(obs)
+        return [prop] if prop is not None else []
 
     def on_receipt(self, receipt: Dict[str, Any]) -> None:
         self._last_receipt = dict(receipt)

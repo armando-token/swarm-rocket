@@ -926,6 +926,8 @@ def run_scenario_a_deterministic(
     out_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run Scenario A deterministically through SwarmAdapter + LocalSimTransport and emit JSONL."""
+    from swarm_eval.runner import _propagate_timing_params, resolve_variant
+
     from .adapter import SwarmAdapter
     from .transports.local_sim import LocalSimTransport
 
@@ -934,13 +936,17 @@ def run_scenario_a_deterministic(
     transport = LocalSimTransport(world)
     adapter = SwarmAdapter(transport, tick_ms=1000, max_obs_age_ms=2000)
 
+    policy = resolve_variant(variant)
+    policy.reset({"scenario_id": "ScenarioA"}, seed=seed, cache_mode="cold")
+    _propagate_timing_params(policy, tick_ms=world.clock.tick_ms, max_stale_ticks=0)
+
     trace_records: List[Dict[str, Any]] = []
     verifier_violations = 0
     step = 0
 
     while not world.state["done"] and step < 20:
         obs = adapter.observe("commander-1", current_world_ms=world.clock.world_ts_ms)
-        prop = milestone_policy(obs)
+        prop = policy.act(obs)
         if prop is None:
             break
         cmd, rej = adapter.validate(obs, prop, current_world_ms=world.clock.world_ts_ms)
@@ -957,6 +963,8 @@ def run_scenario_a_deterministic(
             )
             break
         receipt = adapter.submit(cmd)
+        if hasattr(policy, "on_receipt"):
+            policy.on_receipt(receipt.to_dict())
         next_obs = adapter.observe("commander-1", current_world_ms=world.clock.world_ts_ms)
         outcomes = adapter.reconcile(next_obs)
         trace_records.append(
@@ -983,6 +991,7 @@ def run_scenario_a_deterministic(
         "scenario": "A",
         "seed": seed,
         "variant": variant,
+        "planner_class": type(policy).__name__,
         "match_id": match_id,
         "state_rev": final_obs.state_rev,
         "world_tick": final_obs.world_tick,
@@ -1016,49 +1025,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(summary, sort_keys=True))
         return 0 if summary["success"] else 1
 
-    if args.scenario in ("B1", "B2"):
-        from .adapter import SwarmAdapter
-        from .transports.local_sim import LocalSimTransport
+    from swarm_eval.runner import _propagate_timing_params, resolve_variant
 
+    from .adapter import SwarmAdapter
+    from .transports.local_sim import LocalSimTransport
+
+    if args.scenario in ("B1", "B2"):
         world = ScenarioBSharedClock(f"match-{args.scenario}-{args.seed}", seed=args.seed, variant=args.scenario)
         adapter = SwarmAdapter(
             LocalSimTransport(world),
             tick_ms=world.clock.tick_ms,
             max_obs_age_ms=world.max_obs_age_ms,
         )
-        world.advance_world(world.window_open_tick * world.clock.tick_ms)
-        obs = adapter.observe("flight-ctrl-1", current_world_ms=world.clock.world_ts_ms)
-        c1, _ = adapter.validate(
-            obs,
-            ActionProposal("p1", "flight-ctrl-1", "ground-station-1", "lock_pad", expected_rev=obs.state_rev),
-            world.clock.world_ts_ms,
-        )
-        if c1:
-            adapter.submit(c1)
-        obs = adapter.observe("flight-ctrl-1", current_world_ms=world.clock.world_ts_ms)
-        c2, _ = adapter.validate(
-            obs,
-            ActionProposal("p2", "flight-ctrl-1", "rocket-1", "ignite_stage", expected_rev=obs.state_rev),
-            world.clock.world_ts_ms,
-        )
-        if c2:
-            adapter.submit(c2)
-        if args.scenario == "B2":
-            for _ in range(5):
-                world.advance_world(world.clock.tick_ms)
-        obs = adapter.observe("flight-ctrl-1", current_world_ms=world.clock.world_ts_ms)
-        c3, _ = adapter.validate(
-            obs,
-            ActionProposal("p3", "flight-ctrl-1", "rocket-1", "burn_escape", expected_rev=obs.state_rev),
-            world.clock.world_ts_ms,
-        )
-        if c3:
-            adapter.submit(c3)
+        policy = resolve_variant(args.variant)
+        policy.reset({"scenario_id": f"Scenario{args.scenario}"}, seed=args.seed, cache_mode="cold")
+        _propagate_timing_params(policy, tick_ms=world.clock.tick_ms, max_stale_ticks=0)
+
+        steps = 0
+        while not world.state["done"] and steps < world.max_ticks + 5:
+            obs = adapter.observe("flight-ctrl-1", current_world_ms=world.clock.world_ts_ms)
+            prop = policy.act(obs)
+            if prop is not None:
+                cmd, rej = adapter.validate(obs, prop, world.clock.world_ts_ms)
+                if cmd is not None and rej is None:
+                    rcpt = adapter.submit(cmd)
+                    if hasattr(policy, "on_receipt"):
+                        policy.on_receipt(rcpt.to_dict())
+                    next_obs = adapter.observe("flight-ctrl-1", current_world_ms=world.clock.world_ts_ms)
+                    adapter.reconcile(next_obs)
+            world.step_tick()
+            steps += 1
+
         summary = {
             "event": "summary",
             "scenario": args.scenario,
             "seed": args.seed,
             "variant": args.variant,
+            "planner_class": type(policy).__name__,
             "success": bool(world.state["success"]),
             "milestones": list(world.state["milestones"]),
         }
@@ -1070,75 +1073,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if summary["success"] else 1
 
     # Scenario C smoke run
-    from .adapter import SwarmAdapter
-    from .transports.local_sim import LocalSimTransport
-
     wc = ScenarioCIndustrialOps(f"match-C-{args.seed}", seed=args.seed)
     adc = SwarmAdapter(LocalSimTransport(wc), tick_ms=wc.clock.tick_ms, max_obs_age_ms=2000)
+    policy = resolve_variant(args.variant)
+    policy.reset({"scenario_id": "ScenarioC"}, seed=args.seed, cache_mode="cold")
+    _propagate_timing_params(policy, tick_ms=wc.clock.tick_ms, max_stale_ticks=0)
+
     steps = 0
     while not wc.state["done"] and steps < 30:
         o = adc.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
-        if (
-            o.assets["fab-1"].availability == AssetAvailability.FAULTED.value
-            and o.resources.get("energy_kj", 0.0) >= 2 * ENERGY_KWH_TO_KJ
-            and o.resources.get("parts", 0.0) >= 1
-        ):
-            c, _ = adc.validate(
-                o,
-                ActionProposal(f"rep-{steps}", "role_maintenance", "fab-1", "repair_asset", expected_rev=o.state_rev),
-                wc.clock.world_ts_ms,
-            )
-            if c:
-                adc.submit(c)
-                o = adc.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
-        if (
-            o.resources.get("solar_arrays", 0.0) < 2
-            and o.resources.get("parts", 0.0) >= 3
-            and o.resources.get("energy_kj", 0.0) >= 4 * ENERGY_KWH_TO_KJ
-            and o.assets["fab-1"].availability == AssetAvailability.IDLE.value
-        ):
-            c, _ = adc.validate(
-                o,
-                ActionProposal(f"sol-{steps}", "role_fabrication", "fab-1", "expand_solar", expected_rev=o.state_rev),
-                wc.clock.world_ts_ms,
-            )
-            if c:
-                adc.submit(c)
-                o = adc.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
-        if (
-            o.assets["fab-1"].availability == AssetAvailability.IDLE.value
-            and o.resources.get("refined", 0.0) >= 1
-            and o.resources.get("energy_kj", 0.0) >= 4 * ENERGY_KWH_TO_KJ
-        ):
-            c, _ = adc.validate(
-                o,
-                ActionProposal(f"fab-{steps}", "role_fabrication", "fab-1", "fabricate_part", expected_rev=o.state_rev),
-                wc.clock.world_ts_ms,
-            )
-            if c:
-                adc.submit(c)
-                o = adc.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
-        if (
-            o.resources.get("refined", 0.0) < 2
-            and o.resources.get("ore", 0.0) >= 2
-            and o.resources.get("energy_kj", 0.0) >= 4 * ENERGY_KWH_TO_KJ
-        ):
-            c, _ = adc.validate(
-                o,
-                ActionProposal(f"ref-{steps}", "role_extraction", "refinery-1", "refine_ore", expected_rev=o.state_rev),
-                wc.clock.world_ts_ms,
-            )
-            if c:
-                adc.submit(c)
-                o = adc.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
-        if o.resources.get("ore", 0.0) < 3 and o.resources.get("energy_kj", 0.0) >= 3 * ENERGY_KWH_TO_KJ:
-            c, _ = adc.validate(
-                o,
-                ActionProposal(f"mine-{steps}", "role_extraction", "miner-1", "mine_ore", expected_rev=o.state_rev),
-                wc.clock.world_ts_ms,
-            )
-            if c:
-                adc.submit(c)
+        prop = policy.act(o)
+        if prop is not None:
+            c, rej = adc.validate(o, prop, wc.clock.world_ts_ms)
+            if c is not None and rej is None:
+                rcpt = adc.submit(c)
+                if hasattr(policy, "on_receipt"):
+                    policy.on_receipt(rcpt.to_dict())
+                next_o = adc.observe("coordinator", current_world_ms=wc.clock.world_ts_ms)
+                adc.reconcile(next_o)
         wc.step_tick()
         steps += 1
     summary = {
@@ -1146,6 +1098,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "scenario": "C",
         "seed": args.seed,
         "variant": args.variant,
+        "planner_class": type(policy).__name__,
         "success": bool(wc.state["success"]),
         "sustained_ticks": int(wc.state["sustained_ticks"]),
     }

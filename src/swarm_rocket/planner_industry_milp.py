@@ -6,7 +6,8 @@ import math
 import os
 import time
 from collections import deque
-from typing import Any, Deque, Dict, List, Optional, Protocol, Set, Tuple, runtime_checkable
+from concurrent.futures import ProcessPoolExecutor
+from typing import Any, Deque, Dict, List, Optional, Protocol, Sequence, Set, Tuple, runtime_checkable
 
 import numpy as np
 from scipy import sparse
@@ -30,9 +31,109 @@ from .verify_action import (
     envelope_to_snapshot,
     load_recipes_yaml,
     plan_result_to_proposal,
+    plan_result_to_proposals,
     step_snapshot,
     verify_action,
 )
+
+
+_WORKER_HIGHS: Any = None
+_WORKER_HIGHSPY: Any = None
+
+
+def _milp_worker_init() -> None:
+    global _WORKER_HIGHS, _WORKER_HIGHSPY
+    import highspy  # type: ignore
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.setOptionValue("threads", 1)
+    h.setOptionValue("parallel", "off")
+    h.setOptionValue("random_seed", 0)
+    h.setOptionValue("mip_rel_gap", 0.0)
+    _WORKER_HIGHSPY = highspy
+    _WORKER_HIGHS = h
+    # Warmup trivial 1-var model inside worker process
+    h.clearModel()
+    lp = highspy.HighsLp()
+    lp.num_col_ = 1
+    lp.num_row_ = 1
+    lp.col_cost_ = np.array([1.0], dtype=np.float64)
+    lp.col_lower_ = np.array([0.0], dtype=np.float64)
+    lp.col_upper_ = np.array([1.0], dtype=np.float64)
+    lp.row_lower_ = np.array([0.0], dtype=np.float64)
+    lp.row_upper_ = np.array([1.0], dtype=np.float64)
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = np.array([0, 1], dtype=np.int32)
+    lp.a_matrix_.index_ = np.array([0], dtype=np.int32)
+    lp.a_matrix_.value_ = np.array([1.0], dtype=np.float64)
+    lp.integrality_ = [highspy.HighsVarType.kInteger]
+    h.passModel(lp)
+    h.run()
+    h.clearModel()
+
+
+def _milp_worker_solve(
+    c: np.ndarray,
+    integrality: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    row_lb: np.ndarray,
+    row_ub: np.ndarray,
+    time_limit_s: float,
+    max_nodes: int,
+) -> Tuple[str, Optional[np.ndarray]]:
+    global _WORKER_HIGHS, _WORKER_HIGHSPY
+    if _WORKER_HIGHS is None or _WORKER_HIGHSPY is None:
+        _milp_worker_init()
+    highspy = _WORKER_HIGHSPY
+    h = _WORKER_HIGHS
+    h.clearModel()
+    h.setOptionValue("threads", 1)
+    h.setOptionValue("parallel", "off")
+    h.setOptionValue("random_seed", 0)
+    h.setOptionValue("output_flag", False)
+    h.setOptionValue("mip_rel_gap", 0.0)
+    h.setOptionValue("mip_max_nodes", max(1, int(max_nodes)))
+    h.setOptionValue("time_limit", max(0.0005, float(time_limit_s)))
+
+    lp = highspy.HighsLp()
+    lp.num_col_ = len(c)
+    lp.num_row_ = len(row_lb)
+    lp.col_cost_ = np.ascontiguousarray(c, dtype=np.float64)
+    lp.col_lower_ = np.ascontiguousarray(lb, dtype=np.float64)
+    lp.col_upper_ = np.ascontiguousarray(ub, dtype=np.float64)
+    lp.row_lower_ = np.ascontiguousarray(row_lb, dtype=np.float64)
+    lp.row_upper_ = np.ascontiguousarray(row_ub, dtype=np.float64)
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    lp.a_matrix_.start_ = np.ascontiguousarray(indptr, dtype=np.int32)
+    lp.a_matrix_.index_ = np.ascontiguousarray(indices, dtype=np.int32)
+    lp.a_matrix_.value_ = np.ascontiguousarray(data, dtype=np.float64)
+    lp.integrality_ = [
+        highspy.HighsVarType.kInteger if v else highspy.HighsVarType.kContinuous
+        for v in integrality
+    ]
+    status_pass = h.passModel(lp)
+    if status_pass == highspy.HighsStatus.kError:
+        return "TIMEOUT", None
+    h.run()
+    ms = h.getModelStatus()
+    info = h.getInfo()
+    has_primal = int(info.primal_solution_status) == int(highspy.SolutionStatus.kSolutionStatusFeasible)
+    if ms == highspy.HighsModelStatus.kOptimal:
+        return "OPTIMAL", np.array(h.getSolution().col_value, dtype=np.float64)
+    if ms == highspy.HighsModelStatus.kTimeLimit:
+        if has_primal:
+            return "PARTIAL", np.array(h.getSolution().col_value, dtype=np.float64)
+        return "TIMEOUT", None
+    if ms in (highspy.HighsModelStatus.kInfeasible, highspy.HighsModelStatus.kUnboundedOrInfeasible):
+        return "INFEASIBLE", None
+    if has_primal:
+        return "PARTIAL", np.array(h.getSolution().col_value, dtype=np.float64)
+    return "TIMEOUT", None
 
 
 @runtime_checkable
@@ -76,6 +177,9 @@ class ResidentMILPDaemon:
         max_consecutive_timeouts: int = 2,
         planner_mode: Optional[str] = None,
         external_backend: Optional[SolverBackend] = None,
+        isolated_worker: bool = False,
+        cb_cooldown_calls: int = 5,
+        cb_cooldown_s: float = 5.0,
     ) -> None:
         self.requested_backend = backend
         self._active_backend = backend
@@ -87,9 +191,13 @@ class ResidentMILPDaemon:
         self.max_consecutive_timeouts = max(0, int(max_consecutive_timeouts))
         self.planner_mode = planner_mode
         self.external_backend = external_backend
+        self.isolated_worker = bool(isolated_worker)
+        self.cb_cooldown_calls = max(1, int(cb_cooldown_calls))
+        self.cb_cooldown_s = max(0.01, float(cb_cooldown_s))
 
         self._highs: Any = None
         self._highspy_mod: Any = None
+        self._pool: Optional[ProcessPoolExecutor] = None
         self._warmed_up: bool = False
         self.warmup_ms: float = 0.0
         self.fallback_reason: Optional[str] = None
@@ -97,7 +205,10 @@ class ResidentMILPDaemon:
         self.recent_latencies_ms: Deque[float] = deque(maxlen=self.window_size)
         self.consecutive_timeouts: int = 0
         self.circuit_open: bool = False
+        self.circuit_state: str = "closed"
         self.circuit_reason: Optional[str] = None
+        self._circuit_opened_at: float = 0.0
+        self._open_fallback_count: int = 0
         self.solve_count: int = 0
 
     @property
@@ -108,11 +219,26 @@ class ResidentMILPDaemon:
     def is_warmed_up(self) -> bool:
         return self._warmed_up
 
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    def _open_circuit(self, reason: str) -> None:
+        self.circuit_open = True
+        self.circuit_state = "open"
+        self.circuit_reason = reason
+        self._circuit_opened_at = time.monotonic()
+        self._open_fallback_count = 0
+
     def reset_circuit_breaker(self) -> None:
         self.recent_latencies_ms.clear()
         self.consecutive_timeouts = 0
         self.circuit_open = False
+        self.circuit_state = "closed"
         self.circuit_reason = None
+        self._circuit_opened_at = 0.0
+        self._open_fallback_count = 0
 
     def warm_p95_ms(self) -> float:
         if not self.recent_latencies_ms:
@@ -125,8 +251,7 @@ class ResidentMILPDaemon:
             p95 = self.warm_p95_ms()
             threshold = self.cb_ratio_threshold * float(self.tick_ms)
             if p95 > threshold:
-                self.circuit_open = True
-                self.circuit_reason = f"WARM_P95_EXCEEDED:{p95:.2f}ms>{threshold:.2f}ms"
+                self._open_circuit(f"WARM_P95_EXCEEDED:{p95:.2f}ms>{threshold:.2f}ms")
 
     def _effective_planner_mode(self) -> str:
         if self.planner_mode is not None:
@@ -156,6 +281,19 @@ class ResidentMILPDaemon:
             return self.warmup_ms
 
         if self.requested_backend == "highspy":
+            if self.isolated_worker:
+                try:
+                    if self._pool is None:
+                        self._pool = ProcessPoolExecutor(max_workers=1, initializer=_milp_worker_init)
+                    fut = self._pool.submit(_milp_worker_init)
+                    fut.result(timeout=10.0)
+                    self._active_backend = "highspy_isolated"
+                    self._warmed_up = True
+                    self.warmup_ms = (time.perf_counter() - t0) * 1000.0
+                    return self.warmup_ms
+                except Exception as exc:
+                    self.fallback_reason = f"highspy_worker_init_error:{exc}"
+                    self.close()
             try:
                 self._init_highs()
                 highspy = self._highspy_mod
@@ -218,6 +356,28 @@ class ResidentMILPDaemon:
             return self.external_backend.solve_lp_milp(
                 c, integrality, lb, ub, a_csc, row_lb, row_ub, time_limit_s
             )
+
+        if self._active_backend == "highspy_isolated" and self._pool is not None:
+            try:
+                fut = self._pool.submit(
+                    _milp_worker_solve,
+                    c,
+                    integrality,
+                    lb,
+                    ub,
+                    a_csc.indptr,
+                    a_csc.indices,
+                    a_csc.data,
+                    row_lb,
+                    row_ub,
+                    float(time_limit_s),
+                    int(max_nodes),
+                )
+                return fut.result(timeout=max(1.0, float(time_limit_s) + 2.0))
+            except Exception as exc:
+                self.fallback_reason = f"highspy_worker_runtime_error:{exc}"
+                self.close()
+                self._active_backend = "scipy"
 
         if self._active_backend == "highspy" and self._highs is not None:
             try:
@@ -306,6 +466,7 @@ class ResidentMILPDaemon:
         recipes: Dict[str, Recipe],
         budget: Optional[Budget] = None,
         max_actions_per_tick: Optional[int] = 1,
+        solar_schedule: Optional[Sequence[int]] = None,
     ) -> PlanResult:
         """Build RTN MILP (no big-M), solve with HiGHS/SciPy, verify step 0, and apply circuit breaker."""
         t0 = time.perf_counter()
@@ -315,15 +476,16 @@ class ResidentMILPDaemon:
         eff_max_stale = int(b.max_stale_ticks)
         eff_allow_tent = bool(b.allow_tentative)
         eff_accept_partial = bool(b.accept_partial_incumbent)
+        eff_scale = max(1, int(getattr(snap, "scale", 1)))
 
         deadline = _effective_deadline(snap, goal)
         h_rem = max(0, deadline - snap.tick)
         diag = diagnose_infeasibility(snap, goal, recipes, max_stale_ticks=eff_max_stale)
 
-        # Check circuit breaker or PLANNER_MODE=fsm_only
+        # Check PLANNER_MODE=fsm_only or circuit breaker (with half-open probe recovery after cooldown)
         mode_flag = self._effective_planner_mode()
-        if mode_flag == "fsm_only" or self.circuit_open:
-            reason = "PLANNER_MODE=fsm_only" if mode_flag == "fsm_only" else (self.circuit_reason or "CIRCUIT_OPEN")
+        is_half_open_probe = False
+        if mode_flag == "fsm_only":
             fb = fsm_smart_rules(snap, goal, recipes, b)
             return PlanResult(
                 status=fb.status,
@@ -337,10 +499,38 @@ class ResidentMILPDaemon:
                 diagnostics={
                     **fb.diagnostics,
                     "circuit_breaker_tripped": True,
-                    "circuit_reason": reason,
+                    "circuit_reason": "PLANNER_MODE=fsm_only",
                     "fallback": "fsm_smart_rules",
                 },
             )
+        if self.circuit_open:
+            self._open_fallback_count += 1
+            cooldown_elapsed = (
+                self._open_fallback_count > self.cb_cooldown_calls
+                or (time.monotonic() - self._circuit_opened_at) >= self.cb_cooldown_s
+            )
+            if not cooldown_elapsed or eff_time_ms <= 0.0:
+                reason = self.circuit_reason or "CIRCUIT_OPEN"
+                fb = fsm_smart_rules(snap, goal, recipes, b)
+                return PlanResult(
+                    status=fb.status,
+                    first_action=fb.first_action,
+                    proposed_plan=fb.proposed_plan,
+                    horizon_used=fb.horizon_used,
+                    state_rev_used=snap.state_rev,
+                    model_rev_used=snap.model_rev,
+                    estimated_cost=fb.estimated_cost,
+                    abstention_reason=fb.abstention_reason,
+                    diagnostics={
+                        **fb.diagnostics,
+                        "circuit_breaker_tripped": True,
+                        "circuit_state": self.circuit_state,
+                        "circuit_reason": reason,
+                        "fallback": "fsm_smart_rules",
+                    },
+                )
+            self.circuit_state = "half_open"
+            is_half_open_probe = True
 
         res_dict = dict(snap.resources)
         rsv_dict = dict(snap.reserves)
@@ -349,7 +539,8 @@ class ResidentMILPDaemon:
         ages_dict = dict(snap.obs_ages)
 
         cur_batches = res_dict.get("batches", 0)
-        if goal.target_batches > 0 and cur_batches >= goal.target_batches:
+        scaled_target_batches = goal.target_batches * eff_scale
+        if goal.target_batches > 0 and cur_batches >= scaled_target_batches:
             tie = res_dict.get("energy", 0) + res_dict.get("parts", 0) + res_dict.get("metal", 0)
             return PlanResult(
                 status="FEASIBLE_OPTIMAL",
@@ -379,8 +570,7 @@ class ResidentMILPDaemon:
         if eff_time_ms <= 0.0:
             self.consecutive_timeouts += 1
             if self.consecutive_timeouts > self.max_consecutive_timeouts:
-                self.circuit_open = True
-                self.circuit_reason = f"CONSECUTIVE_TIMEOUTS:{self.consecutive_timeouts}"
+                self._open_circuit(f"CONSECUTIVE_TIMEOUTS:{self.consecutive_timeouts}")
             fb = fsm_smart_rules(snap, goal, recipes, b)
             return PlanResult(
                 status="TIMEOUT_NO_SOLUTION",
@@ -548,14 +738,22 @@ class ResidentMILPDaemon:
                 if is_stale and eff_allow_tent:
                     c[vi] = 0.01
 
+        dip_resources: Set[str] = set()
+        for rec in active_recipes:
+            if rec.allow_reserve_dip:
+                for rk, qty in rec.inputs:
+                    if qty > 0:
+                        dip_resources.add(rk)
+
         for ki, rk in enumerate(res_keys):
             init_val = float(res_dict.get(rk, 0))
             vi0 = inv_var(ki, 0)
             lb[vi0] = init_val
             ub[vi0] = init_val
+            rsv_lb = 0.0 if (rk == "batches" or rk in dip_resources) else float(rsv_dict.get(rk, 0))
             for t in range(1, H + 1):
                 vi = inv_var(ki, t)
-                lb[vi] = float(rsv_dict.get(rk, 0)) if rk != "batches" else 0.0
+                lb[vi] = rsv_lb
                 if rk == "energy":
                     ub[vi] = float(max(snap.battery_cap, int(init_val)))
             if rk == "batches":
@@ -583,7 +781,7 @@ class ResidentMILPDaemon:
                     vi = act_var(ai, t)
                     lb[vi] = 0.0
                     ub[vi] = 1.0
-            if aid in ("main_shop", "main_shop_2", "assembler", "aux_unit"):
+            if aid in ("main_shop", "main_shop_2", "assembler", "aux_unit") or aid.startswith(("bay_", "line_")):
                 c[act_var(ai, H)] = -6.0
 
         if goal.target_batches > 0:
@@ -608,21 +806,44 @@ class ResidentMILPDaemon:
             row_lb.append(float(r_lo))
             row_ub.append(float(r_hi))
 
-        # 1. Pre-completion reserve floor at start of tick t
+        # 1. Per-recipe pre-completion reserve floor at start of tick t (M5 fix):
+        #    Split I[k, t] - sum_{r: !dip} in[r, k] * u[r, t] >= rsv[k] (or >= rsv[k] * u[r, t] if dip may lower I[k, t])
+        #    AND       I[k, t] - sum_{all r} in[r, k] * u[r, t] >= 0
         for t in range(H):
             for ki, rk in enumerate(res_keys):
-                in_terms: List[Tuple[int, float]] = [(inv_var(ki, t), 1.0)]
-                has_input = False
-                min_floor = float(rsv_dict.get(rk, 0))
+                rsv_val = float(rsv_dict.get(rk, 0))
+                init_val = float(res_dict.get(rk, 0))
+                non_dip_items: List[Tuple[int, float]] = []
+                all_items: List[Tuple[int, float]] = []
+                has_dip = False
                 for ri, rec in enumerate(active_recipes):
-                    qty = dict(rec.inputs).get(rk, 0)
+                    qty = dict(rec.inputs).get(rk, 0) * eff_scale
                     if qty > 0:
-                        in_terms.append((u_var(ri, t), -float(qty)))
-                        has_input = True
+                        all_items.append((u_var(ri, t), -float(qty)))
                         if rec.allow_reserve_dip:
-                            min_floor = 0.0
-                if has_input:
-                    add_row(in_terms, min_floor, np.inf)
+                            has_dip = True
+                        else:
+                            non_dip_items.append((u_var(ri, t), -float(qty)))
+                if non_dip_items:
+                    if rk not in dip_resources:
+                        if t == 0 and init_val < rsv_val:
+                            for u_col, _ in non_dip_items:
+                                ub[u_col] = 0.0
+                        else:
+                            add_row([(inv_var(ki, t), 1.0)] + non_dip_items, rsv_val, np.inf)
+                    else:
+                        # A dip recipe can lower I[k, t] below rsv_val; enforce reserve per non-dip recipe without big-M
+                        if rsv_val > 0.0:
+                            for u_col, _ in non_dip_items:
+                                row_terms = [(inv_var(ki, t), 1.0)]
+                                for c_col, c_val in non_dip_items:
+                                    eff_coeff = c_val - rsv_val if c_col == u_col else c_val
+                                    row_terms.append((c_col, eff_coeff))
+                                add_row(row_terms, 0.0, np.inf)
+                        else:
+                            add_row([(inv_var(ki, t), 1.0)] + non_dip_items, 0.0, np.inf)
+                if has_dip or non_dip_items:
+                    add_row([(inv_var(ki, t), 1.0)] + all_items, 0.0, np.inf)
 
         # 2. Inventory conservation (with inline solar generation for energy):
         #    Non-energy: I[k, t+1] = I[k, t] - inputs_t + outputs_finishing_at_t+1 + in_flight_out[k, t+1]
@@ -634,21 +855,26 @@ class ResidentMILPDaemon:
                     (inv_var(ki, t), -1.0),
                 ]
                 for ri, rec in enumerate(active_recipes):
-                    in_qty = dict(rec.inputs).get(rk, 0)
+                    in_qty = dict(rec.inputs).get(rk, 0) * eff_scale
                     if in_qty > 0:
                         terms.append((u_var(ri, t), float(in_qty)))
-                    out_qty = dict(rec.outputs).get(rk, 0)
+                    out_qty = dict(rec.outputs).get(rk, 0) * eff_scale
                     tau = t + 1 - rec.duration
                     if out_qty > 0 and tau >= 0:
                         terms.append((u_var(ri, tau), -float(out_qty)))
-                rhs = in_flight_out.get((ki, t + 1), 0.0)
+                rhs = in_flight_out.get((ki, t + 1), 0.0) * eff_scale
                 if rk == "energy":
                     for ri, rec in enumerate(active_recipes):
                         if rec.solar_delta:
                             max_tau = t - rec.duration
                             for tau in range(0, max_tau + 1):
-                                terms.append((u_var(ri, tau), -float(rec.solar_delta)))
-                    rhs += float(snap.solar_gen) + in_flight_solar.get(t, 0.0)
+                                terms.append((u_var(ri, tau), -float(rec.solar_delta * eff_scale)))
+                    tick_solar = (
+                        float(solar_schedule[t]) * eff_scale
+                        if solar_schedule is not None and t < len(solar_schedule)
+                        else float(snap.solar_gen)
+                    )
+                    rhs += tick_solar + in_flight_solar.get(t, 0.0) * eff_scale
                     add_row(terms, -np.inf, rhs)
                 else:
                     add_row(terms, rhs, rhs)
@@ -717,7 +943,7 @@ class ResidentMILPDaemon:
         if goal.target_batches > 0:
             add_row(
                 [(inv_var(batches_ki, H), 1.0), (s_def_var, 1.0)],
-                float(goal.target_batches),
+                float(scaled_target_batches),
                 np.inf,
             )
 
@@ -742,6 +968,33 @@ class ResidentMILPDaemon:
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
         self.solve_count += 1
+
+        if is_half_open_probe:
+            if sol_status == "TIMEOUT" or sol_x is None or total_ms > self.cb_ratio_threshold * float(self.tick_ms):
+                self._open_circuit(f"HALF_OPEN_PROBE_FAILED:{total_ms:.2f}ms")
+                fb = fsm_smart_rules(snap, goal, recipes, b)
+                return PlanResult(
+                    status="TIMEOUT_NO_SOLUTION" if (sol_status == "TIMEOUT" or sol_x is None) else fb.status,
+                    first_action=fb.first_action,
+                    proposed_plan=fb.proposed_plan,
+                    horizon_used=fb.horizon_used,
+                    state_rev_used=snap.state_rev,
+                    model_rev_used=snap.model_rev,
+                    estimated_cost=fb.estimated_cost,
+                    abstention_reason="HALF_OPEN_PROBE_FAILED",
+                    diagnostics={
+                        **diag,
+                        "solve_ms": total_ms,
+                        "fallback": "fsm_smart_rules",
+                        "circuit_breaker_tripped": True,
+                        "circuit_state": self.circuit_state,
+                        "circuit_half_open_probe": "failed",
+                        "circuit_reason": self.circuit_reason,
+                    },
+                )
+            self.reset_circuit_breaker()
+            diag["circuit_half_open_probe"] = "recovered"
+
         self.record_latency(total_ms)
 
         diag["solver_backend"] = self._active_backend
@@ -752,8 +1005,7 @@ class ResidentMILPDaemon:
         if sol_status == "TIMEOUT" or sol_x is None:
             self.consecutive_timeouts += 1
             if self.consecutive_timeouts > self.max_consecutive_timeouts:
-                self.circuit_open = True
-                self.circuit_reason = f"CONSECUTIVE_TIMEOUTS:{self.consecutive_timeouts}"
+                self._open_circuit(f"CONSECUTIVE_TIMEOUTS:{self.consecutive_timeouts}")
             fb = fsm_smart_rules(snap, goal, recipes, b)
             return PlanResult(
                 status="TIMEOUT_NO_SOLUTION",
@@ -797,6 +1049,7 @@ class ResidentMILPDaemon:
                 for ri in range(n_r)
                 if sol_x[u_var(ri, t)] > 0.5
             ]
+            tick_acts.sort(key=lambda a: (1 if recipes[a].allow_reserve_dip else 0, a))
             parallel_by_tick.append(tick_acts)
             if not tick_acts:
                 plan_seq.append("NOOP")
@@ -845,7 +1098,7 @@ class ResidentMILPDaemon:
         first_goal_tick = snap.tick + H
         if goal.target_batches > 0:
             for t in range(1, H + 1):
-                if int(round(float(sol_x[inv_var(batches_ki, t)]))) >= goal.target_batches:
+                if int(round(float(sol_x[inv_var(batches_ki, t)]))) >= scaled_target_batches:
                     first_goal_tick = snap.tick + t
                     break
         tie_end = int(
@@ -887,7 +1140,7 @@ class ResidentMILPDaemon:
                 )
 
         # Check if goal is actually reachable inside horizon
-        goal_ok = goal.target_batches <= 0 or term_batches >= goal.target_batches
+        goal_ok = goal.target_batches <= 0 or term_batches >= scaled_target_batches
         if not goal_ok:
             # Goal cannot be met within horizon_deadline (e.g. F5)
             # Still return palliative verified action if one exists (e.g. PRODUCE_AUX), unless all NOOP
@@ -986,8 +1239,6 @@ class ResidentMILPDaemon:
             solar_output = max(1, int(obs.raw_state["solar_output"]))
         elif solar_output_override is not None:
             solar_output = max(1, int(solar_output_override))
-        elif energy_cap < 20:
-            solar_output = max(2, int(round(4.0 * energy_cap / 20.0)))
         else:
             solar_output = 4
 
@@ -1310,7 +1561,7 @@ class RHCMILPPolicy:
         eff_time = (
             self._explicit_time_limit_ms
             if self._explicit_time_limit_ms is not None
-            else min(200.0, max(50.0, 0.25 * float(tick_ms)))
+            else min(200.0, 0.35 * float(tick_ms))
         )
         self.time_limit_ms: float = eff_time
         self.max_deterministic_work = max(1, int(max_deterministic_work))
@@ -1344,6 +1595,11 @@ class RHCMILPPolicy:
         self._prev_solar_arrays: int = 1
         self._prev_action_e_cost: int = 0
         self._inferred_solar_output: Optional[int] = None
+        self._solar_ewma: Optional[float] = None
+        self._yield_ewma: Optional[float] = None
+        self._fault_ewma: float = 0.0
+        self._prev_ore: Optional[int] = None
+        self._prev_action_name: Optional[str] = None
 
     def _get_yaml_recipes(self, dom: str) -> Dict[str, Recipe]:
         if self._all_yaml_recipes is None:
@@ -1371,6 +1627,12 @@ class RHCMILPPolicy:
         self._prev_solar_arrays = 1
         self._prev_action_e_cost = 0
         self._inferred_solar_output = None
+        self._solar_ewma = None
+        self._yield_ewma = None
+        self._fault_ewma = 0.0
+        self._prev_ore = None
+        self._prev_action_name = None
+        self.daemon.reset_circuit_breaker()
         self._fsm_fallback.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
         if not self.daemon.is_warmed_up:
             self.daemon.warmup()
@@ -1378,20 +1640,118 @@ class RHCMILPPolicy:
     def _effective_time_limit_ms(self) -> float:
         if self._explicit_time_limit_ms is not None:
             return self._explicit_time_limit_ms
-        return min(200.0, max(50.0, 0.25 * float(self.tick_ms)))
+        return min(200.0, 0.35 * float(self.tick_ms))
 
-    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+    def estimate_solar_ewma(
+        self,
+        prev_energy: float,
+        action_energy_cost: float,
+        cur_energy: float,
+        solar_arrays: int,
+        battery_cap: float,
+        alpha: float = 0.5,
+    ) -> Optional[float]:
+        """Saturation-resistant EWMA solar estimator (ignores battery-saturated ticks)."""
+        sa = max(1, int(solar_arrays))
+        e_after = max(0.0, float(prev_energy) - float(action_energy_cost))
+        solar_est = (self._solar_ewma if self._solar_ewma is not None else 4.0) * sa
+        # Ignore ticks where battery clipped at battery_cap or E_prev + solar_est >= battery_cap & clipped
+        if float(cur_energy) >= float(battery_cap):
+            return self._solar_ewma
+        if e_after + solar_est >= float(battery_cap) and float(cur_energy) >= float(battery_cap) - 1e-6:
+            return self._solar_ewma
+        gain = float(cur_energy) - e_after
+        if gain < 0.0:
+            return self._solar_ewma
+        obs_per_array = max(1.0, gain / sa)
+        if self._solar_ewma is None:
+            self._solar_ewma = obs_per_array
+        else:
+            self._solar_ewma = alpha * obs_per_array + (1.0 - alpha) * self._solar_ewma
+        return self._solar_ewma
+
+    def _update_estimators(self, obs: ObservationEnvelope) -> Tuple[int, int, int]:
+        cur_e = math.floor(float(obs.resources.get("energy_kj", 0.0)) / ENERGY_KWH_TO_KJ)
+        e_cap = int(
+            obs.raw_state.get(
+                "energy_cap",
+                math.floor(float(obs.resources.get("energy_cap_kj", 72000.0)) / ENERGY_KWH_TO_KJ),
+            )
+        )
+        cur_sa = max(1, math.floor(float(obs.resources.get("solar_arrays", obs.raw_state.get("solar_arrays", 1)))))
+        if "solar_output" in obs.raw_state:
+            s_val = max(1, int(obs.raw_state["solar_output"]))
+            self._solar_ewma = float(s_val) if self._solar_ewma is None else (0.5 * s_val + 0.5 * self._solar_ewma)
+            self._inferred_solar_output = s_val
+        elif self._prev_obs_tick is not None and obs.world_tick == self._prev_obs_tick + 1 and self._prev_energy is not None:
+            ewma = self.estimate_solar_ewma(
+                prev_energy=self._prev_energy,
+                action_energy_cost=self._prev_action_e_cost,
+                cur_energy=cur_e,
+                solar_arrays=self._prev_solar_arrays,
+                battery_cap=e_cap,
+            )
+            if ewma is not None:
+                self._inferred_solar_output = max(1, int(round(ewma)))
+
+        # Yield EWMA (ore extraction observations)
+        cur_ore = math.floor(float(obs.resources.get("ore", obs.raw_state.get("ore", 0))))
+        if self._prev_action_name in ("mine_ore", "EXTRACT_ORE") and self._prev_ore is not None:
+            ore_gain = max(0.0, float(cur_ore - self._prev_ore))
+            if ore_gain > 0.0:
+                self._yield_ewma = ore_gain if self._yield_ewma is None else (0.5 * ore_gain + 0.5 * self._yield_ewma)
+
+        # Fault EWMA
+        fault_cnt = sum(
+            1
+            for st in obs.assets.values()
+            if normalize_asset_status(st.availability) == "DAMAGED"
+        )
+        fault_rate = float(fault_cnt) / max(1, len(obs.assets))
+        self._fault_ewma = 0.3 * fault_rate + 0.7 * self._fault_ewma
+        return cur_e, e_cap, cur_sa
+
+    def _resolve_industry_recipes(self, obs: ObservationEnvelope) -> Optional[Dict[str, Recipe]]:
+        if self.recipes is not None and self.domain == "industry":
+            return self.recipes
+        if self._scenario_meta.get("recipes") is not None:
+            return dict(self._scenario_meta["recipes"])
+        if obs.scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS") or any(
+            k.startswith("line_") or k.startswith("bay_") for k in obs.assets
+        ):
+            from swarm_eval.fixtures import get_scenario_recipes
+
+            return get_scenario_recipes(obs.scenario_id, obs)
+        if "main_shop" in obs.assets or "extractor" in obs.assets or "aux_unit" in obs.assets:
+            return self._get_yaml_recipes("industry")
+        return None
+
+    def act_batch(
+        self,
+        obs: ObservationEnvelope,
+        max_actions: Optional[int] = None,
+    ) -> List[ActionProposal]:
+        if max_actions is not None and int(max_actions) <= 0:
+            return []
         t0 = time.perf_counter()
-        prop: Optional[ActionProposal] = None
+        props: List[ActionProposal] = []
         plan_res: Optional[PlanResult] = None
         eff_time_ms = self._effective_time_limit_ms()
         self.time_limit_ms = eff_time_ms
+        self.daemon.tick_ms = max(1, int(self.tick_ms))
 
-        if self.recipes is not None and self.domain == "industry":
+        rec_map = self._resolve_industry_recipes(obs)
+        if rec_map is not None:
+            cur_e, e_cap, cur_sa = self._update_estimators(obs)
             max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 20)))
-            snap = envelope_to_snapshot(obs, self.tick_ms, "industry", self.recipes, max_ticks)
+            snap = envelope_to_snapshot(obs, self.tick_ms, "industry", rec_map, max_ticks)
+            if self._inferred_solar_output is not None and "solar_output" not in obs.raw_state and "solar_gen" not in obs.raw_state:
+                snap = Snapshot(
+                    **{**snap.__dict__, "solar_gen": int(self._inferred_solar_output * cur_sa)}
+                )
+            default_target = 1000 if obs.scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS") else 6
             goal = Goal(
-                target_batches=int(obs.raw_state.get("target_batches", 6)),
+                target_batches=int(obs.raw_state.get("target_batches", default_target)),
                 deadline_tick=max_ticks,
             )
             budget = Budget(
@@ -1399,40 +1759,40 @@ class RHCMILPPolicy:
                 horizon_cap=self.horizon_cap,
                 max_stale_ticks=self.max_stale_ticks,
                 allow_tentative=self.allow_tentative,
+                max_deterministic_work=self.max_deterministic_work,
             )
-            plan_res = self.daemon.solve(snap, goal, self.recipes, budget=budget)
-            prop = plan_result_to_proposal(
+            solar_sched = obs.raw_state.get("solar_schedule")
+            plan_res = self.daemon.solve(
+                snap,
+                goal,
+                rec_map,
+                budget=budget,
+                max_actions_per_tick=max_actions,
+                solar_schedule=solar_sched,
+            )
+            props = plan_result_to_proposals(
                 plan_res,
                 obs,
-                self.recipes,
+                rec_map,
                 origin=obs.unit_id,
                 default_asset_id=next(iter(obs.assets.keys()), "main_shop"),
                 tick_ms=self.tick_ms,
                 ttl_ms=self.ttl_ms,
+                max_actions=max_actions,
+            )
+            self._prev_obs_tick = int(obs.world_tick)
+            self._prev_energy = cur_e
+            self._prev_solar_arrays = cur_sa
+            self._prev_ore = math.floor(float(obs.resources.get("ore", obs.raw_state.get("ore", 0))))
+            self._prev_action_name = props[0].action_type if props else None
+            self._prev_action_e_cost = sum(
+                int(round(p.resource_req.get("energy_kj", 0.0) / ENERGY_KWH_TO_KJ))
+                for p in props
             )
         elif obs.scenario_id in ("ScenarioC", "S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN") or "fab-1" in obs.assets:
-            cur_e = math.floor(float(obs.resources.get("energy_kj", 0.0)) / ENERGY_KWH_TO_KJ)
-            e_cap = int(
-                obs.raw_state.get(
-                    "energy_cap",
-                    math.floor(float(obs.resources.get("energy_cap_kj", 72000.0)) / ENERGY_KWH_TO_KJ),
-                )
-            )
-            cur_sa = max(1, math.floor(float(obs.resources.get("solar_arrays", obs.raw_state.get("solar_arrays", 1)))))
-            if "solar_output" in obs.raw_state:
-                self._inferred_solar_output = max(1, int(obs.raw_state["solar_output"]))
-            elif self._prev_obs_tick is not None and obs.world_tick == self._prev_obs_tick + 1 and self._prev_energy is not None:
-                if cur_e < e_cap:
-                    gain = cur_e - (self._prev_energy - self._prev_action_e_cost)
-                    if gain >= 1:
-                        self._inferred_solar_output = max(1, int(round(gain / max(1, self._prev_solar_arrays))))
-            if "solar_output" not in obs.raw_state and e_cap < 20:
-                scaled_s = max(2, int(round(4.0 * e_cap / 20.0)))
-                self._inferred_solar_output = (
-                    scaled_s if self._inferred_solar_output is None else min(self._inferred_solar_output, scaled_s)
-                )
-
+            cur_e, e_cap, cur_sa = self._update_estimators(obs)
             mode_flag = self.daemon._effective_planner_mode()
+            prop: Optional[ActionProposal] = None
             if mode_flag == "fsm_only" or self.daemon.circuit_open:
                 prop = self._fsm_fallback.act(obs)
             else:
@@ -1465,40 +1825,17 @@ class RHCMILPPolicy:
                         expected_post=exp_post,
                         evidence=diag,
                     )
-                else:
-                    prop = None
-
+            if prop is not None:
+                props = [prop]
             self._prev_obs_tick = int(obs.world_tick)
             self._prev_energy = cur_e
             self._prev_solar_arrays = cur_sa
+            self._prev_ore = math.floor(float(obs.resources.get("ore", obs.raw_state.get("ore", 0))))
+            self._prev_action_name = prop.action_type if prop is not None else None
             self._prev_action_e_cost = (
                 int(round(prop.resource_req.get("energy_kj", 0.0) / ENERGY_KWH_TO_KJ))
                 if prop is not None
                 else 0
-            )
-        elif "main_shop" in obs.assets or "extractor" in obs.assets or "aux_unit" in obs.assets:
-            rec_map = self._get_yaml_recipes("industry")
-            max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 20)))
-            snap = envelope_to_snapshot(obs, self.tick_ms, "industry", rec_map, max_ticks)
-            goal = Goal(
-                target_batches=int(obs.raw_state.get("target_batches", 6)),
-                deadline_tick=max_ticks,
-            )
-            budget = Budget(
-                time_budget_ms=eff_time_ms,
-                horizon_cap=self.horizon_cap,
-                max_stale_ticks=self.max_stale_ticks,
-                allow_tentative=self.allow_tentative,
-            )
-            plan_res = self.daemon.solve(snap, goal, rec_map, budget=budget)
-            prop = plan_result_to_proposal(
-                plan_res,
-                obs,
-                rec_map,
-                origin=obs.unit_id,
-                default_asset_id=next(iter(obs.assets.keys()), "main_shop"),
-                tick_ms=self.tick_ms,
-                ttl_ms=self.ttl_ms,
             )
         else:
             from .planner_mission_astar import RHCAStarPolicy
@@ -1510,12 +1847,16 @@ class RHCMILPPolicy:
                 max_stale_ticks=self.max_stale_ticks,
                 ttl_ms=self.ttl_ms,
             )
-            prop = astar_pol.act(obs)
+            props = astar_pol.act_batch(obs, max_actions=max_actions)
 
         self._last_plan = plan_res
         self._decisions += 1
         self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
-        return prop
+        return props
+
+    def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+        batch = self.act_batch(obs, max_actions=1)
+        return batch[0] if batch else None
 
     def on_receipt(self, receipt: Dict[str, Any]) -> None:
         self._last_receipt = dict(receipt)
@@ -1538,10 +1879,11 @@ class RHCMILPPolicy:
             "last_receipt": self._last_receipt,
             "warm_p95_ms": self.daemon.warm_p95_ms(),
             "circuit_open": self.daemon.circuit_open,
+            "circuit_state": self.daemon.circuit_state,
             "circuit_reason": self.daemon.circuit_reason,
             "solver_backend": self.daemon.active_backend,
             "last_plan_status": self._last_plan.status if self._last_plan else None,
+            "solar_ewma": self._solar_ewma,
+            "yield_ewma": self._yield_ewma,
+            "fault_ewma": self._fault_ewma,
         }
-
-
-assert isinstance(RHCMILPPolicy(), PolicyProtocol)
