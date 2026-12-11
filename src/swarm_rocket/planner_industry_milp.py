@@ -942,8 +942,9 @@ class ResidentMILPDaemon:
         max_stale_ticks: int = 0,
         time_budget_ms: Optional[float] = None,
         allow_tentative: bool = False,
-        horizon_cap: int = 8,
+        horizon_cap: int = 6,
         solar_output_override: Optional[int] = None,
+        max_nodes: int = 2000,
     ) -> Optional[Tuple[str, str, Dict[str, float], Dict[str, Any], int, Dict[str, Any]]]:
         """Solve ScenarioC / S3_IND_MAINT / S5_HIDDEN_BREAKDOWN sustained-streak RTN MILP via HiGHS/SciPy.
 
@@ -1205,7 +1206,7 @@ class ResidentMILPDaemon:
             row_lb=np.asarray(row_lb, dtype=np.float64),
             row_ub=np.asarray(row_ub, dtype=np.float64),
             time_limit_s=rem_time_s,
-            max_nodes=20000,
+            max_nodes=max_nodes,
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
         self.solve_count += 1
@@ -1292,6 +1293,7 @@ class RHCMILPPolicy:
         ttl_ms: int = 2000,
         horizon_cap: int = 6,
         time_limit_ms: float = 50.0,
+        max_deterministic_work: int = 2000,
         allow_tentative: bool = False,
         daemon: Optional[ResidentMILPDaemon] = None,
     ) -> None:
@@ -1303,6 +1305,7 @@ class RHCMILPPolicy:
         self.ttl_ms = ttl_ms
         self.horizon_cap = horizon_cap
         self.time_limit_ms = time_limit_ms
+        self.max_deterministic_work = max(1, int(max_deterministic_work))
         self.allow_tentative = allow_tentative
         self.daemon = daemon or ResidentMILPDaemon(
             time_limit_ms=time_limit_ms,
@@ -1423,7 +1426,9 @@ class RHCMILPPolicy:
                     max_stale_ticks=self.max_stale_ticks,
                     time_budget_ms=self.time_limit_ms,
                     allow_tentative=self.allow_tentative,
+                    horizon_cap=self.horizon_cap,
                     solar_output_override=self._inferred_solar_output,
+                    max_nodes=self.max_deterministic_work,
                 )
                 if res_c is not None:
                     act_name, asset_id, req, exp_post, prio, diag = res_c

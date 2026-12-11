@@ -1226,3 +1226,38 @@ def test_rhc_milp_policy_s3_and_s5_hidden_breakdown_beats_v1() -> None:
         pr = p_det.act(obs_det)
         actions_5x.append(pr.action_type if pr else None)
     assert all(a == actions_5x[0] for a in actions_5x)
+
+
+def test_rhc_milp_policy_s5_seed_34020_5x_determinism() -> None:
+    """5 consecutive full episodes of RHCMILPPolicy(time_limit_ms=50.0) on S5 seed=34020 are bit-identical."""
+    from swarm_eval.fixtures import create_scenario_world
+    from swarm_eval.runner import compute_final_milestone
+
+    trajectories = []
+    milestones = []
+    for _ in range(5):
+        pol = RHCMILPPolicy(variant_id="V2_RHC_MILP", tick_ms=1000)
+        assert pol.time_limit_ms == pytest.approx(50.0)
+        assert pol.horizon_cap == 6
+        w = create_scenario_world("S5_HIDDEN_BREAKDOWN", "m-34020", 34020)
+        ad = SwarmAdapter(LocalSimTransport(w), tick_ms=1000, max_obs_age_ms=2000)
+        pol.reset({"scenario_id": "S5_HIDDEN_BREAKDOWN"}, seed=34020)
+        actions: List[Optional[str]] = []
+        while not w.state["done"]:
+            obs = ad.observe("coordinator", current_world_ms=w.clock.world_ts_ms)
+            prop = pol.act(obs)
+            actions.append(prop.action_type if prop is not None else None)
+            if prop is not None:
+                cmd, rej = ad.validate(obs, prop, current_world_ms=w.clock.world_ts_ms)
+                assert rej is None and cmd is not None
+                rec = ad.submit(cmd)
+                pol.on_receipt(rec.to_dict())
+            w.step_tick()
+        assert w.state["success"] is True
+        m_end = compute_final_milestone("S5_HIDDEN_BREAKDOWN", w)
+        assert m_end == 4
+        trajectories.append(tuple(actions))
+        milestones.append(m_end)
+
+    assert len(set(trajectories)) == 1
+    assert milestones == [4, 4, 4, 4, 4]
