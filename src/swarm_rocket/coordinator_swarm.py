@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from .contracts import (
@@ -178,17 +178,18 @@ class SequentialSwarmCoordinator(SingleWriterCoordinator):
         ready: List[ActionCommand] = []
         receipts: List[Dict[str, Any]] = []
         if not supports_idem:
-            # Fix B7: In Nivel 0/1, refresh pre_snap and write_intent right before each sequential dispatch
-            # so sibling commands never share a stale pre_snap or sit in INTENT_WRITTEN during mid-batch reconciliation.
+            # Fix B7: In Nivel 0/1, refresh pre_snap, update expected_rev, and write_intent right before each sequential dispatch
+            # so sibling commands never share a stale pre_snap, hit REJECTED_STALE in Level 1, or sit in INTENT_WRITTEN during mid-batch reconciliation.
             async with self._nivel0_lock:
                 for cmd in approved:
                     cur_pre_snap = _extract_snapshot(await self.env.snapshot())
-                    ok, reason = self.ledger.write_intent(cmd, cur_pre_snap)
+                    cmd_seq = replace(cmd, expected_rev=cur_pre_snap["state_rev"])
+                    ok, reason = self.ledger.write_intent(cmd_seq, cur_pre_snap)
                     if not ok:
-                        rejected.append((cmd.action_id, reason))
+                        rejected.append((cmd_seq.action_id, reason))
                         continue
-                    ready.append(cmd)
-                    receipts.append(await self._commit_one(match_id, cmd))
+                    ready.append(cmd_seq)
+                    receipts.append(await self._commit_one(match_id, cmd_seq))
         else:
             pre_raw = await self.env.snapshot() if auth_rev > live["state_rev"] else live_raw
             pre_snap = _extract_snapshot(pre_raw)

@@ -12,10 +12,11 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import Bounds, LinearConstraint, milp as scipy_milp
 
-from .contracts import ActionProposal, ObservationEnvelope
+from .contracts import ActionProposal, ENERGY_KWH_TO_KJ, ObservationEnvelope, normalize_asset_status
 from .fsm_rules import (
     FSMRulesPolicy,
     PolicyProtocol,
+    _scenario_c_recipes,
     fsm_smart_rules,
 )
 from .verify_action import (
@@ -208,6 +209,7 @@ class ResidentMILPDaemon:
         row_lb: np.ndarray,
         row_ub: np.ndarray,
         time_limit_s: float,
+        max_nodes: int = 20000,
     ) -> Tuple[str, Optional[np.ndarray]]:
         if not self._warmed_up:
             self.warmup()
@@ -227,6 +229,7 @@ class ResidentMILPDaemon:
                 h.setOptionValue("random_seed", 0)
                 h.setOptionValue("output_flag", False)
                 h.setOptionValue("mip_rel_gap", 0.0)
+                h.setOptionValue("mip_max_nodes", max(1, int(max_nodes)))
                 h.setOptionValue("time_limit", max(0.0005, float(time_limit_s)))
 
                 lp = highspy.HighsLp()
@@ -735,6 +738,7 @@ class ResidentMILPDaemon:
             row_lb=np.asarray(row_lb, dtype=np.float64),
             row_ub=np.asarray(row_ub, dtype=np.float64),
             time_limit_s=rem_time_s,
+            max_nodes=b.max_deterministic_work,
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
         self.solve_count += 1
@@ -932,6 +936,324 @@ class ResidentMILPDaemon:
             diagnostics=diag,
         )
 
+    def solve_scenario_c(
+        self,
+        obs: ObservationEnvelope,
+        max_stale_ticks: int = 0,
+        time_budget_ms: Optional[float] = None,
+        allow_tentative: bool = False,
+        horizon_cap: int = 8,
+        solar_output_override: Optional[int] = None,
+    ) -> Optional[Tuple[str, str, Dict[str, float], Dict[str, Any], int, Dict[str, Any]]]:
+        """Solve ScenarioC / S3_IND_MAINT / S5_HIDDEN_BREAKDOWN sustained-streak RTN MILP via HiGHS/SciPy.
+
+        Returns None for wait/NOOP or when done; otherwise returns
+        (action_type, asset_id, resource_req, expected_post, priority, diagnostics).
+        """
+        t0 = time.perf_counter()
+        if obs.raw_state.get("done", False):
+            return None
+
+        max_ticks = int(obs.raw_state.get("max_ticks", 25))
+        h_rem = max(0, max_ticks - int(obs.world_tick))
+        if h_rem <= 0:
+            return None
+
+        sustained_ticks = int(obs.raw_state.get("sustained_ticks", 0))
+        sustained_target = int(obs.raw_state.get("sustained_target", 5))
+        need_more = max(0, sustained_target - sustained_ticks)
+        if need_more == 0:
+            return None
+
+        # Non-fab damaged asset repair check first (e.g. miner-1 / refinery-1 / solar-1)
+        energy = math.floor(float(obs.resources.get("energy_kj", 0.0)) / ENERGY_KWH_TO_KJ)
+        energy_cap = max(
+            energy,
+            int(
+                obs.raw_state.get(
+                    "energy_cap",
+                    math.floor(float(obs.resources.get("energy_cap_kj", 72000.0)) / ENERGY_KWH_TO_KJ),
+                )
+            ),
+        )
+        energy_res = max(1, math.ceil(float(obs.reserves.get("energy_kj", ENERGY_KWH_TO_KJ)) / ENERGY_KWH_TO_KJ))
+        ore = math.floor(float(obs.resources.get("ore", obs.raw_state.get("ore", 0))))
+        refined = math.floor(float(obs.resources.get("refined", obs.raw_state.get("refined", 0))))
+        parts = math.floor(float(obs.resources.get("parts", obs.raw_state.get("parts", 0))))
+        solar_arrays = max(1, math.floor(float(obs.resources.get("solar_arrays", obs.raw_state.get("solar_arrays", 1)))))
+        if "solar_output" in obs.raw_state:
+            solar_output = max(1, int(obs.raw_state["solar_output"]))
+        elif solar_output_override is not None:
+            solar_output = max(1, int(solar_output_override))
+        elif energy_cap < 20:
+            solar_output = max(2, int(round(4.0 * energy_cap / 20.0)))
+        else:
+            solar_output = 4
+
+        for aux_aid in ("refinery-1", "miner-1", "solar-1"):
+            st_aux = obs.assets.get(aux_aid)
+            if st_aux is not None and normalize_asset_status(st_aux.availability) == "DAMAGED":
+                if parts >= 1 and energy - 2 >= energy_res:
+                    return (
+                        "repair_asset",
+                        aux_aid,
+                        {"energy_kj": 2.0 * ENERGY_KWH_TO_KJ, "parts": 1.0},
+                        {"availability": "IDLE", "fault_code": None},
+                        95,
+                        {"solver_backend": self._active_backend, "aux_repair": aux_aid},
+                    )
+
+        fab_st = obs.assets.get("fab-1")
+        fab_norm = normalize_asset_status(fab_st.availability) if fab_st is not None else "OFFLINE"
+        miner_st = obs.assets.get("miner-1")
+        miner_ok = miner_st is not None and normalize_asset_status(miner_st.availability) == "ACTIVE"
+        ref_st = obs.assets.get("refinery-1")
+        ref_ok = ref_st is not None and normalize_asset_status(ref_st.availability) == "ACTIVE"
+
+        rec_map = _scenario_c_recipes()
+        snap = envelope_to_snapshot(obs, self.tick_ms, "industry", rec_map, max_ticks)
+
+        # Action catalog: (name, asset, e_cost, ore_cost, ref_cost, part_cost, ore_out, ref_out, part_out, solar_out)
+        actions = (
+            ("mine_ore", "miner-1", 2, 0, 0, 0, 3, 0, 0, 0),
+            ("refine_ore", "refinery-1", 3, 2, 0, 0, 0, 2, 0, 0),
+            ("fabricate_part", "fab-1", 3, 0, 1, 0, 0, 0, 1, 0),
+            ("expand_solar", "fab-1", 4, 0, 0, 2, 0, 0, 0, 1),
+            ("repair_asset", "fab-1", 2, 0, 0, 1, 0, 0, 0, 0),
+        )
+        n_act = len(actions)
+        H = min(max(1, int(horizon_cap)), h_rem)
+
+        # Binary streak indicators:
+        # y_cont = 1 iff continuing current streak from t=0 completes need_more (if need_more <= H)
+        # y_full[s] = 1 iff a full sustained_target streak runs at s..s+sustained_target-1 (0 <= s <= H - sustained_target)
+        has_cont = sustained_ticks > 0 and need_more <= H
+        n_full = max(0, H - sustained_target + 1)
+
+        def u_var(ai: int, t: int) -> int:
+            return ai * H + t
+
+        # Continuous inventories t = 0..H: 0:energy, 1:ore, 2:refined, 3:parts, 4:solar_arrays, 5:fab_active
+        inv_off = n_act * H
+        def inv_var(ki: int, t: int) -> int:
+            return inv_off + ki * (H + 1) + t
+
+        y_cont_var = inv_off + 6 * (H + 1)
+        y_full_off = y_cont_var + (1 if has_cont else 0)
+        ref_cap_var = y_full_off + n_full
+        num_vars = ref_cap_var + 1
+
+        c = np.zeros(num_vars, dtype=np.float64)
+        integrality = np.zeros(num_vars, dtype=np.int32)
+        lb = np.zeros(num_vars, dtype=np.float64)
+        ub = np.full(num_vars, np.inf, dtype=np.float64)
+
+        # Verify action availability at t=0
+        t0_verified: Dict[str, bool] = {}
+        for act_name, *_ in actions:
+            vr = verify_action(snap, act_name, rec_map, max_stale_ticks=max_stale_ticks)
+            t0_verified[act_name] = bool(vr.ok or (allow_tentative and vr.feasibility_class == "TENTATIVE_UNVERIFIED"))
+
+        for ai, (act_name, *_) in enumerate(actions):
+            for t in range(H):
+                vi = u_var(ai, t)
+                integrality[vi] = 1
+                can_run = True
+                if t == 0 and not t0_verified[act_name]:
+                    can_run = False
+                if act_name == "mine_ore" and not miner_ok:
+                    can_run = False
+                if act_name == "refine_ore" and not ref_ok:
+                    can_run = False
+                if act_name in ("fabricate_part", "expand_solar") and fab_norm not in ("ACTIVE", "DAMAGED"):
+                    can_run = False
+                if act_name == "repair_asset" and fab_norm != "DAMAGED":
+                    can_run = False
+                ub[vi] = 1.0 if can_run else 0.0
+
+        init_invs = (float(energy), float(ore), float(refined), float(parts), float(solar_arrays), 1.0 if fab_norm == "ACTIVE" else 0.0)
+        for ki, init_v in enumerate(init_invs):
+            lb[inv_var(ki, 0)] = init_v
+            ub[inv_var(ki, 0)] = init_v
+            for t in range(1, H + 1):
+                vi = inv_var(ki, t)
+                if ki == 0:
+                    lb[vi] = float(energy_res)
+                    ub[vi] = float(energy_cap)
+                elif ki == 4:
+                    lb[vi] = float(solar_arrays)
+                elif ki == 5:
+                    lb[vi] = 0.0
+                    ub[vi] = 1.0
+
+        # Objective weights:
+        # 1. Completing target streak dominates everything (preferring earliest completion tick)
+        if has_cont:
+            integrality[y_cont_var] = 1
+            ub[y_cont_var] = 1.0
+            c[y_cont_var] = -100000.0 + 200.0 * float(need_more)
+
+        for s in range(n_full):
+            vi = y_full_off + s
+            integrality[vi] = 1
+            ub[vi] = 1.0
+            c[vi] = -100000.0 + 200.0 * float(s + sustained_target)
+
+        # 2. Preparation objective when streak completes beyond H (or tie-breaking)
+        ub[ref_cap_var] = float(sustained_target)
+        c[ref_cap_var] = -120.0
+        # Reward solar expansion strongly when solar_output * solar_arrays < 3
+        solar_weight = -400.0 if (solar_output * solar_arrays < 3) else -10.0
+        c[inv_var(4, H)] = solar_weight
+        c[inv_var(5, H)] = -300.0  # fab_active at H
+        c[inv_var(3, H)] = -50.0   # parts at H
+        c[inv_var(0, H)] = -15.0   # energy margin at H
+        c[inv_var(2, H)] = -5.0    # extra refined
+        c[inv_var(1, H)] = -2.0    # ore
+        # Slight preference for earlier fabrication when already part of a streak or surplus
+        for t in range(H):
+            c[u_var(2, t)] = -1.0
+
+        rows_idx: List[int] = []
+        cols_idx: List[int] = []
+        vals: List[float] = []
+        row_lb: List[float] = []
+        row_ub: List[float] = []
+
+        def add_row(terms: List[Tuple[int, float]], r_lo: float, r_hi: float) -> None:
+            r_id = len(row_lb)
+            for col, val in terms:
+                if val != 0.0:
+                    rows_idx.append(r_id)
+                    cols_idx.append(col)
+                    vals.append(float(val))
+            row_lb.append(float(r_lo))
+            row_ub.append(float(r_hi))
+
+        for t in range(H):
+            # 1 action per tick
+            add_row([(u_var(ai, t), 1.0) for ai in range(n_act)], -np.inf, 1.0)
+
+            # Pre-action energy reserve floor (>= energy_res)
+            e_terms = [(inv_var(0, t), 1.0)]
+            for ai, act in enumerate(actions):
+                e_terms.append((u_var(ai, t), -float(act[2])))
+            add_row(e_terms, float(energy_res), np.inf)
+
+            # Energy conservation: E[t+1] <= E[t] - sum_E + solar_output * solar_arrays[t]
+            ec_terms = [
+                (inv_var(0, t + 1), 1.0),
+                (inv_var(0, t), -1.0),
+                (inv_var(4, t), -float(solar_output)),
+            ]
+            for ai, act in enumerate(actions):
+                ec_terms.append((u_var(ai, t), float(act[2])))
+            add_row(ec_terms, -np.inf, 0.0)
+
+            # Ore, refined, parts, solar_arrays conservation
+            for ki, in_idx, out_idx in ((1, 3, 6), (2, 4, 7), (3, 5, 8), (4, -1, 9)):
+                k_terms = [(inv_var(ki, t + 1), 1.0), (inv_var(ki, t), -1.0)]
+                for ai, act in enumerate(actions):
+                    if in_idx >= 0 and act[in_idx]:
+                        k_terms.append((u_var(ai, t), float(act[in_idx])))
+                    if act[out_idx]:
+                        k_terms.append((u_var(ai, t), -float(act[out_idx])))
+                add_row(k_terms, 0.0, 0.0)
+
+            # Pre-action ore/refined/parts availability (>= 0)
+            add_row([(inv_var(1, t), 1.0), (u_var(1, t), -2.0)], 0.0, np.inf)
+            add_row([(inv_var(2, t), 1.0), (u_var(2, t), -1.0)], 0.0, np.inf)
+            add_row([(inv_var(3, t), 1.0), (u_var(3, t), -2.0), (u_var(4, t), -1.0)], 0.0, np.inf)
+
+            # Fab-1 active coupling
+            add_row([(inv_var(5, t + 1), 1.0), (inv_var(5, t), -1.0), (u_var(4, t), -1.0)], 0.0, 0.0)
+            add_row([(u_var(2, t), 1.0), (u_var(3, t), 1.0), (inv_var(5, t), -1.0)], -np.inf, 0.0)
+            add_row([(u_var(4, t), 1.0), (inv_var(5, t), 1.0)], -np.inf, 1.0)
+
+        # Streak completion constraints: u_fab[t] >= sum of streak indicators covering tick t
+        y_all: List[int] = ([y_cont_var] if has_cont else []) + [y_full_off + s for s in range(n_full)]
+        if y_all:
+            add_row([(yv, 1.0) for yv in y_all], -np.inf, 1.0)
+            for t in range(H):
+                cov: List[Tuple[int, float]] = [(u_var(2, t), 1.0)]
+                if has_cont and t < need_more:
+                    cov.append((y_cont_var, -1.0))
+                for s in range(n_full):
+                    if s <= t < s + sustained_target:
+                        cov.append((y_full_off + s, -1.0))
+                if len(cov) > 1:
+                    add_row(cov, 0.0, np.inf)
+
+        # ref_cap_var <= refined[H]
+        add_row([(ref_cap_var, 1.0), (inv_var(2, H), -1.0)], -np.inf, 0.0)
+
+        a_csc = sparse.coo_matrix(
+            (np.asarray(vals, dtype=np.float64), (np.asarray(rows_idx, dtype=np.int32), np.asarray(cols_idx, dtype=np.int32))),
+            shape=(len(row_lb), num_vars),
+        ).tocsc()
+
+        eff_budget_ms = float(time_budget_ms if time_budget_ms is not None else self.time_limit_ms)
+        build_ms = (time.perf_counter() - t0) * 1000.0
+        rem_time_s = max(0.001, (eff_budget_ms - build_ms - 2.0) / 1000.0)
+
+        sol_status, sol_x = self._solve_raw(
+            c=c,
+            integrality=integrality,
+            lb=lb,
+            ub=ub,
+            a_csc=a_csc,
+            row_lb=np.asarray(row_lb, dtype=np.float64),
+            row_ub=np.asarray(row_ub, dtype=np.float64),
+            time_limit_s=rem_time_s,
+            max_nodes=20000,
+        )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        self.solve_count += 1
+        self.record_latency(total_ms)
+
+        if sol_x is None or sol_status == "INFEASIBLE":
+            return None
+
+        chosen_idx: Optional[int] = None
+        for ai in range(n_act):
+            if sol_x[u_var(ai, 0)] > 0.5:
+                chosen_idx = ai
+                break
+
+        if chosen_idx is None:
+            return None
+
+        act_name, asset_id, e_c, _, ref_c, part_c, *_ = actions[chosen_idx]
+        vr0 = verify_action(snap, act_name, rec_map, max_stale_ticks=max_stale_ticks)
+        if not (vr0.ok or (allow_tentative and vr0.feasibility_class == "TENTATIVE_UNVERIFIED")):
+            return None
+
+        req: Dict[str, float] = {"energy_kj": float(e_c) * ENERGY_KWH_TO_KJ}
+        if act_name == "refine_ore":
+            req["ore"] = 2.0
+        elif act_name == "fabricate_part":
+            req["refined"] = float(ref_c)
+        elif act_name in ("expand_solar", "repair_asset"):
+            req["parts"] = float(part_c)
+
+        exp_post: Dict[str, Any] = {}
+        prio = 85
+        if act_name == "repair_asset":
+            exp_post = {"availability": "IDLE", "fault_code": None}
+            prio = 95
+        elif act_name == "expand_solar":
+            exp_post = {"solar_arrays": solar_arrays + 1}
+            prio = 88
+
+        diag = {
+            "solver_backend": self._active_backend,
+            "solve_ms": total_ms,
+            "warm_p95_ms": self.warm_p95_ms(),
+            "horizon_used": H,
+            "sol_status": sol_status,
+        }
+        return act_name, asset_id, req, exp_post, prio, diag
+
 
 _DEFAULT_DAEMON: Optional[ResidentMILPDaemon] = None
 
@@ -1006,6 +1328,11 @@ class RHCMILPPolicy:
         self._last_decision_ms: float = 0.0
         self._last_receipt: Optional[Dict[str, Any]] = None
         self._last_plan: Optional[PlanResult] = None
+        self._prev_obs_tick: Optional[int] = None
+        self._prev_energy: Optional[int] = None
+        self._prev_solar_arrays: int = 1
+        self._prev_action_e_cost: int = 0
+        self._inferred_solar_output: Optional[int] = None
 
     def _get_yaml_recipes(self, dom: str) -> Dict[str, Recipe]:
         if self._all_yaml_recipes is None:
@@ -1028,6 +1355,11 @@ class RHCMILPPolicy:
         self._last_decision_ms = 0.0
         self._last_receipt = None
         self._last_plan = None
+        self._prev_obs_tick = None
+        self._prev_energy = None
+        self._prev_solar_arrays = 1
+        self._prev_action_e_cost = 0
+        self._inferred_solar_output = None
         self._fsm_fallback.reset(scenario_meta=scenario_meta, seed=seed, cache_mode=cache_mode)
         if not self.daemon.is_warmed_up:
             self.daemon.warmup()
@@ -1060,8 +1392,70 @@ class RHCMILPPolicy:
                 tick_ms=self.tick_ms,
                 ttl_ms=self.ttl_ms,
             )
-        elif obs.scenario_id == "ScenarioC" or "fab-1" in obs.assets:
-            prop = self._fsm_fallback.act(obs)
+        elif obs.scenario_id in ("ScenarioC", "S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN") or "fab-1" in obs.assets:
+            cur_e = math.floor(float(obs.resources.get("energy_kj", 0.0)) / ENERGY_KWH_TO_KJ)
+            e_cap = int(
+                obs.raw_state.get(
+                    "energy_cap",
+                    math.floor(float(obs.resources.get("energy_cap_kj", 72000.0)) / ENERGY_KWH_TO_KJ),
+                )
+            )
+            cur_sa = max(1, math.floor(float(obs.resources.get("solar_arrays", obs.raw_state.get("solar_arrays", 1)))))
+            if "solar_output" in obs.raw_state:
+                self._inferred_solar_output = max(1, int(obs.raw_state["solar_output"]))
+            elif self._prev_obs_tick is not None and obs.world_tick == self._prev_obs_tick + 1 and self._prev_energy is not None:
+                if cur_e < e_cap:
+                    gain = cur_e - (self._prev_energy - self._prev_action_e_cost)
+                    if gain >= 1:
+                        self._inferred_solar_output = max(1, int(round(gain / max(1, self._prev_solar_arrays))))
+            if "solar_output" not in obs.raw_state and e_cap < 20:
+                scaled_s = max(2, int(round(4.0 * e_cap / 20.0)))
+                self._inferred_solar_output = (
+                    scaled_s if self._inferred_solar_output is None else min(self._inferred_solar_output, scaled_s)
+                )
+
+            mode_flag = self.daemon._effective_planner_mode()
+            if mode_flag == "fsm_only" or self.daemon.circuit_open:
+                prop = self._fsm_fallback.act(obs)
+            else:
+                res_c = self.daemon.solve_scenario_c(
+                    obs,
+                    max_stale_ticks=self.max_stale_ticks,
+                    time_budget_ms=self.time_limit_ms,
+                    allow_tentative=self.allow_tentative,
+                    solar_output_override=self._inferred_solar_output,
+                )
+                if res_c is not None:
+                    act_name, asset_id, req, exp_post, prio, diag = res_c
+                    expires = int(obs.world_tick) + max(
+                        1, int(math.ceil(self.ttl_ms / max(1, self.tick_ms)))
+                    )
+                    prop = ActionProposal(
+                        proposal_id=f"prop-{obs.match_id}-r{obs.state_rev}-{act_name}",
+                        origin=obs.unit_id,
+                        asset_id=asset_id,
+                        action_type=act_name,
+                        params={},
+                        resource_req=req,
+                        precondition={"state_rev": obs.state_rev, "phase": obs.phase},
+                        expected_rev=obs.state_rev,
+                        expires_at_tick=expires,
+                        ttl_ms=self.ttl_ms,
+                        priority=prio,
+                        expected_post=exp_post,
+                        evidence=diag,
+                    )
+                else:
+                    prop = None
+
+            self._prev_obs_tick = int(obs.world_tick)
+            self._prev_energy = cur_e
+            self._prev_solar_arrays = cur_sa
+            self._prev_action_e_cost = (
+                int(round(prop.resource_req.get("energy_kj", 0.0) / ENERGY_KWH_TO_KJ))
+                if prop is not None
+                else 0
+            )
         elif "main_shop" in obs.assets or "extractor" in obs.assets or "aux_unit" in obs.assets:
             rec_map = self._get_yaml_recipes("industry")
             max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 20)))

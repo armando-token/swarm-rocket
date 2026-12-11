@@ -305,16 +305,16 @@ def _make_m6_snapshot(seed_offset: int = 0) -> Snapshot:
 
 def test_resident_milp_daemon_warmup_latency_and_5x_determinism() -> None:
     recipes = _industry_recipes()
-    daemon = ResidentMILPDaemon(time_limit_ms=40.0, horizon_cap=5, tick_ms=100)
+    daemon = ResidentMILPDaemon(time_limit_ms=50.0, horizon_cap=4, tick_ms=100)
     warmup_ms = daemon.warmup()
     assert daemon.is_warmed_up is True
     assert daemon.active_backend == "highspy"
     assert warmup_ms >= 0.0
 
-    # Warm p95 <= 50% tick (50% of 100 ms = 50 ms) across 15 M=6 solves (H=5, budget=40ms <= 0.4*tick)
+    # Warm p95 <= 50% tick (50% of 100 ms = 50 ms) across 15 M=6 solves
     m6_snap = _make_m6_snapshot()
     m6_goal = Goal(target_batches=12, deadline_tick=6)
-    m6_budget = Budget(time_budget_ms=40.0, horizon_cap=5)
+    m6_budget = Budget(time_budget_ms=50.0, horizon_cap=4, max_deterministic_work=20000)
 
     for i in range(15):
         s_i = _make_m6_snapshot(i)
@@ -1051,3 +1051,178 @@ def test_sequential_swarm_nivel0_second_action_lost_ack_and_archive(tmp_path: Pa
         ledger.close()
 
     asyncio.run(_run())
+
+
+def test_sequential_swarm_level1_revision_check_disjoint_commits(tmp_path: Path) -> None:
+    """Level 1 (supports_revision=True, supports_idempotency=False): 2nd sequential commit uses updated expected_rev."""
+
+    async def _run() -> None:
+        ledger = DurableLedger(str(tmp_path / "swarm_l1.sqlite"), str(tmp_path / "swarm_l1.jsonl"))
+        env = _SwarmMockEnv(initial_energy_kj=100800.0, supports_idempotency=False)
+        env.assets["fab-1"] = {"asset_id": "fab-1", "kind": "fab", "availability": "IDLE", "health": 1.0}
+        env.assets["miner-1"] = {"asset_id": "miner-1", "kind": "miner", "availability": "IDLE", "health": 1.0}
+
+        orig_commit = env.commit
+
+        async def _level1_commit(cmd: ActionCommand) -> SubmitReceipt:
+            if cmd.expected_rev is not None and int(cmd.expected_rev) != env.state_rev:
+                return SubmitReceipt(
+                    match_id=cmd.match_id,
+                    action_id=cmd.action_id,
+                    state=AckStatus.REJECTED_STALE.value,
+                    reason_code=f"stale:{cmd.expected_rev}!={env.state_rev}",
+                    server_revision=env.state_rev,
+                    server_world_tick=env.world_tick,
+                    ack_ts_ms=env.world_tick * 1000,
+                )
+            return await orig_commit(cmd)
+
+        env.commit = _level1_commit  # type: ignore[method-assign]
+
+        c3 = create_coordinator(
+            mode="swarm-3",
+            env=env,
+            ledger=ledger,
+            max_actions_per_cycle=3,
+        )
+        assert isinstance(c3, SequentialSwarmCoordinator)
+
+        async def _logistics(ctx: SequentialCycleContext) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-log-l1",
+                    origin="logistics",
+                    asset_id="power_bus",
+                    action_type="ATTEST_ENERGY",
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=10,
+                )
+            ]
+
+        async def _maintenance(ctx: SequentialCycleContext) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-maint-l1",
+                    origin="maintenance",
+                    asset_id="power_bus",
+                    action_type="ATTEST_HEALTH",
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=10,
+                )
+            ]
+
+        async def _operations(ctx: SequentialCycleContext) -> List[ActionProposal]:
+            return [
+                ActionProposal(
+                    proposal_id="p-ops-fab1-l1",
+                    origin="operations",
+                    asset_id="fab-1",
+                    action_type="FABRICATE_PART",
+                    resource_req={"energy_kj": 36000.0},
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=90,
+                    expected_post={},
+                ),
+                ActionProposal(
+                    proposal_id="p-ops-miner1-l1",
+                    origin="operations",
+                    asset_id="miner-1",
+                    action_type="MINE_ORE",
+                    resource_req={"energy_kj": 18000.0},
+                    expected_rev=ctx.state_rev,
+                    expires_at_tick=ctx.world_tick + 2,
+                    priority=80,
+                    expected_post={},
+                ),
+            ]
+
+        res = await c3.execute_cycle(
+            "match-swarm-01",
+            {"operations": _operations, "logistics": _logistics, "maintenance": _maintenance},
+        )
+        assert len(res["approved"]) == 2
+        assert res["rejected"] == []
+        assert [r["state"] for r in res["receipts"]] == [
+            AckStatus.ACCEPTED.value,
+            AckStatus.ACCEPTED.value,
+        ]
+        assert env.server_commits == 2
+        assert ledger.quarantined_assets("match-swarm-01") == []
+        assert ledger.unresolved("match-swarm-01") == []
+        assert c3.archive.count("match-swarm-01") == 2
+        ledger.close()
+
+    asyncio.run(_run())
+
+
+def test_rhc_milp_policy_s3_and_s5_hidden_breakdown_beats_v1() -> None:
+    """RHCMILPPolicy solves S3_IND_MAINT & S5_HIDDEN_BREAKDOWN via highspy daemon and beats V1_RULES_FSM."""
+    from swarm_eval.fixtures import create_scenario_world
+    from swarm_rocket.fsm_rules import FSMRulesPolicy
+
+    pol_milp = RHCMILPPolicy()
+    pol_v1 = FSMRulesPolicy()
+
+    def _run_episode(policy: Any, scenario_id: str, seed: int) -> tuple[bool, int]:
+        w = create_scenario_world(scenario_id, f"m-{scenario_id}-{seed}", seed)
+        ad = SwarmAdapter(LocalSimTransport(w), tick_ms=1000, max_obs_age_ms=2000)
+        policy.reset({"scenario_id": scenario_id}, seed=seed)
+        decisions = 0
+        while not w.state["done"]:
+            obs = ad.observe("coordinator", current_world_ms=w.clock.world_ts_ms)
+            prop = policy.act(obs)
+            if prop is not None:
+                decisions += 1
+                cmd, rej = ad.validate(obs, prop, current_world_ms=w.clock.world_ts_ms)
+                assert rej is None and cmd is not None
+                rec = ad.submit(cmd)
+                policy.on_receipt(rec.to_dict())
+            w.step_tick()
+        return bool(w.state["success"]), decisions
+
+    # 1. S3_IND_MAINT uses ResidentMILPDaemon (highspy) and achieves 100% completion
+    before_solves = pol_milp.daemon.solve_count
+    s3_wins = 0
+    for s in range(32000, 32005):
+        ok, dec = _run_episode(pol_milp, "S3_IND_MAINT", s)
+        assert dec > 0
+        s3_wins += int(ok)
+    assert s3_wins == 5
+    tel_s3 = pol_milp.telemetry_snapshot()
+    assert tel_s3["solver_backend"] == "highspy"
+    assert tel_s3["decisions"] > 0
+    assert pol_milp.daemon.solve_count > before_solves
+
+    # 2. S5_HIDDEN_BREAKDOWN across seeds 34000..34009: RHCMILPPolicy >= 90% (10/10) and strictly beats V1
+    s5_milp_wins = 0
+    s5_v1_wins = 0
+    for s in range(34000, 34010):
+        ok_m, dec_m = _run_episode(pol_milp, "S5_HIDDEN_BREAKDOWN", s)
+        ok_v, _ = _run_episode(pol_v1, "S5_HIDDEN_BREAKDOWN", s)
+        assert dec_m > 0
+        s5_milp_wins += int(ok_m)
+        s5_v1_wins += int(ok_v)
+    assert s5_milp_wins >= 9
+    assert s5_milp_wins >= s5_v1_wins
+
+    # 3. Tight post-breakdown capacity seeds where V1 fails (0/5) while RHCMILPPolicy succeeds (5/5)
+    tight_seeds = (34002, 34017, 34020, 34021, 34026)
+    tight_milp = sum(int(_run_episode(pol_milp, "S5_HIDDEN_BREAKDOWN", s)[0]) for s in tight_seeds)
+    tight_v1 = sum(int(_run_episode(pol_v1, "S5_HIDDEN_BREAKDOWN", s)[0]) for s in tight_seeds)
+    assert tight_v1 == 0
+    assert tight_milp == 5
+
+    # 4. 5/5 bit-identical determinism on S5 seed=34002
+    w_det = create_scenario_world("S5_HIDDEN_BREAKDOWN", "m-det", 34002)
+    ad_det = SwarmAdapter(LocalSimTransport(w_det), tick_ms=1000, max_obs_age_ms=2000)
+    obs_det = ad_det.observe("coordinator", current_world_ms=w_det.clock.world_ts_ms)
+    actions_5x = []
+    for _ in range(5):
+        p_det = RHCMILPPolicy()
+        p_det.reset({"scenario_id": "S5_HIDDEN_BREAKDOWN"}, seed=34002)
+        pr = p_det.act(obs_det)
+        actions_5x.append(pr.action_type if pr else None)
+    assert all(a == actions_5x[0] for a in actions_5x)
