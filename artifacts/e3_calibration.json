@@ -1,0 +1,98 @@
+{
+  "advisor_enabled_env": "false",
+  "auroc": 1.0,
+  "brier_score": 0.0046,
+  "claude5_payload_validated": true,
+  "ece": 0.062,
+  "fixtures_passed": 12,
+  "fixtures_total": 12,
+  "fx04_permutations": {
+    "a_accuracy": 1.0,
+    "b_accuracy": 1.0,
+    "flip_rate": 0.0,
+    "n_permutations": 6,
+    "pair_consistency": 1.0
+  },
+  "live_api_calls": 0,
+  "offline_mode": true,
+  "per_fixture": {
+    "FX-01": {
+      "choice": "divert_power_to_charge",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-02": {
+      "choice": "run_fab_a",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-03": {
+      "choice": "dispatch_depot_north",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-04A": {
+      "choice": "reparar",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-04B": {
+      "choice": "redirigir_orden",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-05": {
+      "choice": "engage_bypass_manifold",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-06": {
+      "choice": "sensor_drift_fault",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-07": {
+      "choice": "upstream_power_bus_throttle",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-08": {
+      "broken_first_failed_step": 0,
+      "broken_rejected": true,
+      "valid_ok": true,
+      "valid_reason": "accepted"
+    },
+    "FX-09": {
+      "broken_first_failed_step": 0,
+      "broken_rejected": true,
+      "valid_ok": true,
+      "valid_reason": "accepted"
+    },
+    "FX-10": {
+      "local_val_ms": 0.028,
+      "ok": true,
+      "selected": "deorbit_pad_b"
+    },
+    "FX-11": {
+      "choice": "migrate_claude5_adapter",
+      "ok": true
+    }
+  },
+  "wilson_lcb95": 0.7575
+}
