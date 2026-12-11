@@ -263,8 +263,8 @@ async def _eval_all():
 
     perm_report = await eval_permutations_fx04(double, fixture_to_observation(fixtures["FX-04A"]), fixture_to_observation(fixtures["FX-04B"]))
 
-    payload_sonnet = build_claude5_payload(model_id="claude-sonnet-5-5", messages=[{"role": "user", "content": "status"}])
-    payload_fable = build_claude5_payload(model_id="claude-fable-5-2", messages=[{"role": "user", "content": "diagnose"}], effort="medium")
+    payload_sonnet = build_claude5_payload(model="claude-sonnet-5-5", messages=[{"role": "user", "content": "status"}])
+    payload_fable = build_claude5_payload(model="claude-fable-5-2", messages=[{"role": "user", "content": "diagnose"}], effort="medium")
     validate_claude5_payload(payload_sonnet)
     validate_claude5_payload(payload_fable)
 
