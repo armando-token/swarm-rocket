@@ -1,0 +1,46 @@
+# Version control & CI metadata
+.git
+.gitignore
+.github
+
+# Secrets, local env files, MCP tokens & credential drops (NEVER enter Docker context)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+.mcp.json
+.vscode/mcp.json
+.hackathon-credentials/
+credentials/
+
+# Python virtual environments, caches & build artifacts
+.venv
+.venv*
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local runtime state, SQLite WAL files, downloaded docs & test fixtures
+runs/
+*.sqlite
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+spacerace-docs/
+artifacts/
+fixtures/
+tests/
+docs/
+RESUME_CHECKPOINT.md
+Dockerfile
+.dockerignore
+.DS_Store

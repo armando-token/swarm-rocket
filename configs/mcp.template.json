@@ -1,0 +1,39 @@
+{
+  "mcpServers": {
+    "spacerace": {
+      "type": "http",
+      "url": "https://<MATCH_SERVER>/mcp",
+      "headers": {
+        "Authorization": "Bearer ${SPACERACE_API_TOKEN}"
+      }
+    },
+    "microsoft-learn": {
+      "type": "http",
+      "url": "https://learn.microsoft.com/api/mcp"
+    },
+    "azure-mcp": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@azure/mcp@latest",
+        "server",
+        "start"
+      ]
+    },
+    "spacerace-telemetry": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--frozen",
+        "--no-dev",
+        "python",
+        "-m",
+        "swarm_rocket.spacerace.telemetry_mcp",
+        "--db",
+        "${SPACERACE_DB_PATH:-/data/spacerace.sqlite}"
+      ]
+    }
+  }
+}
