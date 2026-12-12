@@ -1294,3 +1294,70 @@ def test_rhc_milp_policy_synthetic_breakdown_5x_determinism() -> None:
 
         assert len(set(trajectories)) == 1
         assert milestones == [4, 4, 4, 4, 4]
+
+
+def test_rhc_milp_s5_no_limit_cycle_spare_part_reserve_and_eager_fab_repair() -> None:
+    """Verify S5 seeds complete 100%, expand_solar keeps >=1 spare part, and FAULTED fab-1 repairs immediately."""
+    from swarm_eval.fixtures import create_scenario_world
+    from swarm_rocket.sim_lab import ScenarioCIndustrialOps
+
+    # 1. All 6 previously failing S5_HIDDEN_BREAKDOWN seeds complete cleanly
+    for seed in (34007, 34009, 34024, 34045, 34046, 34051):
+        w = create_scenario_world("S5_HIDDEN_BREAKDOWN", f"m-s5-{seed}", seed)
+        ad = SwarmAdapter(LocalSimTransport(w), tick_ms=1000, max_obs_age_ms=2000)
+        pol = RHCMILPPolicy(tick_ms=1000)
+        pol.reset({"scenario_id": "S5_HIDDEN_BREAKDOWN"}, seed=seed)
+        while not w.state["done"] and w.clock.world_tick < 30:
+            obs = ad.observe("coordinator", current_world_ms=w.clock.world_ts_ms)
+            obs.raw_state.pop("solar_output", None)
+            prop = pol.act(obs)
+            if prop is not None:
+                cmd, rej = ad.validate(obs, prop, current_world_ms=w.clock.world_ts_ms)
+                assert rej is None and cmd is not None
+                rec = ad.submit(cmd)
+                pol.on_receipt(rec.to_dict())
+            w.step_tick()
+            ad.reconcile(ad.observe("coordinator", current_world_ms=w.clock.world_ts_ms))
+        assert w.state["success"] is True, f"S5 seed {seed} failed"
+        assert int(w.state["sustained_ticks"]) >= 5
+
+    # 2. expand_solar never drains parts to 0 (keeps >= 1 spare part for repairs)
+    w2 = ScenarioCIndustrialOps(match_id="m-sc-spare", seed=42)
+    w2.solar_output = 2
+    w2.fault_trigger_tick = 2
+    w2.state["energy"] = 10
+    w2.state["max_ticks"] = 28
+    ad2 = SwarmAdapter(LocalSimTransport(w2), tick_ms=1000, max_obs_age_ms=2000)
+    pol2 = RHCMILPPolicy(tick_ms=1000)
+    pol2.reset({"scenario_id": "ScenarioC"}, seed=42)
+    while not w2.state["done"] and w2.clock.world_tick < 30:
+        obs2 = ad2.observe("coordinator", current_world_ms=w2.clock.world_ts_ms)
+        obs2.raw_state.pop("solar_output", None)
+        prop2 = pol2.act(obs2)
+        if prop2 is not None:
+            if prop2.action_type == "expand_solar":
+                assert int(w2.state["parts"]) >= 3
+            cmd2, rej2 = ad2.validate(obs2, prop2, current_world_ms=w2.clock.world_ts_ms)
+            assert rej2 is None and cmd2 is not None
+            rec2 = ad2.submit(cmd2)
+            pol2.on_receipt(rec2.to_dict())
+        w2.step_tick()
+        ad2.reconcile(ad2.observe("coordinator", current_world_ms=w2.clock.world_ts_ms))
+    assert w2.state["success"] is True
+
+    # 3. Direct solve_scenario_c immediately repairs FAULTED fab-1 when parts>=1 and energy margin holds
+    w3 = ScenarioCIndustrialOps(match_id="m-fab-rep", seed=1)
+    w3.solar_output = 1
+    w3.fault_trigger_tick = 1
+    w3.step_tick()
+    assert w3.assets["fab-1"].availability == AssetAvailability.FAULTED.value
+    w3.state["energy"] = 4
+    w3.state["refined"] = 2
+    w3.state["parts"] = 1
+    ad3 = SwarmAdapter(LocalSimTransport(w3), tick_ms=1000, max_obs_age_ms=2000)
+    obs3 = ad3.observe("coordinator", current_world_ms=w3.clock.world_ts_ms)
+    res3 = pol2.daemon.solve_scenario_c(obs3, solar_output_override=1)
+    assert res3 is not None
+    assert res3[0] == "repair_asset"
+    assert res3[1] == "fab-1"
+

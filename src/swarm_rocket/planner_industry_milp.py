@@ -1265,6 +1265,21 @@ class ResidentMILPDaemon:
         rec_map = _scenario_c_recipes()
         snap = envelope_to_snapshot(obs, self.tick_ms, "industry", rec_map, max_ticks)
 
+        # Repair damaged fab-1 immediately rather than deferring across a finite receding horizon
+        if fab_norm == "DAMAGED" and parts >= 1 and energy - 2 >= energy_res:
+            vr_fab_rep = verify_action(snap, "repair_asset", rec_map, max_stale_ticks=max_stale_ticks)
+            if vr_fab_rep.ok or (
+                allow_tentative and vr_fab_rep.feasibility_class == "TENTATIVE_UNVERIFIED"
+            ):
+                return (
+                    "repair_asset",
+                    "fab-1",
+                    {"energy_kj": 2.0 * ENERGY_KWH_TO_KJ, "parts": 1.0},
+                    {"availability": "IDLE", "fault_code": None},
+                    95,
+                    {"solver_backend": self._active_backend, "fab_repair": True},
+                )
+
         # Action catalog: (name, asset, e_cost, ore_cost, ref_cost, part_cost, ore_out, ref_out, part_out, solar_out)
         actions = (
             ("mine_ore", "miner-1", 2, 0, 0, 0, 3, 0, 0, 0),
@@ -1293,7 +1308,10 @@ class ResidentMILPDaemon:
         y_cont_var = inv_off + 6 * (H + 1)
         y_full_off = y_cont_var + (1 if has_cont else 0)
         ref_cap_var = y_full_off + n_full
-        num_vars = ref_cap_var + 1
+        parts_cap_var = ref_cap_var + 1
+        ref_cap_t_off = parts_cap_var + 1
+        n_ref_t = max(0, H - 1)
+        num_vars = ref_cap_t_off + n_ref_t
 
         c = np.zeros(num_vars, dtype=np.float64)
         integrality = np.zeros(num_vars, dtype=np.int32)
@@ -1354,17 +1372,24 @@ class ResidentMILPDaemon:
         # 2. Preparation objective when streak completes beyond H (or tie-breaking)
         ub[ref_cap_var] = float(sustained_target)
         c[ref_cap_var] = -120.0
+        for ti in range(n_ref_t):
+            vi_rt = ref_cap_t_off + ti
+            ub[vi_rt] = float(sustained_target)
+            c[vi_rt] = -18.0
+        ub[parts_cap_var] = 3.0
+        c[parts_cap_var] = -40.0
         # Reward solar expansion strongly when solar_output * solar_arrays < 3
         solar_weight = -400.0 if (solar_output * solar_arrays < 3) else -10.0
         c[inv_var(4, H)] = solar_weight
         c[inv_var(5, H)] = -300.0  # fab_active at H
-        c[inv_var(3, H)] = -50.0   # parts at H
+        c[inv_var(3, H)] = -0.5    # small tie-breaker beyond parts_cap_var=3
         c[inv_var(0, H)] = -15.0   # energy margin at H
         c[inv_var(2, H)] = -5.0    # extra refined
         c[inv_var(1, H)] = -2.0    # ore
-        # Slight preference for earlier fabrication when already part of a streak or surplus
+        # Discourage gratuitous fabricate_part churn outside streaks and prefer early repair
         for t in range(H):
-            c[u_var(2, t)] = -1.0
+            c[u_var(2, t)] = 0.2
+            c[u_var(4, t)] = -25.0 + 2.0 * float(t)
 
         rows_idx: List[int] = []
         cols_idx: List[int] = []
@@ -1412,10 +1437,10 @@ class ResidentMILPDaemon:
                         k_terms.append((u_var(ai, t), -float(act[out_idx])))
                 add_row(k_terms, 0.0, 0.0)
 
-            # Pre-action ore/refined/parts availability (>= 0)
+            # Pre-action ore/refined/parts availability (>= 0; expand_solar keeps 1 spare part for repairs)
             add_row([(inv_var(1, t), 1.0), (u_var(1, t), -2.0)], 0.0, np.inf)
             add_row([(inv_var(2, t), 1.0), (u_var(2, t), -1.0)], 0.0, np.inf)
-            add_row([(inv_var(3, t), 1.0), (u_var(3, t), -2.0), (u_var(4, t), -1.0)], 0.0, np.inf)
+            add_row([(inv_var(3, t), 1.0), (u_var(3, t), -3.0), (u_var(4, t), -1.0)], 0.0, np.inf)
 
             # Fab-1 active coupling
             add_row([(inv_var(5, t + 1), 1.0), (inv_var(5, t), -1.0), (u_var(4, t), -1.0)], 0.0, 0.0)
@@ -1436,8 +1461,11 @@ class ResidentMILPDaemon:
                 if len(cov) > 1:
                     add_row(cov, 0.0, np.inf)
 
-        # ref_cap_var <= refined[H]
+        # ref_cap_var <= refined[H], intermediate ref_cap_t <= refined[t], parts_cap_var <= parts[H]
         add_row([(ref_cap_var, 1.0), (inv_var(2, H), -1.0)], -np.inf, 0.0)
+        for ti in range(n_ref_t):
+            add_row([(ref_cap_t_off + ti, 1.0), (inv_var(2, ti + 1), -1.0)], -np.inf, 0.0)
+        add_row([(parts_cap_var, 1.0), (inv_var(3, H), -1.0)], -np.inf, 0.0)
 
         a_csc = sparse.coo_matrix(
             (np.asarray(vals, dtype=np.float64), (np.asarray(rows_idx, dtype=np.int32), np.asarray(cols_idx, dtype=np.int32))),

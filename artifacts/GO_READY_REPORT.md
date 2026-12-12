@@ -1,6 +1,6 @@
 # Swarm-rocket Pre-Event Go-Ready Report
 
-- **Generated UTC**: `2026-12-12T02:31:25Z`
+- **Generated UTC**: `2026-12-12T05:29:39Z`
 - **Repository**: `/home/user/swarm-rocket` (isolated from `/home/user` `rhi_sim`)
 - **Offline Flags**: `ADVISOR_ENABLED=false`, `ASYNC_FABLE=false`, `DURABLE_API_ENABLED=false`
 
@@ -23,73 +23,73 @@
 
 | variant_id        |   n_eps |   comp_pct |   med_m |   mean_score |   med_score |   cold_p95_ms |   warm_p50_ms |   warm_p95_ms |   total_usd |   non_ok |
 |:------------------|--------:|-----------:|--------:|-------------:|------------:|--------------:|--------------:|--------------:|------------:|---------:|
-| V1_RULES_FSM      |     256 |        100 |       4 |        99.65 |       99.72 |           0.1 |           0   |           0.1 |           0 |        0 |
-| V2_RHC_ASTAR      |     256 |        100 |       4 |        99.64 |       99.72 |          26.3 |           0.2 |          37.8 |           0 |        0 |
-| V2_SEARCH_HORIZON |     256 |        100 |       4 |        99.64 |       99.72 |          26.5 |           0.2 |          40.1 |           0 |        0 |
-V2_RHC_ASTAR vs V1_RULES_FSM: Δscore=-0.01 95%BCa[-0.04,+0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.9806 flips(W/L/T)=12/12/104
-V2_SEARCH_HORIZON vs V1_RULES_FSM: Δscore=-0.01 95%BCa[-0.04,+0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.9806 flips(W/L/T)=12/12/104
+| V1_RULES_FSM      |     256 |        100 |       4 |        99.65 |       99.72 |           0.1 |           0.1 |           0.1 |           0 |        0 |
+| V2_RHC_ASTAR      |     256 |        100 |       4 |        99.63 |       99.72 |          15.4 |           0.3 |          23   |           0 |        0 |
+| V2_SEARCH_HORIZON |     256 |        100 |       4 |        99.63 |       99.72 |          15.4 |           0.3 |          22.4 |           0 |        0 |
+V2_RHC_ASTAR vs V1_RULES_FSM: Δscore=-0.02 95%BCa[-0.03,-0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.00395 flips(W/L/T)=4/20/104
+V2_SEARCH_HORIZON vs V1_RULES_FSM: Δscore=-0.02 95%BCa[-0.03,-0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.00395 flips(W/L/T)=4/20/104
 
 ### Per-Scenario Breakdown
 | scenario_id            | variant_id        |   n_eps |   comp_pct |   mean_score |   warm_p50_ms |   warm_p95_ms |   cold_p95_ms |
 |:-----------------------|:------------------|--------:|-----------:|-------------:|--------------:|--------------:|--------------:|
 | S1_TURN_MISSION        | V1_RULES_FSM      |      32 |        100 |        99.72 |           0   |           0.1 |           0.1 |
-| S1_TURN_MISSION        | V2_RHC_ASTAR      |      32 |        100 |        99.72 |           0.2 |           0.3 |           0.1 |
+| S1_TURN_MISSION        | V2_RHC_ASTAR      |      32 |        100 |        99.72 |           0.2 |           0.4 |           0.1 |
 | S1_TURN_MISSION        | V2_SEARCH_HORIZON |      32 |        100 |        99.72 |           0.2 |           0.3 |           0.1 |
 | S2_WALLCLOCK_DRIFT     | V1_RULES_FSM      |      32 |        100 |        99.89 |           0   |           0.1 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V2_RHC_ASTAR      |      32 |        100 |        99.88 |           0.2 |           0.3 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V2_SEARCH_HORIZON |      32 |        100 |        99.88 |           0.2 |           0.3 |           0.1 |
-| S3_IND_MAINT           | V2_RHC_ASTAR      |      32 |        100 |        99.37 |           9.3 |          44.1 |          28.7 |
-| S3_IND_MAINT           | V2_SEARCH_HORIZON |      32 |        100 |        99.37 |           9.3 |          42.3 |          29   |
+| S2_WALLCLOCK_DRIFT     | V2_RHC_ASTAR      |      32 |        100 |        99.88 |           0.2 |           0.6 |           0.1 |
+| S2_WALLCLOCK_DRIFT     | V2_SEARCH_HORIZON |      32 |        100 |        99.88 |           0.2 |           0.6 |           0.1 |
+| S3_IND_MAINT           | V2_RHC_ASTAR      |      32 |        100 |        99.32 |           9.6 |          22.9 |          16.9 |
+| S3_IND_MAINT           | V2_SEARCH_HORIZON |      32 |        100 |        99.32 |           9.9 |          21.9 |          17.4 |
 | S3_IND_MAINT           | V1_RULES_FSM      |      32 |        100 |        99.31 |           0.1 |           0.1 |           0.1 |
 | S4_PARTIAL_OBS         | V1_RULES_FSM      |      32 |        100 |        99.61 |           0   |           0.1 |           0.1 |
-| S4_PARTIAL_OBS         | V2_RHC_ASTAR      |      32 |        100 |        99.61 |           0.2 |           0.3 |           0.1 |
-| S4_PARTIAL_OBS         | V2_SEARCH_HORIZON |      32 |        100 |        99.61 |           0.2 |           0.3 |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM      |      32 |        100 |        99.36 |           0.1 |           0.1 |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V2_RHC_ASTAR      |      32 |        100 |        99.19 |           9.4 |          25.7 |          25.3 |
-| S5_HIDDEN_BREAKDOWN    | V2_SEARCH_HORIZON |      32 |        100 |        99.19 |           9.4 |          31   |          24.7 |
-| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM      |      32 |        100 |        99.86 |           0   |           0.1 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V2_RHC_ASTAR      |      32 |        100 |        99.86 |           0.2 |           0.4 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V2_SEARCH_HORIZON |      32 |        100 |        99.86 |           0.2 |           0.4 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM      |      32 |        100 |        99.72 |           0   |           0.1 |           0   |
-| S7_HIDDEN_ACK_IFACE    | V2_RHC_ASTAR      |      32 |        100 |        99.72 |           0.2 |           0.3 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V2_SEARCH_HORIZON |      32 |        100 |        99.72 |           0.2 |           0.3 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM      |      32 |        100 |        99.72 |           0   |           0.1 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V2_RHC_ASTAR      |      32 |        100 |        99.72 |           0.2 |           0.4 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V2_SEARCH_HORIZON |      32 |        100 |        99.72 |           0.2 |           0.3 |           0.1 |
+| S4_PARTIAL_OBS         | V2_RHC_ASTAR      |      32 |        100 |        99.61 |           0.2 |           0.4 |           0.1 |
+| S4_PARTIAL_OBS         | V2_SEARCH_HORIZON |      32 |        100 |        99.61 |           0.2 |           0.4 |           0.1 |
+| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM      |      32 |        100 |        99.36 |           0.1 |           0.2 |           0.1 |
+| S5_HIDDEN_BREAKDOWN    | V2_RHC_ASTAR      |      32 |        100 |        99.21 |          13   |          36.4 |          20   |
+| S5_HIDDEN_BREAKDOWN    | V2_SEARCH_HORIZON |      32 |        100 |        99.21 |          13.3 |          44.5 |          23.4 |
+| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM      |      32 |        100 |        99.86 |           0.1 |           0.1 |           0.1 |
+| S6_HIDDEN_REV_CONFLICT | V2_RHC_ASTAR      |      32 |        100 |        99.86 |           0.2 |           0.6 |           0.1 |
+| S6_HIDDEN_REV_CONFLICT | V2_SEARCH_HORIZON |      32 |        100 |        99.86 |           0.3 |           0.5 |           0.1 |
+| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM      |      32 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
+| S7_HIDDEN_ACK_IFACE    | V2_RHC_ASTAR      |      32 |        100 |        99.72 |           0.3 |           0.6 |           0.1 |
+| S7_HIDDEN_ACK_IFACE    | V2_SEARCH_HORIZON |      32 |        100 |        99.72 |           0.3 |           0.7 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM      |      32 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V2_RHC_ASTAR      |      32 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V2_SEARCH_HORIZON |      32 |        100 |        99.72 |           0.3 |           0.6 |           0.1 |
 
 ### ResidentMILPDaemon (`highspy==1.16.1`) RSS & 5/5 Determinism
 - `active_backend`: `highspy`
-- `warmup_ms`: `22.233` ms · `warm_p95_ms`: `20.664` ms
+- `warmup_ms`: `37.598` ms · `warm_p95_ms`: `38.237` ms
 - `deterministic_5_of_5`: `True` (`first_action=PRODUCE_MAIN`)
-- `peak_rss_mb`: `84.91` MiB
+- `peak_rss_mb`: `84.88` MiB
 
 ## E2 Topology Summary (`artifacts/e2_scoreboard.md`)
 
 | variant_id     |   n_eps |   comp_pct |   med_m |   mean_score |   med_score |   cold_p95_ms |   warm_p50_ms |   warm_p95_ms |   total_usd |   non_ok |
 |:---------------|--------:|-----------:|--------:|-------------:|------------:|--------------:|--------------:|--------------:|------------:|---------:|
-| V1_RULES_FSM   |      32 |        100 |       4 |        99.65 |       99.72 |           0.1 |           0.1 |           0.1 |           0 |        0 |
-| V3_SWARM_COORD |      32 |        100 |       4 |        99.63 |       99.72 |          72.6 |           0.4 |          63.4 |           0 |        0 |
-V3_SWARM_COORD vs V1_RULES_FSM: Δscore=-0.02 95%BCa[-0.10,+0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=3/5/24
+| V1_RULES_FSM   |      32 |        100 |       4 |        99.65 |       99.72 |           0.2 |           0.1 |           0.6 |           0 |        0 |
+| V3_SWARM_COORD |      32 |        100 |       4 |        99.63 |       99.72 |          50.8 |           0.5 |          43.1 |           0 |        0 |
+V3_SWARM_COORD vs V1_RULES_FSM: Δscore=-0.02 95%BCa[-0.06,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.07812 flips(W/L/T)=1/7/24
 
 ### Per-Scenario Breakdown
 | scenario_id            | variant_id     |   n_eps |   comp_pct |   mean_score |   warm_p50_ms |   warm_p95_ms |   cold_p95_ms |
 |:-----------------------|:---------------|--------:|-----------:|-------------:|--------------:|--------------:|--------------:|
-| S1_TURN_MISSION        | V1_RULES_FSM   |       4 |        100 |        99.72 |           0   |           0.2 |           0.1 |
-| S1_TURN_MISSION        | V3_SWARM_COORD |       4 |        100 |        99.72 |           0.4 |           0.5 |           0.2 |
+| S1_TURN_MISSION        | V1_RULES_FSM   |       4 |        100 |        99.72 |           0.1 |           0.2 |           0.1 |
+| S1_TURN_MISSION        | V3_SWARM_COORD |       4 |        100 |        99.72 |           0.4 |           0.8 |           0.4 |
 | S2_WALLCLOCK_DRIFT     | V1_RULES_FSM   |       4 |        100 |        99.89 |           0.1 |           0.1 |           0.1 |
 | S2_WALLCLOCK_DRIFT     | V3_SWARM_COORD |       4 |        100 |        99.86 |           0.4 |           0.7 |           0.2 |
-| S3_IND_MAINT           | V3_SWARM_COORD |       4 |        100 |        99.38 |          19.5 |          82.4 |          91.5 |
-| S3_IND_MAINT           | V1_RULES_FSM   |       4 |        100 |        99.31 |           0.1 |           0.1 |           0.1 |
+| S3_IND_MAINT           | V3_SWARM_COORD |       4 |        100 |        99.32 |          20.4 |          44.2 |          63.1 |
+| S3_IND_MAINT           | V1_RULES_FSM   |       4 |        100 |        99.31 |           0.1 |           0.2 |           0.1 |
 | S4_PARTIAL_OBS         | V1_RULES_FSM   |       4 |        100 |        99.61 |           0.1 |           0.1 |           0.1 |
-| S4_PARTIAL_OBS         | V3_SWARM_COORD |       4 |        100 |        99.61 |           0.3 |           1   |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM   |       4 |        100 |        99.36 |           0.1 |           0.1 |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V3_SWARM_COORD |       4 |        100 |        99.19 |          17.1 |          48.7 |          66.2 |
-| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM   |       4 |        100 |        99.86 |           0.1 |           0.1 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V3_SWARM_COORD |       4 |        100 |        99.86 |           0.3 |           1   |           0.2 |
+| S4_PARTIAL_OBS         | V3_SWARM_COORD |       4 |        100 |        99.61 |           0.3 |           0.6 |           0.2 |
+| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM   |       4 |        100 |        99.36 |           0.1 |           0.8 |           0.2 |
+| S5_HIDDEN_BREAKDOWN    | V3_SWARM_COORD |       4 |        100 |        99.21 |          19.5 |          58   |          24.8 |
+| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM   |       4 |        100 |        99.86 |           0.1 |           1   |           0.1 |
+| S6_HIDDEN_REV_CONFLICT | V3_SWARM_COORD |       4 |        100 |        99.86 |           0.5 |           0.7 |           0.2 |
 | S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM   |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V3_SWARM_COORD |       4 |        100 |        99.72 |           0.4 |           0.7 |           0.1 |
+| S7_HIDDEN_ACK_IFACE    | V3_SWARM_COORD |       4 |        100 |        99.72 |           0.5 |           0.9 |           0.1 |
 | S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM   |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V3_SWARM_COORD |       4 |        100 |        99.72 |           0.4 |           0.6 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V3_SWARM_COORD |       4 |        100 |        99.72 |           0.5 |           0.7 |           0.2 |
 
 ## E3 Advisor Summary (`artifacts/e3_scoreboard.md` & `artifacts/e3_calibration.json`)
 
@@ -99,175 +99,175 @@ V3_SWARM_COORD vs V1_RULES_FSM: Δscore=-0.02 95%BCa[-0.10,+0.01] HL=+0.00 McNem
 
 | variant_id         |   n_eps |   comp_pct |   med_m |   mean_score |   med_score |   cold_p95_ms |   warm_p50_ms |   warm_p95_ms |   total_usd |   non_ok |
 |:-------------------|--------:|-----------:|--------:|-------------:|------------:|--------------:|--------------:|--------------:|------------:|---------:|
-| V4A_HYBRID_ADV_OFF |      32 |     100    |       4 |        99.63 |       99.72 |          43.5 |           0.3 |          50.4 |         0   |        0 |
-| V4B_HYBRID_ADV_ON  |      32 |     100    |       4 |        99.63 |       99.72 |          41.3 |           9   |          68.3 |         0.4 |        0 |
-| PACE_CONTROL       |      32 |      96.88 |       4 |        97.14 |       99.72 |          44.9 |           0.4 |          37.8 |         0   |        0 |
-PACE_CONTROL vs V4A_HYBRID_ADV_OFF: Δscore=-2.50 95%BCa[-12.45,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=1) Wilc p_holm=0.1953 flips(W/L/T)=1/8/23
-V4B_HYBRID_ADV_ON vs V4A_HYBRID_ADV_OFF: Δscore=-0.00 95%BCa[-0.00,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.1953 flips(W/L/T)=0/4/28
+| PACE_CONTROL       |      32 |        100 |       4 |        99.65 |       99.72 |          26.1 |           0.5 |          35.3 |         0   |        0 |
+| V4A_HYBRID_ADV_OFF |      32 |        100 |       4 |        99.63 |       99.72 |          27.5 |           0.5 |          39.3 |         0   |        0 |
+| V4B_HYBRID_ADV_ON  |      32 |        100 |       4 |        99.63 |       99.72 |          38.9 |           9.9 |          40.2 |         0.4 |        0 |
+PACE_CONTROL vs V4A_HYBRID_ADV_OFF: Δscore=+0.02 95%BCa[+0.00,+0.06] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.7188 flips(W/L/T)=3/5/24
+V4B_HYBRID_ADV_ON vs V4A_HYBRID_ADV_OFF: Δscore=-0.00 95%BCa[-0.00,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.25 flips(W/L/T)=0/4/28
 
 ### Per-Scenario Breakdown
 | scenario_id            | variant_id         |   n_eps |   comp_pct |   mean_score |   warm_p50_ms |   warm_p95_ms |   cold_p95_ms |
 |:-----------------------|:-------------------|--------:|-----------:|-------------:|--------------:|--------------:|--------------:|
-| S1_TURN_MISSION        | PACE_CONTROL       |       4 |        100 |        99.72 |           0.3 |           0.6 |           0.2 |
-| S1_TURN_MISSION        | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S1_TURN_MISSION        | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.72 |           9.1 |          16.4 |          18.5 |
-| S2_WALLCLOCK_DRIFT     | PACE_CONTROL       |       4 |        100 |        99.86 |           0.4 |           0.5 |           0.3 |
-| S2_WALLCLOCK_DRIFT     | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.86 |           0.3 |           0.5 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.85 |           9.1 |          12   |          13.3 |
-| S3_IND_MAINT           | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.38 |          16.5 |          71.9 |          50.8 |
-| S3_IND_MAINT           | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.38 |          21.2 |          87.6 |          60.1 |
-| S3_IND_MAINT           | PACE_CONTROL       |       4 |         75 |        79.39 |          17.8 |          90.2 |          51.9 |
-| S4_PARTIAL_OBS         | PACE_CONTROL       |       4 |        100 |        99.61 |           0.3 |           0.4 |           0.2 |
-| S4_PARTIAL_OBS         | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.61 |           0.2 |           0.5 |           0.1 |
-| S4_PARTIAL_OBS         | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.61 |           7.3 |          17.3 |          14   |
-| S5_HIDDEN_BREAKDOWN    | PACE_CONTROL       |       4 |        100 |        99.22 |          15.2 |          26.5 |          42.9 |
-| S5_HIDDEN_BREAKDOWN    | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.19 |          16.3 |          41.6 |          44.8 |
-| S5_HIDDEN_BREAKDOWN    | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.19 |          18   |          55   |          40.6 |
-| S6_HIDDEN_REV_CONFLICT | PACE_CONTROL       |       4 |        100 |        99.86 |           0.4 |           0.6 |           0.3 |
-| S6_HIDDEN_REV_CONFLICT | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.86 |           0.4 |           0.6 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.86 |           8.5 |          11.2 |          10.4 |
-| S7_HIDDEN_ACK_IFACE    | PACE_CONTROL       |       4 |        100 |        99.72 |           0.5 |           0.9 |           0.3 |
-| S7_HIDDEN_ACK_IFACE    | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.72 |           0.3 |           0.8 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.72 |           9.3 |          17.4 |          13   |
-| S8_HIDDEN_RESERVE_ONLY | PACE_CONTROL       |       4 |        100 |        99.72 |           0.4 |           0.6 |           0.2 |
-| S8_HIDDEN_RESERVE_ONLY | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.72 |           8.5 |          14.4 |          10.3 |
+| S1_TURN_MISSION        | PACE_CONTROL       |       4 |        100 |        99.72 |           0.5 |           1.1 |           0.6 |
+| S1_TURN_MISSION        | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.72 |           0.4 |           0.6 |           0.2 |
+| S1_TURN_MISSION        | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.72 |          10.3 |          13.8 |           8.2 |
+| S2_WALLCLOCK_DRIFT     | PACE_CONTROL       |       4 |        100 |        99.86 |           0.4 |           1.4 |           0.4 |
+| S2_WALLCLOCK_DRIFT     | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.86 |           0.4 |           0.8 |           0.1 |
+| S2_WALLCLOCK_DRIFT     | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.85 |           9.7 |          16.5 |          25   |
+| S3_IND_MAINT           | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.32 |          20.4 |          37.8 |          28.2 |
+| S3_IND_MAINT           | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.32 |          25.5 |          40.9 |          43.6 |
+| S3_IND_MAINT           | PACE_CONTROL       |       4 |        100 |        99.31 |          18.3 |          29.4 |          33.1 |
+| S4_PARTIAL_OBS         | PACE_CONTROL       |       4 |        100 |        99.61 |           0.5 |           0.9 |           0.3 |
+| S4_PARTIAL_OBS         | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.61 |           0.3 |           0.7 |           0.2 |
+| S4_PARTIAL_OBS         | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.61 |           8.8 |          18   |          16.4 |
+| S5_HIDDEN_BREAKDOWN    | PACE_CONTROL       |       4 |        100 |        99.36 |          18.3 |          38.3 |          24.2 |
+| S5_HIDDEN_BREAKDOWN    | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.21 |          22.2 |          45.8 |          27.9 |
+| S5_HIDDEN_BREAKDOWN    | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.21 |          24.6 |          56.8 |          37.6 |
+| S6_HIDDEN_REV_CONFLICT | PACE_CONTROL       |       4 |        100 |        99.86 |           0.4 |           1.1 |           0.3 |
+| S6_HIDDEN_REV_CONFLICT | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.86 |           0.4 |           0.7 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.86 |           8.9 |          16.5 |           9.1 |
+| S7_HIDDEN_ACK_IFACE    | PACE_CONTROL       |       4 |        100 |        99.72 |           0.6 |           0.9 |           0.4 |
+| S7_HIDDEN_ACK_IFACE    | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.72 |           0.5 |           1.2 |           0.1 |
+| S7_HIDDEN_ACK_IFACE    | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.72 |          10.9 |          14.2 |          15.1 |
+| S8_HIDDEN_RESERVE_ONLY | PACE_CONTROL       |       4 |        100 |        99.72 |           0.5 |           0.8 |           0.3 |
+| S8_HIDDEN_RESERVE_ONLY | V4A_HYBRID_ADV_OFF |       4 |        100 |        99.72 |           0.4 |           0.6 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V4B_HYBRID_ADV_ON  |       4 |        100 |        99.72 |           9.1 |          14.8 |          15.7 |
 
 ## E5 Holdout Ensemble Summary (`artifacts/e5_scoreboard.md`)
 
 | variant_id        |   n_eps |   comp_pct |   med_m |   mean_score |   med_score |   cold_p95_ms |   warm_p50_ms |   warm_p95_ms |   total_usd |   non_ok |
 |:------------------|--------:|-----------:|--------:|-------------:|------------:|--------------:|--------------:|--------------:|------------:|---------:|
-| V1_RULES_FSM#AA1  |      32 |        100 |       4 |        99.65 |       99.72 |           0.1 |           0.1 |           0.9 |         0   |        0 |
-| V1_RULES_FSM#AA2  |      32 |        100 |       4 |        99.65 |       99.72 |           0.1 |           0.1 |           0.5 |         0   |        0 |
-| V2_RHC_ASTAR      |      32 |        100 |       4 |        99.64 |       99.72 |          44.7 |           0.3 |          46.3 |         0   |        0 |
-| V2_SEARCH_HORIZON |      32 |        100 |       4 |        99.64 |       99.72 |          44.1 |           0.2 |          50.7 |         0   |        0 |
-| V3_SWARM_COORD    |      32 |        100 |       4 |        99.63 |       99.72 |          41.2 |           0.4 |          54.1 |         0   |        0 |
-| V4B_HYBRID_ADV_ON |      32 |        100 |       4 |        99.63 |       99.72 |          72.4 |          13.1 |          80.3 |         0.4 |        0 |
+| V1_RULES_FSM#AA1  |      32 |        100 |       4 |        99.65 |       99.72 |           0.6 |           0.1 |           0.3 |         0   |        0 |
+| V1_RULES_FSM#AA2  |      32 |        100 |       4 |        99.65 |       99.72 |           0.2 |           0.1 |           0.5 |         0   |        0 |
+| V2_RHC_ASTAR      |      32 |        100 |       4 |        99.63 |       99.72 |          34.6 |           0.3 |          44.5 |         0   |        0 |
+| V2_SEARCH_HORIZON |      32 |        100 |       4 |        99.63 |       99.72 |          26.6 |           0.3 |          47.1 |         0   |        0 |
+| V3_SWARM_COORD    |      32 |        100 |       4 |        99.63 |       99.72 |          30.8 |           0.5 |          36.4 |         0   |        0 |
+| V4B_HYBRID_ADV_ON |      32 |        100 |       4 |        99.63 |       99.72 |          90.4 |          16   |          67.2 |         0.4 |        0 |
 V1_RULES_FSM#AA2 vs V1_RULES_FSM#AA1: Δscore=+0.00 95%BCa[+0.00,+0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=0/0/32
-V2_RHC_ASTAR vs V1_RULES_FSM#AA1: Δscore=-0.01 95%BCa[-0.10,+0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=3/5/24
-V2_SEARCH_HORIZON vs V1_RULES_FSM#AA1: Δscore=-0.01 95%BCa[-0.10,+0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=3/5/24
-V3_SWARM_COORD vs V1_RULES_FSM#AA1: Δscore=-0.02 95%BCa[-0.10,+0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=3/5/24
-V4B_HYBRID_ADV_ON vs V1_RULES_FSM#AA1: Δscore=-0.02 95%BCa[-0.10,+0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=3/5/24
+V2_RHC_ASTAR vs V1_RULES_FSM#AA1: Δscore=-0.02 95%BCa[-0.06,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.3516 flips(W/L/T)=1/7/24
+V2_SEARCH_HORIZON vs V1_RULES_FSM#AA1: Δscore=-0.02 95%BCa[-0.06,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.3516 flips(W/L/T)=1/7/24
+V3_SWARM_COORD vs V1_RULES_FSM#AA1: Δscore=-0.02 95%BCa[-0.06,-0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.3516 flips(W/L/T)=1/7/24
+V4B_HYBRID_ADV_ON vs V1_RULES_FSM#AA1: Δscore=-0.02 95%BCa[-0.06,-0.01] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=0.3516 flips(W/L/T)=1/7/24
 
 ### Per-Scenario Breakdown
 | scenario_id            | variant_id        |   n_eps |   comp_pct |   mean_score |   warm_p50_ms |   warm_p95_ms |   cold_p95_ms |
 |:-----------------------|:------------------|--------:|-----------:|-------------:|--------------:|--------------:|--------------:|
-| S1_TURN_MISSION        | V1_RULES_FSM#AA1  |       4 |        100 |        99.72 |           0   |           0.7 |           0.1 |
+| S1_TURN_MISSION        | V1_RULES_FSM#AA1  |       4 |        100 |        99.72 |           0.1 |           0.1 |           4.6 |
 | S1_TURN_MISSION        | V1_RULES_FSM#AA2  |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S1_TURN_MISSION        | V2_RHC_ASTAR      |       4 |        100 |        99.72 |           0.3 |           0.4 |           0.1 |
-| S1_TURN_MISSION        | V2_SEARCH_HORIZON |       4 |        100 |        99.72 |           0.2 |           0.4 |           0.1 |
-| S1_TURN_MISSION        | V3_SWARM_COORD    |       4 |        100 |        99.72 |           0.3 |           0.6 |           1.3 |
-| S1_TURN_MISSION        | V4B_HYBRID_ADV_ON |       4 |        100 |        99.72 |          13   |          27.8 |          15.1 |
-| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA1  |       4 |        100 |        99.89 |           0.1 |           0.1 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA2  |       4 |        100 |        99.89 |           0.1 |           6.8 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V2_RHC_ASTAR      |       4 |        100 |        99.87 |           0.2 |           0.3 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V2_SEARCH_HORIZON |       4 |        100 |        99.87 |           0.3 |           0.4 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V3_SWARM_COORD    |       4 |        100 |        99.86 |           0.3 |           1.4 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V4B_HYBRID_ADV_ON |       4 |        100 |        99.85 |          10.1 |          20.7 |          32.8 |
-| S3_IND_MAINT           | V2_RHC_ASTAR      |       4 |        100 |        99.38 |          13.8 |          60.2 |          49.7 |
-| S3_IND_MAINT           | V2_SEARCH_HORIZON |       4 |        100 |        99.38 |          12.7 |          59.6 |          59   |
-| S3_IND_MAINT           | V3_SWARM_COORD    |       4 |        100 |        99.38 |          12.9 |          57.9 |          41.3 |
-| S3_IND_MAINT           | V4B_HYBRID_ADV_ON |       4 |        100 |        99.38 |          22.9 |          98.8 |          92.5 |
-| S3_IND_MAINT           | V1_RULES_FSM#AA1  |       4 |        100 |        99.31 |           0.1 |           0.3 |           0.1 |
-| S3_IND_MAINT           | V1_RULES_FSM#AA2  |       4 |        100 |        99.31 |           0.1 |           0.4 |           0.1 |
-| S4_PARTIAL_OBS         | V1_RULES_FSM#AA1  |       4 |        100 |        99.61 |           0   |           0.1 |           0.1 |
-| S4_PARTIAL_OBS         | V1_RULES_FSM#AA2  |       4 |        100 |        99.61 |           0.1 |           0.1 |           0.1 |
-| S4_PARTIAL_OBS         | V2_RHC_ASTAR      |       4 |        100 |        99.61 |           0.2 |           0.3 |           0.1 |
-| S4_PARTIAL_OBS         | V2_SEARCH_HORIZON |       4 |        100 |        99.61 |           0.2 |           0.4 |           0.1 |
-| S4_PARTIAL_OBS         | V3_SWARM_COORD    |       4 |        100 |        99.61 |           0.2 |           1   |           0.1 |
-| S4_PARTIAL_OBS         | V4B_HYBRID_ADV_ON |       4 |        100 |        99.61 |           9.5 |          22.2 |          27.1 |
-| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA1  |       4 |        100 |        99.36 |           0.1 |           0.9 |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA2  |       4 |        100 |        99.36 |           0.1 |           0.6 |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V2_RHC_ASTAR      |       4 |        100 |        99.19 |          21.3 |          43.7 |          40.9 |
-| S5_HIDDEN_BREAKDOWN    | V2_SEARCH_HORIZON |       4 |        100 |        99.19 |          20   |          43.6 |          42.5 |
-| S5_HIDDEN_BREAKDOWN    | V3_SWARM_COORD    |       4 |        100 |        99.19 |          19.7 |          53.9 |          42.4 |
-| S5_HIDDEN_BREAKDOWN    | V4B_HYBRID_ADV_ON |       4 |        100 |        99.19 |          26.6 |          69.6 |          45.3 |
-| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA1  |       4 |        100 |        99.86 |           0.1 |           0.1 |           0.1 |
+| S1_TURN_MISSION        | V2_RHC_ASTAR      |       4 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
+| S1_TURN_MISSION        | V2_SEARCH_HORIZON |       4 |        100 |        99.72 |           0.3 |           0.6 |           0.1 |
+| S1_TURN_MISSION        | V3_SWARM_COORD    |       4 |        100 |        99.72 |           0.5 |           0.9 |           1.6 |
+| S1_TURN_MISSION        | V4B_HYBRID_ADV_ON |       4 |        100 |        99.72 |          18   |          22.3 |          29   |
+| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA1  |       4 |        100 |        99.89 |           0.1 |           0.3 |           0.1 |
+| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA2  |       4 |        100 |        99.89 |           0.1 |           2   |           0.1 |
+| S2_WALLCLOCK_DRIFT     | V2_RHC_ASTAR      |       4 |        100 |        99.87 |           0.3 |           0.7 |           0.1 |
+| S2_WALLCLOCK_DRIFT     | V2_SEARCH_HORIZON |       4 |        100 |        99.87 |           0.3 |           0.6 |           0.2 |
+| S2_WALLCLOCK_DRIFT     | V3_SWARM_COORD    |       4 |        100 |        99.86 |           0.4 |           0.6 |           0.2 |
+| S2_WALLCLOCK_DRIFT     | V4B_HYBRID_ADV_ON |       4 |        100 |        99.85 |          11.4 |          25.9 |          25.4 |
+| S3_IND_MAINT           | V2_RHC_ASTAR      |       4 |        100 |        99.32 |          18   |          40.4 |          42.9 |
+| S3_IND_MAINT           | V2_SEARCH_HORIZON |       4 |        100 |        99.32 |          17.2 |          43.2 |          32.3 |
+| S3_IND_MAINT           | V3_SWARM_COORD    |       4 |        100 |        99.32 |          16.2 |          31.6 |          30.8 |
+| S3_IND_MAINT           | V4B_HYBRID_ADV_ON |       4 |        100 |        99.32 |          27.3 |          47.8 |          49   |
+| S3_IND_MAINT           | V1_RULES_FSM#AA1  |       4 |        100 |        99.31 |           0.1 |           0.2 |           0.2 |
+| S3_IND_MAINT           | V1_RULES_FSM#AA2  |       4 |        100 |        99.31 |           0.1 |           0.2 |           0.2 |
+| S4_PARTIAL_OBS         | V1_RULES_FSM#AA1  |       4 |        100 |        99.61 |           0.1 |           0.1 |           0.2 |
+| S4_PARTIAL_OBS         | V1_RULES_FSM#AA2  |       4 |        100 |        99.61 |           0.1 |           0.8 |           0.1 |
+| S4_PARTIAL_OBS         | V2_RHC_ASTAR      |       4 |        100 |        99.61 |           0.2 |           0.5 |           0.1 |
+| S4_PARTIAL_OBS         | V2_SEARCH_HORIZON |       4 |        100 |        99.61 |           0.2 |           0.5 |           0.1 |
+| S4_PARTIAL_OBS         | V3_SWARM_COORD    |       4 |        100 |        99.61 |           0.3 |           0.8 |           0.2 |
+| S4_PARTIAL_OBS         | V4B_HYBRID_ADV_ON |       4 |        100 |        99.61 |           8.6 |          25.7 |          24.9 |
+| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA1  |       4 |        100 |        99.36 |           0.1 |           0.3 |           0.2 |
+| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA2  |       4 |        100 |        99.36 |           0.1 |           0.2 |           0.2 |
+| S5_HIDDEN_BREAKDOWN    | V2_RHC_ASTAR      |       4 |        100 |        99.21 |          23.2 |          60   |          33.8 |
+| S5_HIDDEN_BREAKDOWN    | V2_SEARCH_HORIZON |       4 |        100 |        99.21 |          21.7 |          62.8 |          26   |
+| S5_HIDDEN_BREAKDOWN    | V3_SWARM_COORD    |       4 |        100 |        99.21 |          23.2 |          56   |          35.2 |
+| S5_HIDDEN_BREAKDOWN    | V4B_HYBRID_ADV_ON |       4 |        100 |        99.21 |          28.5 |          82.9 |          99   |
+| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA1  |       4 |        100 |        99.86 |           0.1 |           0.2 |           1   |
 | S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA2  |       4 |        100 |        99.86 |           0.1 |           0.1 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V2_RHC_ASTAR      |       4 |        100 |        99.86 |           0.3 |           1   |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V2_SEARCH_HORIZON |       4 |        100 |        99.86 |           0.2 |           0.4 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V3_SWARM_COORD    |       4 |        100 |        99.86 |           0.4 |           1   |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V4B_HYBRID_ADV_ON |       4 |        100 |        99.86 |          13   |          20.3 |          38.1 |
-| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA1  |       4 |        100 |        99.72 |           0.1 |           0.2 |           0.1 |
+| S6_HIDDEN_REV_CONFLICT | V2_RHC_ASTAR      |       4 |        100 |        99.86 |           0.3 |           2.3 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V2_SEARCH_HORIZON |       4 |        100 |        99.86 |           0.4 |           4.1 |           0.1 |
+| S6_HIDDEN_REV_CONFLICT | V3_SWARM_COORD    |       4 |        100 |        99.86 |           0.5 |           1.2 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V4B_HYBRID_ADV_ON |       4 |        100 |        99.86 |          16.2 |          53.3 |          92.3 |
+| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA1  |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
 | S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA2  |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V2_RHC_ASTAR      |       4 |        100 |        99.72 |           0.3 |           0.4 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V2_SEARCH_HORIZON |       4 |        100 |        99.72 |           0.2 |           0.4 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V3_SWARM_COORD    |       4 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V4B_HYBRID_ADV_ON |       4 |        100 |        99.72 |          13.9 |          28.8 |          28.4 |
-| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA1  |       4 |        100 |        99.72 |           0.1 |           2.4 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA2  |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.4 |
-| S8_HIDDEN_RESERVE_ONLY | V2_RHC_ASTAR      |       4 |        100 |        99.72 |           0.2 |           0.5 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V2_SEARCH_HORIZON |       4 |        100 |        99.72 |           0.2 |           0.9 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V3_SWARM_COORD    |       4 |        100 |        99.72 |           0.4 |           0.7 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V4B_HYBRID_ADV_ON |       4 |        100 |        99.72 |          10.6 |          17.8 |          25.3 |
+| S7_HIDDEN_ACK_IFACE    | V2_RHC_ASTAR      |       4 |        100 |        99.72 |           0.4 |           1.2 |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V2_SEARCH_HORIZON |       4 |        100 |        99.72 |           0.3 |           0.6 |           0.1 |
+| S7_HIDDEN_ACK_IFACE    | V3_SWARM_COORD    |       4 |        100 |        99.72 |           0.4 |           1   |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V4B_HYBRID_ADV_ON |       4 |        100 |        99.72 |          17.1 |          22.7 |          19.4 |
+| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA1  |       4 |        100 |        99.72 |           0.1 |           0.2 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA2  |       4 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V2_RHC_ASTAR      |       4 |        100 |        99.72 |           0.3 |           0.4 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V2_SEARCH_HORIZON |       4 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
+| S8_HIDDEN_RESERVE_ONLY | V3_SWARM_COORD    |       4 |        100 |        99.72 |           0.4 |           1.2 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V4B_HYBRID_ADV_ON |       4 |        100 |        99.72 |          12.1 |          17.9 |          15.7 |
 
 ## E5 Full N=480 CRN Selection Benchmark (`runs/go_ready/e5_n480/scoreboard.md`)
 
 | variant_id        |   n_eps |   comp_pct |   med_m |   mean_score |   med_score |   cold_p95_ms |   warm_p50_ms |   warm_p95_ms |   total_usd |   non_ok |
 |:------------------|--------:|-----------:|--------:|-------------:|------------:|--------------:|--------------:|--------------:|------------:|---------:|
-| V1_RULES_FSM#AA1  |     480 |     100    |       4 |        99.63 |       99.72 |           0.1 |           0.1 |           0.7 |           0 |        0 |
-| V1_RULES_FSM#AA2  |     480 |     100    |       4 |        99.63 |       99.72 |           0.1 |           0.1 |           0.4 |           0 |        0 |
-| V2_RHC_ASTAR      |     480 |      98.75 |       4 |        98.63 |       99.72 |          57.6 |           0.3 |          65.5 |           0 |        0 |
-| V2_SEARCH_HORIZON |     480 |      98.75 |       4 |        98.63 |       99.72 |          56.8 |           0.3 |          65.9 |           0 |        0 |
-| V3_SWARM_COORD    |     480 |      98.75 |       4 |        98.63 |       99.72 |          58.2 |           0.4 |          74.7 |           0 |        0 |
-| V4B_HYBRID_ADV_ON |     480 |      98.75 |       4 |        98.63 |       99.72 |          71.9 |          12.8 |          85.5 |           6 |        0 |
+| V2_RHC_ASTAR      |     480 |        100 |       4 |        99.64 |       99.72 |          31   |           0.4 |          48.7 |           0 |        0 |
+| V2_SEARCH_HORIZON |     480 |        100 |       4 |        99.64 |       99.72 |          30.5 |           0.4 |          50.7 |           0 |        0 |
+| V3_SWARM_COORD    |     480 |        100 |       4 |        99.64 |       99.72 |          31.3 |           0.5 |          50.3 |           0 |        0 |
+| V4B_HYBRID_ADV_ON |     480 |        100 |       4 |        99.64 |       99.72 |          58.5 |          15.1 |          71   |           6 |        0 |
+| V1_RULES_FSM#AA1  |     480 |        100 |       4 |        99.63 |       99.72 |           0.2 |           0.1 |           1   |           0 |        0 |
+| V1_RULES_FSM#AA2  |     480 |        100 |       4 |        99.63 |       99.72 |           0.2 |           0.1 |           1.5 |           0 |        0 |
 V1_RULES_FSM#AA2 vs V1_RULES_FSM#AA1: Δscore=+0.00 95%BCa[+0.00,+0.00] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=0/0/480
-V2_RHC_ASTAR vs V1_RULES_FSM#AA1: Δscore=-1.00 95%BCa[-2.15,-0.34] HL=+0.00 McNemar p_holm=0.1562 (b=0,c=6) Wilc p_holm=0.001968 flips(W/L/T)=32/101/347
-V2_SEARCH_HORIZON vs V1_RULES_FSM#AA1: Δscore=-1.00 95%BCa[-2.15,-0.34] HL=+0.00 McNemar p_holm=0.1562 (b=0,c=6) Wilc p_holm=0.001968 flips(W/L/T)=32/101/347
-V3_SWARM_COORD vs V1_RULES_FSM#AA1: Δscore=-1.00 95%BCa[-2.15,-0.35] HL=+0.00 McNemar p_holm=0.1562 (b=0,c=6) Wilc p_holm=0.001968 flips(W/L/T)=32/101/347
-V4B_HYBRID_ADV_ON vs V1_RULES_FSM#AA1: Δscore=-1.00 95%BCa[-2.15,-0.35] HL=+0.00 McNemar p_holm=0.1562 (b=0,c=6) Wilc p_holm=0.0003713 flips(W/L/T)=32/101/347
+V2_RHC_ASTAR vs V1_RULES_FSM#AA1: Δscore=+0.01 95%BCa[+0.00,+0.03] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=56/96/328
+V2_SEARCH_HORIZON vs V1_RULES_FSM#AA1: Δscore=+0.01 95%BCa[+0.00,+0.03] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=56/96/328
+V3_SWARM_COORD vs V1_RULES_FSM#AA1: Δscore=+0.01 95%BCa[+0.00,+0.02] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=56/96/328
+V4B_HYBRID_ADV_ON vs V1_RULES_FSM#AA1: Δscore=+0.01 95%BCa[-0.00,+0.02] HL=+0.00 McNemar p_holm=1 (b=0,c=0) Wilc p_holm=1 flips(W/L/T)=56/96/328
 
 ### Per-Scenario Breakdown
 | scenario_id            | variant_id        |   n_eps |   comp_pct |   mean_score |   warm_p50_ms |   warm_p95_ms |   cold_p95_ms |
 |:-----------------------|:------------------|--------:|-----------:|-------------:|--------------:|--------------:|--------------:|
-| S1_TURN_MISSION        | V1_RULES_FSM#AA1  |      60 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S1_TURN_MISSION        | V1_RULES_FSM#AA2  |      60 |        100 |        99.72 |           0.1 |           0.5 |           0.1 |
-| S1_TURN_MISSION        | V2_RHC_ASTAR      |      60 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S1_TURN_MISSION        | V2_SEARCH_HORIZON |      60 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S1_TURN_MISSION        | V3_SWARM_COORD    |      60 |        100 |        99.72 |           0.3 |           0.8 |           0.2 |
-| S1_TURN_MISSION        | V4B_HYBRID_ADV_ON |      60 |        100 |        99.72 |          12.7 |          23.8 |          48.3 |
-| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA1  |      60 |        100 |        99.89 |           0.1 |           0.1 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA2  |      60 |        100 |        99.89 |           0.1 |           0.1 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V2_RHC_ASTAR      |      60 |        100 |        99.88 |           0.3 |           0.7 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V2_SEARCH_HORIZON |      60 |        100 |        99.88 |           0.2 |           0.5 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V3_SWARM_COORD    |      60 |        100 |        99.87 |           0.3 |           0.7 |           0.1 |
-| S2_WALLCLOCK_DRIFT     | V4B_HYBRID_ADV_ON |      60 |        100 |        99.85 |           9.8 |          27.2 |          26.5 |
-| S3_IND_MAINT           | V2_RHC_ASTAR      |      60 |        100 |        99.27 |          18.4 |          93.1 |          76.8 |
-| S3_IND_MAINT           | V2_SEARCH_HORIZON |      60 |        100 |        99.27 |          17.9 |          92.7 |          71.5 |
-| S3_IND_MAINT           | V3_SWARM_COORD    |      60 |        100 |        99.27 |          18.7 |          99.3 |          76.3 |
-| S3_IND_MAINT           | V4B_HYBRID_ADV_ON |      60 |        100 |        99.27 |          22.7 |         119   |         100.1 |
-| S3_IND_MAINT           | V1_RULES_FSM#AA1  |      60 |        100 |        99.25 |           0.1 |           1.2 |           0.1 |
-| S3_IND_MAINT           | V1_RULES_FSM#AA2  |      60 |        100 |        99.25 |           0.1 |           1.6 |           0.1 |
-| S4_PARTIAL_OBS         | V1_RULES_FSM#AA1  |      60 |        100 |        99.61 |           0.1 |           0.4 |           0.1 |
-| S4_PARTIAL_OBS         | V1_RULES_FSM#AA2  |      60 |        100 |        99.61 |           0.1 |           0.4 |           0.1 |
-| S4_PARTIAL_OBS         | V2_RHC_ASTAR      |      60 |        100 |        99.61 |           0.2 |           0.5 |           0.1 |
-| S4_PARTIAL_OBS         | V2_SEARCH_HORIZON |      60 |        100 |        99.61 |           0.2 |           0.5 |           0.1 |
-| S4_PARTIAL_OBS         | V3_SWARM_COORD    |      60 |        100 |        99.61 |           0.3 |           0.8 |           0.1 |
-| S4_PARTIAL_OBS         | V4B_HYBRID_ADV_ON |      60 |        100 |        99.61 |          10.2 |          30.9 |          23   |
-| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA1  |      60 |        100 |        99.24 |           0.1 |           0.9 |           0.2 |
-| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA2  |      60 |        100 |        99.24 |           0.1 |           0.3 |           0.1 |
-| S5_HIDDEN_BREAKDOWN    | V2_RHC_ASTAR      |      60 |         90 |        91.26 |          19.4 |          52.4 |          56.4 |
-| S5_HIDDEN_BREAKDOWN    | V2_SEARCH_HORIZON |      60 |         90 |        91.26 |          20   |          51   |          57.1 |
-| S5_HIDDEN_BREAKDOWN    | V3_SWARM_COORD    |      60 |         90 |        91.26 |          20.3 |          59.6 |          56.8 |
-| S5_HIDDEN_BREAKDOWN    | V4B_HYBRID_ADV_ON |      60 |         90 |        91.26 |          24.4 |          76.9 |          60.4 |
-| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA1  |      60 |        100 |        99.86 |           0.1 |           0.4 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA2  |      60 |        100 |        99.86 |           0.1 |           0.2 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V2_RHC_ASTAR      |      60 |        100 |        99.86 |           0.3 |           0.7 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V2_SEARCH_HORIZON |      60 |        100 |        99.86 |           0.3 |           0.8 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V3_SWARM_COORD    |      60 |        100 |        99.86 |           0.4 |           0.9 |           0.1 |
-| S6_HIDDEN_REV_CONFLICT | V4B_HYBRID_ADV_ON |      60 |        100 |        99.86 |          11.1 |          34.8 |          20.8 |
-| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA1  |      60 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA2  |      60 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V2_RHC_ASTAR      |      60 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V2_SEARCH_HORIZON |      60 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S7_HIDDEN_ACK_IFACE    | V3_SWARM_COORD    |      60 |        100 |        99.72 |           0.4 |           0.9 |           0.2 |
-| S7_HIDDEN_ACK_IFACE    | V4B_HYBRID_ADV_ON |      60 |        100 |        99.72 |          13.5 |          33.9 |          23.9 |
-| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA1  |      60 |        100 |        99.72 |           0.1 |           0.8 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA2  |      60 |        100 |        99.72 |           0.1 |           0.1 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V2_RHC_ASTAR      |      60 |        100 |        99.72 |           0.3 |           0.6 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V2_SEARCH_HORIZON |      60 |        100 |        99.72 |           0.3 |           0.5 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V3_SWARM_COORD    |      60 |        100 |        99.72 |           0.4 |           0.9 |           0.1 |
-| S8_HIDDEN_RESERVE_ONLY | V4B_HYBRID_ADV_ON |      60 |        100 |        99.72 |          12.5 |          28.1 |          23.2 |
+| S1_TURN_MISSION        | V1_RULES_FSM#AA1  |      60 |        100 |        99.72 |           0.1 |           0.2 |           0.2 |
+| S1_TURN_MISSION        | V1_RULES_FSM#AA2  |      60 |        100 |        99.72 |           0.1 |           0.2 |           0.2 |
+| S1_TURN_MISSION        | V2_RHC_ASTAR      |      60 |        100 |        99.72 |           0.3 |           2.5 |           0.2 |
+| S1_TURN_MISSION        | V2_SEARCH_HORIZON |      60 |        100 |        99.72 |           0.3 |           1.1 |           0.2 |
+| S1_TURN_MISSION        | V3_SWARM_COORD    |      60 |        100 |        99.72 |           0.5 |           1.1 |           0.2 |
+| S1_TURN_MISSION        | V4B_HYBRID_ADV_ON |      60 |        100 |        99.72 |          13.1 |          31.3 |          35.7 |
+| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA1  |      60 |        100 |        99.89 |           0.1 |           0.2 |           0.1 |
+| S2_WALLCLOCK_DRIFT     | V1_RULES_FSM#AA2  |      60 |        100 |        99.89 |           0.1 |           0.2 |           0.2 |
+| S2_WALLCLOCK_DRIFT     | V2_RHC_ASTAR      |      60 |        100 |        99.88 |           0.3 |           1.1 |           0.2 |
+| S2_WALLCLOCK_DRIFT     | V2_SEARCH_HORIZON |      60 |        100 |        99.88 |           0.3 |           1.4 |           0.2 |
+| S2_WALLCLOCK_DRIFT     | V3_SWARM_COORD    |      60 |        100 |        99.87 |           0.4 |           1   |           0.2 |
+| S2_WALLCLOCK_DRIFT     | V4B_HYBRID_ADV_ON |      60 |        100 |        99.85 |          11.5 |          34.5 |          26.3 |
+| S3_IND_MAINT           | V2_RHC_ASTAR      |      60 |        100 |        99.28 |          22.4 |          73.4 |          41.7 |
+| S3_IND_MAINT           | V2_SEARCH_HORIZON |      60 |        100 |        99.28 |          21.5 |          69.7 |          40.5 |
+| S3_IND_MAINT           | V3_SWARM_COORD    |      60 |        100 |        99.28 |          23   |          70.3 |          43.1 |
+| S3_IND_MAINT           | V4B_HYBRID_ADV_ON |      60 |        100 |        99.28 |          28.8 |         102.2 |          78.8 |
+| S3_IND_MAINT           | V1_RULES_FSM#AA1  |      60 |        100 |        99.25 |           0.1 |           2.8 |           0.2 |
+| S3_IND_MAINT           | V1_RULES_FSM#AA2  |      60 |        100 |        99.25 |           0.1 |           4.4 |           0.2 |
+| S4_PARTIAL_OBS         | V1_RULES_FSM#AA1  |      60 |        100 |        99.61 |           0.1 |           0.6 |           0.2 |
+| S4_PARTIAL_OBS         | V1_RULES_FSM#AA2  |      60 |        100 |        99.61 |           0.1 |           0.2 |           0.1 |
+| S4_PARTIAL_OBS         | V2_RHC_ASTAR      |      60 |        100 |        99.61 |           0.3 |           1.9 |           0.2 |
+| S4_PARTIAL_OBS         | V2_SEARCH_HORIZON |      60 |        100 |        99.61 |           0.3 |           2   |           0.2 |
+| S4_PARTIAL_OBS         | V3_SWARM_COORD    |      60 |        100 |        99.61 |           0.4 |           1.4 |           0.2 |
+| S4_PARTIAL_OBS         | V4B_HYBRID_ADV_ON |      60 |        100 |        99.61 |          12.2 |          50   |          27.1 |
+| S5_HIDDEN_BREAKDOWN    | V2_RHC_ASTAR      |      60 |        100 |        99.33 |          22.8 |          79.3 |          35.7 |
+| S5_HIDDEN_BREAKDOWN    | V2_SEARCH_HORIZON |      60 |        100 |        99.33 |          22.8 |          59.6 |          36.7 |
+| S5_HIDDEN_BREAKDOWN    | V3_SWARM_COORD    |      60 |        100 |        99.33 |          22.4 |          66.4 |          38.3 |
+| S5_HIDDEN_BREAKDOWN    | V4B_HYBRID_ADV_ON |      60 |        100 |        99.33 |          28.3 |          92.5 |          69   |
+| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA1  |      60 |        100 |        99.24 |           0.1 |           2.8 |           0.2 |
+| S5_HIDDEN_BREAKDOWN    | V1_RULES_FSM#AA2  |      60 |        100 |        99.24 |           0.1 |           2.6 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA1  |      60 |        100 |        99.86 |           0.1 |           0.4 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V1_RULES_FSM#AA2  |      60 |        100 |        99.86 |           0.1 |           0.9 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V2_RHC_ASTAR      |      60 |        100 |        99.86 |           0.4 |           2.7 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V2_SEARCH_HORIZON |      60 |        100 |        99.86 |           0.4 |           4.5 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V3_SWARM_COORD    |      60 |        100 |        99.86 |           0.5 |           1.2 |           0.2 |
+| S6_HIDDEN_REV_CONFLICT | V4B_HYBRID_ADV_ON |      60 |        100 |        99.86 |          14.5 |          39.1 |          32.1 |
+| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA1  |      60 |        100 |        99.72 |           0.1 |           0.3 |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V1_RULES_FSM#AA2  |      60 |        100 |        99.72 |           0.1 |           1.3 |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V2_RHC_ASTAR      |      60 |        100 |        99.72 |           0.4 |           1.5 |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V2_SEARCH_HORIZON |      60 |        100 |        99.72 |           0.4 |           3.7 |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V3_SWARM_COORD    |      60 |        100 |        99.72 |           0.5 |           0.8 |           0.2 |
+| S7_HIDDEN_ACK_IFACE    | V4B_HYBRID_ADV_ON |      60 |        100 |        99.72 |          15.6 |          48.5 |          33   |
+| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA1  |      60 |        100 |        99.72 |           0.1 |           0.2 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V1_RULES_FSM#AA2  |      60 |        100 |        99.72 |           0.1 |           0.3 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V2_RHC_ASTAR      |      60 |        100 |        99.72 |           0.3 |           1.7 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V2_SEARCH_HORIZON |      60 |        100 |        99.72 |           0.3 |           0.9 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V3_SWARM_COORD    |      60 |        100 |        99.72 |           0.4 |           1.1 |           0.2 |
+| S8_HIDDEN_RESERVE_ONLY | V4B_HYBRID_ADV_ON |      60 |        100 |        99.72 |          14.3 |          44.7 |          36.3 |
 
 ## V2 Repair & Improvement Addendum
 

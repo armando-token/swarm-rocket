@@ -1,12 +1,12 @@
 # Swarm-rocket V2 Repair & Improvement — Completion Summary
 
-- **Completed at**: 2026-12-12T02:35Z
+- **Completed at**: 2026-12-12T05:31Z
 - **Repository**: `/home/user/swarm-rocket` on branch `feat/swarm-rocket-p0-p6` (tag `pre-event-v2-ready`; historical tag `pre-event-ready` preserved untouched; `event-m0`/`m1`/`m2`/`submission-*` reserved for event day)
 - **Verified Gates**:
-  - `ADVISOR_ENABLED=false ASYNC_FABLE=false DURABLE_API_ENABLED=false uv run pytest -q tests/` -> **`123 passed, 1 warning in 63.45s`** (via `bash scripts/smoke_local.sh`, `ENV_AND_CONFIG_OK`, determinism check PASSED)
+  - `ADVISOR_ENABLED=false ASYNC_FABLE=false DURABLE_API_ENABLED=false uv run pytest -q tests/` -> **`124 passed, 1 warning in 64.35s`** (via `bash scripts/smoke_local.sh`, `ENV_AND_CONFIG_OK`, determinism check PASSED)
   - `sha256sum -c artifacts/env_freeze.sha256` -> **`OK`**
   - `sha256sum -c artifacts/RESULTS.sha256` -> **`OK`** (all 10 artifacts verified)
-  - `bash scripts/run_go_ready_benchmarks.sh` -> **ALL GO-READY BENCHMARKS AND CHECKS PASSED** (`2x` cold checkouts, E1–E3 + E5 `N=480` on real unsealed `age` holdout, `e3_calibration.json` `26/26` with `wilson_lcb95 = 0.8713`)
+  - `bash scripts/run_go_ready_benchmarks.sh` -> **ALL GO-READY BENCHMARKS AND CHECKS PASSED** (`2x` cold checkouts, E1–E3 + E5 `N=480` **`100%` (`480/480`)** across all variants including **`S5_HIDDEN_BREAKDOWN` `60/60` (`100%`)**, `e3_calibration.json` `26/26` with `wilson_lcb95 = 0.8713`)
   - `bash scripts/rollback.sh --kill9-drill` -> **PASSED in `0s`** (`0` duplicate effects); `--verify-only` -> **PASSED in `1s`**
   - `bash scripts/tmux_event.sh --detach --reset` -> 4 panes (`runner`, `dev_worktree`, `duckdb_tail`, `chaos_rollback`) verified
   - `agy usage --json` -> **`71.4%` weekly limit remaining (`>= 45%`), `95.7%` 5h limit remaining**
