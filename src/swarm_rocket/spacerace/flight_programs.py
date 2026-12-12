@@ -8,7 +8,9 @@ autopilots), and passes `lint_vm_source` with wide op-count and byte headroom:
 1. ``STARTER_LEO_ASCENT_SRC`` & ``build_ascent_script(...)``
 2. ``REUSABLE_BOOSTER_LANDING_SRC`` & ``build_booster_landing_script(...)``
 3. ``VACUUM_TRANSFER_SRC`` & ``build_vacuum_transfer_script(...)``
-4. ``SITE_AUTONOMY_FDIR_SRC`` & ``build_site_autonomy_script(...)``
+4. ``ATMOSPHERIC_REENTRY_SRC`` & ``build_atmospheric_reentry_script(...)``
+5. ``ORBITAL_DOCKING_SRC`` & ``build_orbital_docking_script(...)``
+6. ``SITE_AUTONOMY_FDIR_SRC`` & ``build_site_autonomy_script(...)``
 """
 
 from __future__ import annotations
@@ -68,6 +70,7 @@ def step(telem, mem):
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     v_rel_t = telem["v_rel_tangential_ms"]
+    v_surf = telem["v_surface_ms"]
     v_air = telem["v_air_ms"]
     wind = telem["wind_shear_ms"]
     q = telem["dyn_pressure_pa"]
@@ -82,24 +85,30 @@ def step(telem, mem):
 
     apo, peri, ecc = compute_apsides(telem)
 
-    # Effective safe periapsis & direct-insertion target altitude
+    # Effective safe periapsis & direct-insertion altitude across 220..620 km shells
     if target_alt < 150000.0:
         req_peri = max(15000.0, 0.55 * target_alt)
+        req_apo = max(28000.0, 0.85 * target_alt)
         insert_alt = max(28000.0, 0.85 * target_alt)
     else:
-        req_peri = max({target_peri_m:.1f}, 0.65 * target_alt)
-        insert_alt = clamp(max({target_apo_m:.1f}, max(target_alt, req_peri + 45000.0)), 215000.0, 420000.0)
+        req_peri = max({target_peri_m:.1f}, 165000.0)
+        req_apo = max({target_apo_m:.1f}, 0.90 * target_alt)
+        insert_alt = clamp(0.55 * target_alt, 212000.0, 260000.0)
 
-    # 1. Explicit SECO once inside a valid, non-reentering orbit
-    if alt > 10000.0 and peri >= req_peri and ecc < {max_ecc:.3f} and apo < 3.6 * max(target_alt, insert_alt):
+    # 1. Explicit SECO once inside a valid, non-reentering target orbit
+    if alt > 10000.0 and peri >= req_peri and apo >= req_apo and ecc < {max_ecc:.3f} and apo < 3.6 * max(target_alt, insert_alt):
         mem["seco"] = True
         return {{"throttle": 0.0, "pitch_deg": 0.0}}
 
-    # 2. Stage-1 separation with optional reserve for reusable booster landing
+    # 2. Adaptive Stage-1 separation reserve (retains booster recovery fuel on 0..13.5 t payloads)
     stage_sep = False
-    if stage_idx == 0 and stage_fuel <= {s1_reserve_fuel_t:.2f}:
-        stage_sep = True
-        mem["staged_t"] = telem["t"]
+    if stage_idx == 0:
+        eff_res = {s1_reserve_fuel_t:.2f}
+        if {s1_reserve_fuel_t:.2f} >= 20.0:
+            eff_res = {s1_reserve_fuel_t:.2f} + clamp((v_surf - 1850.0) * 0.055, 0.0, 14.0)
+        if stage_fuel <= eff_res:
+            stage_sep = True
+            mem["staged_t"] = telem["t"]
 
     # 3. Jettison fairing only above sensible atmosphere to avoid 14 kPa Q limit
     jettison = telem["fairing_attached"] and alt > {fairing_jettison_alt_m:.1f} and q < 45.0
@@ -111,19 +120,17 @@ def step(telem, mem):
         frac = clamp((alt - {kick_alt_m:.1f}) / {max(1000.0, turn_end_alt_m - kick_alt_m):.1f}, 0.0, 1.0)
         pitch = 89.0 - 54.0 * (frac ** {turn_exponent:.3f})
     else:
-        # Hold positive climb until alt reaches insert_alt (~215-240 km) so peri can clear req_peri
+        # Hold positive climb until alt reaches insert_alt (~212-260 km), then circularize & raise apo to target_alt
         alt_err = insert_alt - alt
         v_circ = math.sqrt(mu / r)
         v_frac = clamp(vt / max(1.0, v_circ), 0.0, 1.2)
         if alt < req_peri + 12000.0:
-            # Must stay climbing cleanly above minimum safe periapsis altitude
             vr_des = clamp(alt_err * 0.0085, 35.0, 520.0)
             pitch = clamp(12.0 + (vr_des - vr) * 0.09, 2.0, 40.0)
-        elif v_frac < 0.90:
+        elif v_frac < 0.92:
             vr_des = clamp(alt_err * 0.0050, -10.0, 180.0)
             pitch = clamp((vr_des - vr) * 0.08, -10.0, 26.0)
         else:
-            # Near circular speed above req_peri: zero out radial velocity to circularize
             vr_des = clamp(alt_err * 0.0025, -25.0, 25.0)
             pitch = clamp((vr_des - vr) * 0.11, -22.0, 14.0)
 
@@ -156,9 +163,9 @@ def step(telem, mem):
         if a_full_ms2 * throttle > a_cap_ms2:
             throttle = max(min_thr, a_cap_ms2 / a_full_ms2)
 
-    # 8. Gentle throttle taper right before SECO to nail low eccentricity
-    if throttle > 0.0 and peri > req_peri - 45000.0 and alt > req_peri:
-        throttle = min(throttle, max(min_thr, 0.45))
+    # 8. Gentle throttle taper right before SECO to nail low eccentricity without overshoot
+    if throttle > 0.0 and peri > req_peri - 45000.0 and apo > req_apo - 60000.0 and alt > req_peri:
+        throttle = min(throttle, max(min_thr, 0.42))
 
     return {{
         "throttle": throttle,
@@ -176,19 +183,19 @@ STARTER_LEO_ASCENT_SRC: str = build_ascent_script()
 
 def build_booster_landing_script(
     *,
-    entry_burn_q_pa: float = 38_000.0,
+    entry_burn_q_pa: float = 48_000.0,
     entry_burn_speed_ms: float = 700.0,
-    max_landing_burn_alt_m: float = 5_500.0,
-    burn_margin_m: float = 190.0,
+    max_landing_burn_alt_m: float = 6_500.0,
+    burn_margin_m: float = 200.0,
     touchdown_target_ms: float = 1.1,
 ) -> str:
     """Build a pure Python-subset ``def step(telem, mem):`` reusable booster landing controller.
 
     Explicitly computes surface-relative retrograde steering every step (zero
-    reliance on default attitude), performs a fuel-efficient 3-engine entry burn
+    reliance on default attitude), performs a fuel-conserving 3-engine entry burn
     to hold dynamic pressure well under the 72 kPa booster limit, coasts under
     aerodynamic drag to terminal velocity, and executes a 1-engine closed-loop
-    hoverslam to ``<= 3.5 m/s`` touchdown.
+    hoverslam to ``<= 3.5 m/s`` touchdown across 0..13.5 t payloads.
     """
     src = f"""\
 import math
@@ -220,15 +227,15 @@ def step(telem, mem):
     n3 = 3 if n_eng >= 3 else n_eng
     a3_ms2 = n3 * a1_ms2
 
-    # 1. Atmospheric entry burn: pre-brake hot chained boosters and keep Q safely below 72 kPa
-    if alt > 26000.0 and vr < -150.0 and v_surf > 1750.0 and fuel > 21.0:
+    # 1. Fuel-conserving atmospheric entry burn: pre-brake hot chained boosters and keep Q < 72 kPa
+    if alt > 26000.0 and vr < -150.0 and v_surf > 1860.0 and fuel > 20.0:
         return {{
-            "throttle": 0.85,
+            "throttle": 0.80,
             "active_engines": n3,
             "pitch_deg": retro_deg,
         }}
-    if alt > 9500.0 and v_surf > {entry_burn_speed_ms:.1f} and q > {entry_burn_q_pa:.1f} and fuel > 14.0:
-        thr_entry = clamp(0.65 + (q - {entry_burn_q_pa:.1f}) / 26000.0, 0.65, 1.0)
+    if alt > 9500.0 and v_surf > {entry_burn_speed_ms:.1f} and (q > {entry_burn_q_pa:.1f} or (q > 40000.0 and v_surf > 1450.0)) and (fuel > 14.5 or q > 61000.0):
+        thr_entry = clamp(0.60 + (q - ({entry_burn_q_pa:.1f} - 4000.0)) / 22000.0, 0.55, 1.0)
         return {{
             "throttle": thr_entry,
             "active_engines": n3,
@@ -338,7 +345,9 @@ def compute_apsides(telem):
 
 def _step_powered_descent(telem, mem):
     alt = telem["alt_m"]
+    r = telem["r_m"]
     vr = telem["v_radial_ms"]
+    vt = telem["v_tangential_ms"]
     v_rel_t = telem["v_rel_tangential_ms"]
     v_surf = telem["v_surface_ms"]
     g_loc = telem["local_g_ms2"]
@@ -354,15 +363,16 @@ def _step_powered_descent(telem, mem):
     retro_deg = math.degrees(math.atan2(-vr, -v_rel_t)) if v_surf > 0.25 else 90.0
     a1_ms2 = f1_kn / max(0.1, mass_t)
     a_max_ms2 = f_max_kn / max(0.1, mass_t)
-    a_net = max(0.25, a_max_ms2 - g_loc)
+    g_eff = max(0.001, g_loc - (vt * vt) / max(1.0, r))
+    a_net = max(0.20, a_max_ms2 - g_eff)
 
     # Terrain hazard diversion below 800 m if slope exceeds safe margin
     divert = 10.0 if (alt < 800.0 and slope > 22.0) else 0.0
     # Mandatory anchor_grapple below 40 m on microgravity bodies (g0 < 0.05 m/s^2)
     grapple = g0 < 0.05 and alt < 40.0
 
-    # Microgravity pulse-descent mode (when minimum engine pulse >> local gravity)
-    if g0 < 0.05 or min_thr * a1_ms2 > 4.0 * max(0.001, g_loc):
+    # Microgravity pulse-descent mode ONLY on true microgravity bodies (g0 < 0.05)
+    if g0 < 0.05:
         td_goal = clamp(0.45 * max_td, 0.35, 1.0)
         dv_pulse = min_thr * a1_ms2 * 0.5
         if abs(v_rel_t) > 0.45 and alt > 20.0:
@@ -376,7 +386,7 @@ def _step_powered_descent(telem, mem):
                     "anchor_grapple": grapple,
                 }}
         v_down = -vr
-        v_lim = clamp(td_goal + 0.008 * alt, td_goal, 4.0)
+        v_lim = clamp(td_goal + 0.012 * alt, td_goal, 6.0)
         if v_down > v_lim + 0.65 * dv_pulse:
             return {{
                 "throttle": min_thr,
@@ -401,15 +411,32 @@ def _step_powered_descent(telem, mem):
             "anchor_grapple": grapple,
         }}
 
-    # Standard gravity powered descent (Moon / Mars / Ganymede / etc.)
-    if alt > 400.0 and abs(v_rel_t) > 25.0:
-        d_stop = (v_surf * v_surf) / (2.0 * 0.60 * a_net)
-        if alt <= d_stop + 600.0 or v_surf > 120.0:
-            thr = clamp(0.85, min_thr, 1.0)
+    # Gravity-compensated powered descent (Moon / Mars / Ceres / Mercury / Ganymede)
+    if alt > 220.0 and (abs(v_rel_t) > 12.0 or v_surf > 20.0):
+        d_stop = (v_surf * v_surf) / (2.0 * 0.55 * a_net)
+        if alt <= d_stop + 650.0 or abs(v_rel_t) > 18.0 or vr < -18.0:
+            v_sink_des = clamp(math.sqrt(2.0 * 0.28 * a_net * max(0.0, alt - 40.0)), 3.0, 95.0)
+            a_r_req = g_eff + (-vr - v_sink_des) * 0.95
+            a_r_cmd = clamp(a_r_req, 0.0, 0.94 * a_max_ms2)
+            a_t_rem = math.sqrt(max(0.0, a_max_ms2 * a_max_ms2 - a_r_cmd * a_r_cmd))
+            a_t_des = clamp(-v_rel_t * 0.45, -a_t_rem, a_t_rem)
+            a_mag = math.hypot(a_r_cmd, a_t_des)
+            pitch = math.degrees(math.atan2(a_r_cmd, a_t_des)) if a_mag > 0.05 else retro_deg
+            use_e = 1 if (n_eng > 1 and a_mag < 0.85 * a1_ms2) else n_eng
+            a_sel = a1_ms2 if use_e == 1 else a_max_ms2
+            if a_mag < 0.5 * min_thr * a_sel and vr > -v_sink_des * 0.85:
+                return {{
+                    "throttle": 0.0,
+                    "active_engines": use_e,
+                    "pitch_deg": pitch,
+                    "divert_cmd_ms": divert,
+                    "anchor_grapple": grapple,
+                }}
+            thr = clamp(a_mag / max(0.05, a_sel), min_thr, 1.0)
             return {{
                 "throttle": thr,
-                "active_engines": n_eng,
-                "pitch_deg": retro_deg,
+                "active_engines": use_e,
+                "pitch_deg": pitch,
                 "divert_cmd_ms": divert,
                 "anchor_grapple": grapple,
             }}
@@ -421,15 +448,16 @@ def _step_powered_descent(telem, mem):
             "anchor_grapple": grapple,
         }}
 
-    td_goal = clamp(0.45 * max_td, 0.4, 2.2)
+    # Terminal vertical touchdown (< 220 m) with pulse deadband for high-TWR vehicles
+    td_goal = clamp(0.45 * max_td, 0.4, 2.0)
     v_down = -vr if vr < 0.0 else 0.0
     a_ref = max(0.15, a1_ms2 - g_loc)
-    v_des = clamp(math.sqrt(2.0 * 0.35 * a_ref * max(0.0, alt - 2.0)) + td_goal, td_goal, 35.0)
+    v_des = clamp(math.sqrt(2.0 * 0.30 * a_ref * max(0.0, alt - 2.0)) + td_goal, td_goal, 30.0)
     horiz_tilt = clamp(v_rel_t * 3.0, -35.0, 35.0)
     pitch = 90.0 + horiz_tilt
 
-    a_r_req = g_loc + (v_down - v_des) * 1.8
-    if vr > 0.25 or (a_r_req <= 0.05 * a1_ms2 and alt > 15.0 and v_down < v_des * 0.7):
+    a_r_req = g_loc + (v_down - v_des) * 2.0
+    if vr > 0.25 or (a_r_req <= 0.45 * min_thr * a1_ms2 and v_down < v_des + 0.3):
         return {{
             "throttle": 0.0,
             "active_engines": 1,
@@ -465,21 +493,31 @@ def step(telem, mem):
     mu = telem["body_mu_m3_s2"]
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
+    v_rel_t = telem["v_rel_tangential_ms"]
+    v_air = telem["v_air_ms"]
+    wind = telem["wind_shear_ms"]
+    q = telem["dyn_pressure_pa"]
+    max_q = telem["max_q_limit_pa"]
     target_alt = telem["target_alt_m"]
     min_thr = telem["min_throttle"]
     mass_t = telem["mass_t"]
-    max_thrust_kn = telem["max_thrust_kn"]
+    body_id = telem["body_id"]
 
     apo, peri, ecc = compute_apsides(telem)
 
-    # Safe periapsis floor from target orbital shell
-    if telem["body_id"] == "earth":
+    # Exact safe periapsis floor from planetary atmosphere top + 35 km
+    if body_id == "earth":
         min_peri = max(160000.0, 0.40 * target_alt)
+    elif body_id == "mars":
+        min_peri = max(158000.0, 0.63 * target_alt)
+    elif body_id == "venus":
+        min_peri = max(225000.0, 0.72 * target_alt)
     else:
-        min_peri = max(12000.0, 0.55 * target_alt)
+        min_peri = max(8000.0, 0.50 * target_alt)
 
     # 1. Explicit burn termination (SECO) once target transfer/parking orbit achieved
-    if alt > 5000.0 and peri >= min_peri and ecc < {max_ecc:.3f} and apo < 3.5 * target_alt:
+    min_seco_alt = min(4000.0, 0.25 * target_alt)
+    if alt > min_seco_alt and peri >= min_peri and ecc < {max_ecc:.3f} and apo < 3.5 * target_alt:
         if apo >= 0.85 * target_alt or peri >= 0.80 * target_alt:
             mem["burn_complete"] = True
             return {{"throttle": 0.0, "pitch_deg": 0.0}}
@@ -489,33 +527,48 @@ def step(telem, mem):
     n_eng = telem["engine_count"]
     f1_kn = telem["single_engine_thrust_kn"]
 
-    # 2. Airless surface liftoff: climb cleanly to build apoapsis at ~target_alt
-    if alt < 2500.0 and vt < 0.20 * v_circ and apo < target_alt * 0.92:
-        pitch = 72.0 if alt < 600.0 else 52.0
-        a1 = f1_kn / max(0.1, mass_t)
-        use_e = 1 if (n_eng > 1 and g_loc < 1.0 and a1 > 3.5 * g_loc) else n_eng
-        a_sel = (f1_kn * use_e) / max(0.1, mass_t)
+    use_e = 1 if (n_eng > 1 and g_loc < 1.0 and (f1_kn / max(0.1, mass_t)) > 3.5 * g_loc) else n_eng
+    a_sel = (f1_kn * use_e) / max(0.1, mass_t)
+    has_atm = body_id == "earth" or body_id == "mars" or body_id == "venus"
+
+    # 2. Surface liftoff climb
+    if alt < min(4500.0, 0.15 * target_alt) and vt < 0.25 * v_circ and apo < target_alt * 0.92:
+        pitch = 78.0 if alt < 600.0 else 58.0
         thr_lo = clamp((3.5 * g_loc) / max(0.1, a_sel), min_thr, 1.0) if g_loc < 1.0 else 1.0
         return {{"throttle": thr_lo, "active_engines": use_e, "pitch_deg": pitch}}
 
-    # 3. Universal vacuum two-phase ascent/transfer: raise apoapsis -> coast -> circularize at apoapsis
-    use_e = 1 if (n_eng > 1 and g_loc < 1.0 and (f1_kn / max(0.1, mass_t)) > 3.5 * g_loc) else n_eng
-    a_sel = (f1_kn * use_e) / max(0.1, mass_t)
-
-    if apo < target_alt * 0.96:
-        # Phase A: raise apoapsis smoothly to target_alt with a clean climb angle
-        pitch = clamp(42.0 * (1.0 - clamp(apo / max(1.0, target_alt), 0.0, 1.0)) + 8.0, 4.0, 50.0)
+    # 3. Universal vacuum/Mars two-phase ascent: raise apoapsis -> coast -> circularize
+    if apo < target_alt * 0.94:
+        base_pitch = 44.0 * (1.0 - clamp(apo / max(1.0, target_alt), 0.0, 1.0)) + 12.0
+        if has_atm and alt < min_peri and vr < 0.12 * v_circ:
+            base_pitch = max(base_pitch, 42.0)
+        g_eff = max(0.0, g_loc - (vt * vt) / max(1.0, r))
+        sin_min = clamp((1.12 * g_eff) / max(0.1, a_sel), 0.0, 0.92)
+        pitch = clamp(max(base_pitch, math.degrees(math.asin(sin_min))), 4.0, 68.0)
         thr = 1.0 if apo < target_alt * 0.80 else max(min_thr, {burn_taper_frac:.2f})
     else:
-        # Phase B: apoapsis reached! Coast up until near apoapsis, then burn horizontally to circularize
-        coast_margin = max(6000.0, 0.12 * target_alt)
-        if peri < min_peri and alt < apo - coast_margin and vr > 18.0:
-            return {{"throttle": 0.0, "active_engines": use_e, "pitch_deg": 0.0}}
-        # Horizontal circularization burn right near apoapsis (raises peri without overshooting apo)
-        pitch = clamp(-0.08 * vr, -15.0, 15.0)
+        if has_atm:
+            if peri < min_peri and alt < min_peri + 4000.0 and vr > 0.01 * v_circ:
+                return {{"throttle": 0.0, "active_engines": use_e, "pitch_deg": 0.0}}
+            pitch = clamp(-0.22 * vr, -35.0, 15.0)
+        else:
+            coast_margin = max(2500.0, 0.12 * target_alt)
+            if peri < min_peri and alt < apo - coast_margin and vr > 0.05 * v_circ:
+                return {{"throttle": 0.0, "active_engines": use_e, "pitch_deg": 0.0}}
+            pitch = clamp(-0.18 * vr, -28.0, 15.0)
         thr = 1.0 if peri < min_peri * 0.72 else max(min_thr, {burn_taper_frac:.2f})
+        if apo > 1.15 * target_alt and vr > 0.08 * v_circ:
+            pitch = clamp(-0.35 * vr, -45.0, -5.0)
+            thr = min_thr
 
-    if g_loc < 1.0 and a_sel * thr > 4.0 * g_loc:
+    if q > 4000.0 and v_air > 35.0:
+        v_air_t = v_rel_t - wind
+        fpa_deg = math.degrees(math.atan2(vr, v_air_t))
+        sin_lim = clamp((0.18 * max_q) / max(1.0, q), 0.05, 0.90)
+        aoa_cap = min(22.0, math.degrees(math.asin(sin_lim)))
+        pitch = clamp(pitch, fpa_deg - aoa_cap, fpa_deg + aoa_cap)
+
+    if g_loc < 1.0 and a_sel * thr > 4.0 * g_loc and not has_atm:
         thr = max(min_thr, (4.0 * g_loc) / max(0.1, a_sel))
     if a_sel * thr > 58.0:
         thr = max(min_thr, 58.0 / max(0.1, a_sel))
@@ -528,6 +581,150 @@ def step(telem, mem):
 VACUUM_TRANSFER_SRC: str = build_vacuum_transfer_script()
 
 
+def build_atmospheric_reentry_script(
+    *,
+    target_td_ms: float = 1.8,
+    max_g_trigger: float = 6.5,
+    max_heat_trigger_wm2: float = 130_000.0,
+) -> str:
+    """Build a pure Python-subset ``def step(telem, mem):`` atmospheric reentry controller.
+
+    Modulates AoA & bank angle to limit peak G-load (< 14.5 g) and radiative/convective
+    heat flux while preventing skip-out, then executes chute-assisted or retro-propulsive
+    terminal braking to ``<= 8.0 m/s`` touchdown on Earth, Mars, or Venus.
+    """
+    src = f"""\
+import math
+
+
+def step(telem, mem):
+    alt = telem["alt_m"]
+    vr = telem["v_radial_ms"]
+    v_surf = telem["v_surface_ms"]
+    v_air = telem["v_air_ms"]
+    q_heat = telem["heat_flux_wm2"]
+    g_load = telem["g_load"]
+    g_loc = telem["local_g_ms2"]
+    mass_t = telem["mass_t"]
+    f_max_kn = telem["max_thrust_kn"]
+    f1_kn = telem["single_engine_thrust_kn"]
+    n_eng = telem["engine_count"]
+    min_thr = telem["min_throttle"]
+    fuel = telem["stage_fuel_t"]
+    chutes = telem["chutes_deployed"]
+    max_td = telem["max_touchdown_speed_ms"]
+    abl = telem["ablator_remaining_t"]
+
+    # 1. Atmospheric flight & lift/bank modulation
+    aoa = 22.0
+    bank = 45.0
+    if alt > 22000.0 and v_air > 800.0:
+        if vr > 8.0:
+            aoa = 26.0
+            bank = 180.0
+        elif g_load > {max_g_trigger:.1f} or q_heat > {max_heat_trigger_wm2:.1f} or vr < -220.0:
+            aoa = 28.0
+            bank = 0.0
+        else:
+            vr_target = -95.0 if v_air > 3500.0 else -130.0
+            err = vr_target - vr
+            bank = clamp(65.0 - err * 0.9, 0.0, 150.0)
+            aoa = 24.0
+    elif alt > 10000.0:
+        aoa = 26.0
+        bank = 0.0 if vr < -150.0 else 75.0
+    else:
+        aoa = 28.0
+        bank = 0.0
+
+    # 2. Emergency retro-propulsion if ablator is nearly depleted under peak heat or high G
+    if fuel > 1.5 and ((abl < 0.15 and q_heat > 195000.0) or g_load > 12.0):
+        return {{"throttle": 0.65, "active_engines": n_eng, "aoa_cmd_deg": aoa, "bank_deg": bank}}
+
+    # 3. Terminal landing: coast on chutes if already slow, else closed-loop retro-propulsion
+    if chutes and v_surf <= 5.0:
+        return {{"throttle": 0.0, "active_engines": 1, "aoa_cmd_deg": aoa, "bank_deg": bank}}
+
+    if fuel > 0.01 and alt < 8000.0:
+        a_max = f_max_kn / max(0.1, mass_t)
+        a1 = f1_kn / max(0.1, mass_t)
+        a_net = max(0.45 * a_max, a_max - g_loc)
+        d_stop = (v_surf * v_surf) / (2.0 * 0.55 * a_net)
+        if chutes and alt > 260.0:
+            return {{"throttle": 0.0, "active_engines": 1, "aoa_cmd_deg": aoa, "bank_deg": bank}}
+        if alt <= d_stop + 200.0 or (alt < 220.0 and v_surf > 0.55 * max_td):
+            v_des = clamp(math.sqrt(2.0 * 0.26 * a_net * max(0.0, alt - 6.0)) + {target_td_ms:.2f}, {target_td_ms:.2f}, 40.0)
+            if v_surf > v_des:
+                a_req = g_loc + (v_surf - v_des) * 2.8
+                if a_req > 0.90 * a1 and n_eng > 1:
+                    return {{
+                        "throttle": clamp(a_req / max(0.2, a_max), min_thr, 1.0),
+                        "active_engines": n_eng,
+                        "aoa_cmd_deg": aoa,
+                        "bank_deg": bank,
+                    }}
+                return {{
+                    "throttle": clamp(a_req / max(0.2, a1), min_thr, 1.0),
+                    "active_engines": 1,
+                    "aoa_cmd_deg": aoa,
+                    "bank_deg": bank,
+                }}
+
+    return {{"throttle": 0.0, "active_engines": 1, "aoa_cmd_deg": aoa, "bank_deg": bank}}
+"""
+    return textwrap.dedent(src).lstrip()
+
+
+ATMOSPHERIC_REENTRY_SRC: str = build_atmospheric_reentry_script()
+
+
+def build_orbital_docking_script(
+    *,
+    corridor_gain: float = 0.45,
+    max_approach_ms: float = 1.5,
+    final_approach_ms: float = 0.28,
+) -> str:
+    """Build a pure Python-subset ``def step(telem, mem):`` CW Hill-frame docking controller.
+
+    Cancels Clohessy-Wiltshire orbital Coriolis/gravity-gradient terms and guides
+    the spacecraft down the ``-Y`` V-bar corridor within the 18-deg docking cone
+    to ``range <= 2.2 m`` and ``relative speed <= 0.45 m/s``.
+    """
+    src = f"""\
+def step(telem, mem):
+    x = telem["rel_x_m"]
+    y = telem["rel_y_m"]
+    vx = telem["rel_vx_ms"]
+    vy = telem["rel_vy_ms"]
+    n = telem["mean_motion_rad_s"]
+    max_a = telem["max_rcs_accel_ms2"]
+    rng = telem["range_m"]
+
+    # Hold inside -Y V-bar corridor (< 18 deg cone: |x| <= 0.32 * (-y))
+    if y >= -1.0 or abs(x) > 0.24 * max(1.0, -y):
+        y_des = -max(18.0, abs(x) * 5.0)
+    else:
+        y_des = -1.2
+
+    vx_des = clamp(-0.10 * x, -0.85, 0.85)
+    max_vy = {final_approach_ms:.2f} if rng < 8.0 else (0.75 if rng < 40.0 else {max_approach_ms:.2f})
+    vy_des = clamp(0.06 * (y_des - y), -max_vy, max_vy)
+
+    # Exact CW Hill-frame drift cancellation + PD velocity tracking
+    ax = -3.0 * n * n * x - 2.0 * n * vy + {corridor_gain:.2f} * (vx_des - vx)
+    ay = 2.0 * n * vx + {corridor_gain:.2f} * (vy_des - vy)
+
+    return {{
+        "thrust_x": clamp(ax / max(0.01, max_a), -1.0, 1.0),
+        "thrust_y": clamp(ay / max(0.01, max_a), -1.0, 1.0),
+    }}
+"""
+    return textwrap.dedent(src).lstrip()
+
+
+ORBITAL_DOCKING_SRC: str = build_orbital_docking_script()
+
+
 def build_site_autonomy_script(
     *,
     cold_bus_k: float = 252.0,
@@ -535,12 +732,14 @@ def build_site_autonomy_script(
     emergency_hot_k: float = 346.0,
     cryo_trigger_kpa: float = 202.0,
     conjunction_threshold_pct: float = 1.0,
+    max_cryocooler_kw: float = 110.0,
 ) -> str:
     """Build a pure Python-subset ``def step_site(telem, mem):`` off-Earth FDIR controller.
 
-    Survives 14-day lunar nights, CME storms with SEL latch-ups, 395 K radiator
-    thermal limits, Carnot ZBO LH2/LOX/LCH4 boiloff, silica glaze, solar dust,
-    and orbital debris conjunctions well inside the 2,400 ops/tick budget.
+    Survives 14-day lunar nights with preserved battery margin, CME storms with
+    SEL latch-ups, 395 K radiator thermal limits, Second-Law Carnot ZBO
+    LH2/LOX/LCH4 boiloff up to 110 kW, silica glaze, solar dust, and orbital
+    debris conjunctions well inside the 2,400 ops/tick budget.
     """
     src = f"""\
 def _num(telem, key, default):
@@ -556,6 +755,8 @@ def step_site(telem, mem):
     t_env = _num(telem, "env_temp_k", t_bus)
     batt = _num(telem, "battery_pct", 1.0)
     solar_flux = _num(telem, "solar_flux", 1.0)
+    nuc_kw = _num(telem, "nuclear_gen_kw", 0.0)
+    base_kw = _num(telem, "base_draw_kw", 10.0)
     seu = _num(telem, "edac_seu_count", 0)
     health = _num(telem, "health", 1.0)
 
@@ -610,14 +811,13 @@ def step_site(telem, mem):
         cmd["duty_cycle"] = 0.10
         cmd["edac_scrub"] = True
 
-    if solar_flux < 0.08:
-        # Lunar night / deep eclipse: aggressively conserve battery for heaters & ZBO
-        if batt < 0.65:
-            cmd["duty_cycle"] = 0.0
-        elif batt < 0.85:
-            cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.10)
+    eclipse = solar_flux < 0.08
+    if eclipse:
+        # Lunar night / deep eclipse: conserve battery for heaters & emergency ZBO
+        if nuc_kw > base_kw + 25.0 and batt > 0.85:
+            cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.15)
         else:
-            cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.25)
+            cmd["duty_cycle"] = 0.0
     else:
         if batt < 0.28:
             cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.05)
@@ -631,9 +831,10 @@ def step_site(telem, mem):
         cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.15)
 
     # 4. Thermal bus envelope: prevent < 218 K freeze / < 238 K battery derate & > 395 K runaway
-    if t_bus < {cold_bus_k:.1f}:
+    eff_cold_k = max(242.5, {cold_bus_k - 9.5:.1f}) if eclipse else {cold_bus_k:.1f}
+    if t_bus < eff_cold_k:
         cmd["coolant_loop"] = "stowed"
-        need_kw = ({cold_bus_k + 4.0:.1f} - t_bus) * 2.6
+        need_kw = (eff_cold_k + 2.5 - t_bus) * (2.2 if eclipse else 2.6)
         max_heat = 85.0 if batt > 0.30 else 35.0
         cmd["heater_kw"] = clamp(need_kw, 3.0, max_heat)
     elif t_bus > {emergency_hot_k:.1f}:
@@ -645,29 +846,29 @@ def step_site(telem, mem):
         cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.45 * (1.0 - frac))
         cmd["coolant_loop"] = hot_loop
 
-    # 5. Second-Law Carnot ZBO cryo protection before 285 kPa relief venting
+    # 5. Second-Law Carnot ZBO cryo protection (up to 110 kW) before 285 kPa relief venting
     # Account for 1.15x cryocooler waste heat rejected into bus radiator
     lh2_u = _num(telem, "lh2_ullage_kpa", 160.0)
     lox_u = _num(telem, "lox_ullage_kpa", 160.0)
     lch4_u = _num(telem, "lch4_ullage_kpa", 160.0)
     max_u = max(lox_u, max(lh2_u, lch4_u))
     if max_u > {cryo_trigger_kpa:.1f} and t_bus < 342.0 and not (degraded_rad and t_bus > 325.0):
-        if batt > 0.22 or (batt > 0.12 and max_u > 258.0):
-            base_cryo = (max_u - {cryo_trigger_kpa - 12.0:.1f}) * 0.95
+        if (not eclipse and batt > 0.22) or (eclipse and max_u > 250.0 and batt > 0.16):
+            base_cryo = (max_u - {cryo_trigger_kpa - 12.0:.1f}) * 1.65
             if lh2_u > {cryo_trigger_kpa:.1f}:
-                base_cryo += (lh2_u - {cryo_trigger_kpa - 14.0:.1f}) * 0.80
-            thermal_cap = 58.0 if t_bus < 318.0 else clamp((344.0 - t_bus) * 2.2, 8.0, 52.0)
+                base_cryo += (lh2_u - {cryo_trigger_kpa - 14.0:.1f}) * 1.85
+            thermal_cap = {max_cryocooler_kw:.1f} if t_bus < 326.0 else clamp((344.0 - t_bus) * 5.0, 10.0, 95.0)
             if degraded_rad:
-                thermal_cap = min(thermal_cap, 18.0)
-            batt_cap = 58.0 if (batt > 0.45 and solar_flux > 0.1) else 26.0
+                thermal_cap = min(thermal_cap, 24.0)
+            batt_cap = {max_cryocooler_kw:.1f} if (batt > 0.40 and not eclipse) else 16.0
             cmd["cryocooler_kw"] = clamp(base_cryo, 8.0, min(thermal_cap, batt_cap))
-            if cmd["cryocooler_kw"] > 28.0 and t_bus > 312.0:
-                cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.25)
+            if cmd["cryocooler_kw"] > 35.0 and t_bus > 296.0:
+                cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.20)
 
-    # 6. Dust & silica glaze maintenance when power & thermal headroom are healthy
-    if _num(telem, "solar_dust_coat", 0.0) > 0.10 and batt > 0.45 and t_bus < 340.0 and not degraded_rad:
+    # 6. Dust & silica glaze maintenance when sunlit with healthy headroom
+    if _num(telem, "solar_dust_coat", 0.0) > 0.10 and batt > 0.45 and t_bus < 340.0 and not degraded_rad and not eclipse:
         cmd["eds_dust_sweep_kw"] = 14.0
-    if _num(telem, "auger_glaze_mm", 0.0) > 0.65 and batt > 0.45 and t_bus < 340.0 and not degraded_rad:
+    if _num(telem, "auger_glaze_mm", 0.0) > 0.65 and batt > 0.45 and t_bus < 340.0 and not degraded_rad and not eclipse:
         cmd["bakeout_kw"] = 22.0
         cmd["drill_rpm"] = -45.0
 
@@ -680,12 +881,16 @@ SITE_AUTONOMY_FDIR_SRC: str = build_site_autonomy_script()
 
 
 __all__ = [
+    "ATMOSPHERIC_REENTRY_SRC",
+    "ORBITAL_DOCKING_SRC",
     "REUSABLE_BOOSTER_LANDING_SRC",
     "SITE_AUTONOMY_FDIR_SRC",
     "STARTER_LEO_ASCENT_SRC",
     "VACUUM_TRANSFER_SRC",
     "build_ascent_script",
+    "build_atmospheric_reentry_script",
     "build_booster_landing_script",
+    "build_orbital_docking_script",
     "build_site_autonomy_script",
     "build_vacuum_transfer_script",
 ]

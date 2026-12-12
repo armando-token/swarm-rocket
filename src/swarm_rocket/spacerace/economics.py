@@ -14,7 +14,24 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
-from .astro import G0_MS2, STANDARD_MATCH_TICKS, Spaceport, sep_jet_power_thrust_kn
+from .actions import (
+    MASS_DRIVER_MAX_POD_TONNES_PER_MODULE,
+    UtilityTariff,
+    validate_utility_tariff,
+)
+from .astro import (
+    BODY_ALIASES,
+    G0_MS2,
+    PLANETARY_BODIES,
+    SIM_HOURS_PER_TICK,
+    STANDARD_MATCH_TICKS,
+    CatalogModule,
+    CatalogRecipe,
+    SpaceRaceCatalog,
+    Spaceport,
+    parse_catalog,
+    sep_jet_power_thrust_kn,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Exact Constants from /docs/physics & /docs/actions
@@ -405,10 +422,17 @@ def compute_nev_from_state(
     company_state: Mapping[str, Any],
     *,
     spot_prices: Optional[Mapping[str, float]] = None,
+    catalog: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
     conservative_stockpile_haircut: float = NON_EXPORT_SCRAP_HAIRCUT,
 ) -> NEVBreakdown:
     """Compute NEV directly from a /v1/company/state or /v1/company/telemetry payload."""
-    prices = spot_prices if spot_prices is not None else DEFAULT_EARTH_SPOT_PRICES_USD
+    if spot_prices is not None:
+        prices = spot_prices
+    elif catalog is not None:
+        parsed_cat = catalog if isinstance(catalog, SpaceRaceCatalog) else parse_catalog(catalog)
+        prices = {**DEFAULT_EARTH_SPOT_PRICES_USD, **parsed_cat.get_spot_prices("earth")}
+    else:
+        prices = DEFAULT_EARTH_SPOT_PRICES_USD
     cash = float(company_state.get("cash", company_state.get("cash_usd", 0.0)))
     escrow = float(company_state.get("escrowed_cash", company_state.get("escrowed_cash_usd", 0.0)))
     debt = float(company_state.get("credit_debt", company_state.get("credit_debt_usd", 0.0)))
@@ -1544,6 +1568,7 @@ def evaluate_market_opportunities(
     company_inventories: Optional[Mapping[str, Mapping[str, float]]] = None,
     rfp_delivery_costs: Optional[Mapping[str, float]] = None,
     spot_prices: Optional[Mapping[str, float]] = None,
+    catalog: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
     spaceport: Optional[Union[Spaceport, Mapping[str, Any]]] = None,
     company_id: Optional[str] = None,
     available_cash_usd: float = float("inf"),
@@ -1560,7 +1585,17 @@ def evaluate_market_opportunities(
       competition-adjusted win probability from `bid_count`.
     """
     opportunities: List[MarketOpportunity] = []
-    prices = spot_prices if spot_prices is not None else DEFAULT_EARTH_SPOT_PRICES_USD
+    parsed_cat: Optional[SpaceRaceCatalog] = None
+    if catalog is not None:
+        parsed_cat = catalog if isinstance(catalog, SpaceRaceCatalog) else parse_catalog(catalog)
+    if spot_prices is not None:
+        prices = spot_prices
+    elif parsed_cat is not None:
+        prices = {**DEFAULT_EARTH_SPOT_PRICES_USD, **parsed_cat.get_spot_prices("earth")}
+    else:
+        prices = DEFAULT_EARTH_SPOT_PRICES_USD
+    if macro_state is None and parsed_cat is not None and parsed_cat.macro_economy:
+        macro_state = parsed_cat.macro_economy
     costs = cost_basis_by_commodity or {}
     ref_prices = node_reference_prices or {}
     inv_by_node = company_inventories or {}
@@ -1854,6 +1889,613 @@ def evaluate_market_opportunities(
     return opportunities
 
 
+# ---------------------------------------------------------------------------
+# 5. Industrial Modules (Mass Driver, Compute, Solar Tx), UtilityTariff & Catalog
+# ---------------------------------------------------------------------------
+
+DEFAULT_MASS_DRIVER_EFFICIENCY: float = 0.60
+DEFAULT_MASS_DRIVER_CAPEX_PER_LAUNCH_USD: float = 1_500.0
+DEFAULT_COMPUTE_PFLOPS_PER_MODULE: float = 12.0
+DEFAULT_COMPUTE_POWER_KW_PER_MODULE: float = 48.0
+SOLAR_CONSTANT_KW_PER_M2_1AU: float = 1.361
+DEFAULT_SOLAR_TX_AREA_M2_PER_MODULE: float = 120.0
+DEFAULT_SOLAR_CELL_EFFICIENCY: float = 0.28
+DEFAULT_BEAM_TX_EFFICIENCY: float = 0.62
+
+
+@dataclass(frozen=True)
+class MassDriverQuote:
+    """Physical and economic evaluation of a surface `mass_driver` cargo pod launch."""
+
+    feasible: bool
+    body_id: str
+    destination_node: str
+    module_count: int
+    max_pod_tonnes: float
+    cargo_tonnes: float
+    v_launch_ms: float
+    kinetic_energy_kwh: float
+    electrical_energy_kwh: float
+    recharge_ticks: float
+    energy_cost_usd: float
+    amortized_capex_usd: float
+    total_cost_usd: float
+    cost_per_kg_usd: float
+    reason: str = "ok"
+    recommended_action: Optional[Dict[str, Any]] = None
+
+
+def evaluate_mass_driver_launch(
+    cargo: Mapping[str, float],
+    *,
+    body_id: str = "moon",
+    module_count: int = 1,
+    dv_launch_ms: Optional[float] = None,
+    target_v_inf_ms: float = 0.0,
+    efficiency: float = DEFAULT_MASS_DRIVER_EFFICIENCY,
+    available_power_kw: float = 200.0,
+    power_price_per_kwh: float = 0.12,
+    capex_per_launch_usd: float = DEFAULT_MASS_DRIVER_CAPEX_PER_LAUNCH_USD,
+    assembly_id: str = "",
+    destination_node: str = "",
+) -> MassDriverQuote:
+    """Model a surface `mass_driver` launch against the 25 t/module pod limit & kinetic energy."""
+    mods = max(1, int(module_count))
+    max_pod_t = mods * MASS_DRIVER_MAX_POD_TONNES_PER_MODULE
+    cargo_clean = {str(k): float(v) for k, v in cargo.items() if float(v) > 0.0}
+    total_t = sum(cargo_clean.values())
+
+    raw_b = str(body_id).strip().lower()
+    canon_b = BODY_ALIASES.get(raw_b, raw_b)
+    pbody = PLANETARY_BODIES.get(canon_b)
+
+    if total_t <= 0.0:
+        return MassDriverQuote(
+            feasible=False,
+            body_id=canon_b,
+            destination_node=destination_node,
+            module_count=mods,
+            max_pod_tonnes=max_pod_t,
+            cargo_tonnes=0.0,
+            v_launch_ms=0.0,
+            kinetic_energy_kwh=0.0,
+            electrical_energy_kwh=0.0,
+            recharge_ticks=0.0,
+            energy_cost_usd=0.0,
+            amortized_capex_usd=0.0,
+            total_cost_usd=0.0,
+            cost_per_kg_usd=0.0,
+            reason="cargo_must_be_positive",
+        )
+
+    if dv_launch_ms is not None:
+        v_launch = max(0.0, float(dv_launch_ms))
+    elif pbody is not None:
+        v_esc_ms = math.sqrt(2.0 * pbody.mu_km3_s2 * 1e9 / (pbody.radius_km * 1_000.0))
+        v_launch = math.hypot(v_esc_ms, max(0.0, float(target_v_inf_ms)))
+    else:
+        v_launch = max(500.0, float(target_v_inf_ms))
+
+    eta = max(0.05, min(0.98, float(efficiency)))
+    e_kin_kwh = (0.5 * (total_t * 1_000.0) * (v_launch ** 2)) / 3_600_000.0
+    e_elec_kwh = e_kin_kwh / eta
+    recharge_t = (
+        e_elec_kwh / (float(available_power_kw) * SIM_HOURS_PER_TICK)
+        if available_power_kw > 0.0
+        else float("inf")
+    )
+    e_cost = e_elec_kwh * max(0.0, float(power_price_per_kwh))
+    capex = max(0.0, float(capex_per_launch_usd))
+    tot_cost = e_cost + capex
+    cost_kg = tot_cost / (total_t * 1_000.0)
+
+    feasible = True
+    reason = "ok"
+    if pbody is not None and pbody.rho0_kg_m3 > 0.1:
+        feasible = False
+        reason = "dense_atmosphere_blocks_mass_driver"
+    elif total_t > max_pod_t + 1e-9:
+        feasible = False
+        reason = f"cargo_tonnes_{total_t:.2f}_exceeds_cap_{max_pod_t:.2f}"
+
+    action = (
+        {
+            "kind": "fire_mass_driver",
+            "assembly_id": assembly_id,
+            "destination_node": destination_node,
+            "cargo": cargo_clean,
+        }
+        if (feasible and assembly_id and destination_node)
+        else None
+    )
+    return MassDriverQuote(
+        feasible=feasible,
+        body_id=canon_b,
+        destination_node=destination_node,
+        module_count=mods,
+        max_pod_tonnes=max_pod_t,
+        cargo_tonnes=total_t,
+        v_launch_ms=v_launch,
+        kinetic_energy_kwh=e_kin_kwh,
+        electrical_energy_kwh=e_elec_kwh,
+        recharge_ticks=recharge_t,
+        energy_cost_usd=e_cost,
+        amortized_capex_usd=capex,
+        total_cost_usd=tot_cost,
+        cost_per_kg_usd=cost_kg,
+        reason=reason,
+        recommended_action=action,
+    )
+
+
+@dataclass(frozen=True)
+class ComputeClusterQuote:
+    """Thermally and power-constrained orbital `compute_cluster` per-tick economics."""
+
+    module_count: int
+    requested_duty_cycle: float
+    effective_duty_cycle: float
+    pflops_per_tick: float
+    power_draw_kw: float
+    heat_generated_kw: float
+    radiator_capacity_kw: float
+    power_throttled: bool
+    thermal_throttled: bool
+    unit_price_usd_per_pflop_tick: float
+    gross_revenue_per_tick_usd: float
+    power_cost_per_tick_usd: float
+    net_profit_per_tick_usd: float
+
+
+def evaluate_compute_cluster(
+    *,
+    module_count: int = 1,
+    pflops_per_module: float = DEFAULT_COMPUTE_PFLOPS_PER_MODULE,
+    power_kw_per_module: float = DEFAULT_COMPUTE_POWER_KW_PER_MODULE,
+    available_power_kw: Optional[float] = None,
+    radiator_cap_kw: float = 120.0,
+    t_bus_k: float = 315.0,
+    t_sink_k: float = 200.0,
+    duty_cycle: float = 1.0,
+    link_uptime: float = 1.0,
+    q_world: Optional[float] = None,
+    q_cap: Optional[float] = None,
+    tick: float = 0.0,
+    power_price_per_kwh: float = 0.0,
+    macro_state: Optional[Mapping[str, Any]] = None,
+    catalog: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
+) -> ComputeClusterQuote:
+    """Evaluate `compute_cluster` revenue on `orbital_compute` curve with thermal & power limits."""
+    mods = max(1, int(module_count))
+    duty_req = max(0.0, min(1.5, float(duty_cycle)))
+    uptime = max(0.0, min(1.0, float(link_uptime)))
+
+    # Optionally override module specs from catalog .modules[]
+    parsed_cat = catalog if isinstance(catalog, SpaceRaceCatalog) else (parse_catalog(catalog) if catalog is not None else None)
+    if parsed_cat is not None:
+        cmod = parsed_cat.get_module("compute_cluster")
+        if cmod is not None:
+            if cmod.power_kw > 0.0:
+                power_kw_per_module = cmod.power_kw
+            if "pflops" in cmod.raw:
+                pflops_per_module = float(cmod.raw["pflops"])
+        if macro_state is None and parsed_cat.macro_economy:
+            macro_state = parsed_cat.macro_economy
+
+    raw_power_kw = mods * float(power_kw_per_module) * duty_req
+    p_ratio = 1.0
+    power_throttled = False
+    if available_power_kw is not None and raw_power_kw > max(0.0, float(available_power_kw)):
+        p_ratio = max(0.0, float(available_power_kw)) / max(1e-9, raw_power_kw)
+        power_throttled = True
+
+    rad_cap = radiator_rejection_kw(radiator_cap_kw, t_bus_k=t_bus_k, t_sink_k=t_sink_k)
+    heat_after_p = raw_power_kw * p_ratio
+    t_ratio = 1.0
+    thermal_throttled = False
+    if heat_after_p > rad_cap + 1e-9:
+        t_ratio = max(0.0, rad_cap) / max(1e-9, heat_after_p)
+        thermal_throttled = True
+
+    eff_duty = duty_req * p_ratio * t_ratio
+    eff_power_kw = raw_power_kw * p_ratio * t_ratio
+    pflops_out = mods * float(pflops_per_module) * eff_duty * uptime
+
+    live_sec: Mapping[str, Any] = {}
+    if isinstance(macro_state, Mapping):
+        raw_macro = macro_state.get("macro_economy", macro_state.get("curves", macro_state))
+        if isinstance(raw_macro, Mapping) and isinstance(raw_macro.get("orbital_compute"), Mapping):
+            live_sec = raw_macro["orbital_compute"]
+
+    qw = float(q_world) if q_world is not None else float(live_sec.get("q_world", live_sec.get("volume_world", 0.0)))
+    qc = float(q_cap) if q_cap is not None else (float(live_sec["q_cap"]) if live_sec.get("q_cap") is not None else None)
+    unit_px = macro_export_price("orbital_compute", qw, q_cap=qc, tick=tick)
+
+    gross_rev = pflops_out * unit_px
+    power_cost = eff_power_kw * SIM_HOURS_PER_TICK * max(0.0, float(power_price_per_kwh))
+    net_profit = gross_rev - power_cost
+
+    return ComputeClusterQuote(
+        module_count=mods,
+        requested_duty_cycle=duty_req,
+        effective_duty_cycle=eff_duty,
+        pflops_per_tick=pflops_out,
+        power_draw_kw=eff_power_kw,
+        heat_generated_kw=eff_power_kw,
+        radiator_capacity_kw=rad_cap,
+        power_throttled=power_throttled,
+        thermal_throttled=thermal_throttled,
+        unit_price_usd_per_pflop_tick=unit_px,
+        gross_revenue_per_tick_usd=gross_rev,
+        power_cost_per_tick_usd=power_cost,
+        net_profit_per_tick_usd=net_profit,
+    )
+
+
+@dataclass(frozen=True)
+class SolarPowerTransmitterQuote:
+    """Orbital `solar_power_transmitter` generation, beaming efficiency & revenue quote."""
+
+    module_count: int
+    solar_area_m2: float
+    r_au: float
+    range_km: float
+    dc_power_kw: float
+    beaming_efficiency: float
+    delivered_kw: float
+    delivered_mwh_per_tick: float
+    waste_heat_kw: float
+    radiator_capacity_kw: float
+    thermal_ok: bool
+    target_mode: Literal["beamed_energy", "p2p_grid"]
+    unit_price_usd: float
+    gross_revenue_per_tick_usd: float
+    recommended_action: Optional[Dict[str, Any]] = None
+
+
+def evaluate_solar_power_transmitter(
+    *,
+    module_count: int = 1,
+    solar_area_m2: Optional[float] = None,
+    r_au: float = 1.0,
+    range_km: float = 35_786.0,
+    cell_efficiency: float = DEFAULT_SOLAR_CELL_EFFICIENCY,
+    beam_efficiency: float = DEFAULT_BEAM_TX_EFFICIENCY,
+    target_mode: Literal["beamed_energy", "p2p_grid"] = "beamed_energy",
+    power_price_per_kwh: float = 0.18,
+    q_world: Optional[float] = None,
+    q_cap: Optional[float] = None,
+    tick: float = 0.0,
+    radiator_cap_kw: float = 120.0,
+    t_bus_k: float = 320.0,
+    t_sink_k: float = 200.0,
+    assembly_id: str = "",
+    target_node: str = "",
+    target_company: str = "",
+    macro_state: Optional[Mapping[str, Any]] = None,
+    catalog: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
+) -> SolarPowerTransmitterQuote:
+    """Evaluate `solar_power_transmitter` output on `beamed_energy` macro curve or P2P grid."""
+    mods = max(1, int(module_count))
+    parsed_cat = catalog if isinstance(catalog, SpaceRaceCatalog) else (parse_catalog(catalog) if catalog is not None else None)
+    if parsed_cat is not None:
+        if macro_state is None and parsed_cat.macro_economy:
+            macro_state = parsed_cat.macro_economy
+
+    area = float(solar_area_m2) if solar_area_m2 is not None else mods * DEFAULT_SOLAR_TX_AREA_M2_PER_MODULE
+    flux_kw_m2 = SOLAR_CONSTANT_KW_PER_M2_1AU / max(0.05, float(r_au) ** 2)
+    dc_kw = max(0.0, area) * flux_kw_m2 * max(0.01, min(0.95, float(cell_efficiency)))
+
+    atten = 1.0 / (1.0 + ((max(0.0, float(range_km)) / 100_000.0) ** 2) * 0.15)
+    eff_tx = max(0.05, min(0.98, float(beam_efficiency))) * atten
+    deliv_kw = dc_kw * eff_tx
+    waste_kw = dc_kw * (1.0 - max(0.05, min(0.98, float(beam_efficiency))))
+    rad_cap = radiator_rejection_kw(radiator_cap_kw, t_bus_k=t_bus_k, t_sink_k=t_sink_k)
+    mwh_tick = (deliv_kw * SIM_HOURS_PER_TICK) / 1_000.0
+
+    if target_mode == "beamed_energy":
+        live_sec: Mapping[str, Any] = {}
+        if isinstance(macro_state, Mapping):
+            raw_macro = macro_state.get("macro_economy", macro_state.get("curves", macro_state))
+            if isinstance(raw_macro, Mapping) and isinstance(raw_macro.get("beamed_energy"), Mapping):
+                live_sec = raw_macro["beamed_energy"]
+        qw = float(q_world) if q_world is not None else float(live_sec.get("q_world", live_sec.get("volume_world", 0.0)))
+        qc = float(q_cap) if q_cap is not None else (float(live_sec["q_cap"]) if live_sec.get("q_cap") is not None else None)
+        unit_px = macro_export_price("beamed_energy", qw, q_cap=qc, tick=tick)
+        gross_rev = mwh_tick * unit_px
+    else:
+        unit_px = max(0.0, float(power_price_per_kwh))
+        gross_rev = deliv_kw * SIM_HOURS_PER_TICK * unit_px
+
+    rec_act: Optional[Dict[str, Any]] = None
+    if assembly_id and target_node:
+        rec_act = {
+            "kind": "set_policy",
+            "assembly_id": assembly_id,
+            "power_beam_target_node": target_node,
+        }
+        if target_company:
+            rec_act["power_beam_target_company"] = target_company
+
+    return SolarPowerTransmitterQuote(
+        module_count=mods,
+        solar_area_m2=area,
+        r_au=float(r_au),
+        range_km=float(range_km),
+        dc_power_kw=dc_kw,
+        beaming_efficiency=eff_tx,
+        delivered_kw=deliv_kw,
+        delivered_mwh_per_tick=mwh_tick,
+        waste_heat_kw=waste_kw,
+        radiator_capacity_kw=rad_cap,
+        thermal_ok=(waste_kw <= rad_cap + 1e-9),
+        target_mode=target_mode,
+        unit_price_usd=unit_px,
+        gross_revenue_per_tick_usd=gross_rev,
+        recommended_action=rec_act,
+    )
+
+
+@dataclass(frozen=True)
+class UtilityTariffAnalysis:
+    """Expected per-tick commercial cashflow evaluation for a `UtilityTariff`."""
+
+    public_access: bool
+    depot_revenue_usd: float
+    power_revenue_usd: float
+    relay_revenue_usd: float
+    pad_revenue_usd: float
+    shipyard_revenue_usd: float
+    total_revenue_per_tick_usd: float
+    total_cost_per_tick_usd: float
+    net_profit_per_tick_usd: float
+    tariff_dict: Dict[str, Any]
+
+
+def evaluate_utility_tariff(
+    tariff: Union[UtilityTariff, Mapping[str, Any]],
+    *,
+    depot_sales_t_per_tick: Optional[Mapping[str, float]] = None,
+    depot_cost_per_t: Optional[Mapping[str, float]] = None,
+    power_sales_kwh_per_tick: float = 0.0,
+    power_cost_per_kwh: float = 0.05,
+    relay_cmds_per_tick: float = 0.0,
+    pad_landings_per_tick: float = 0.0,
+    shipyard_tonnes_per_tick: float = 0.0,
+    shipyard_cost_per_t: float = 12_000.0,
+) -> UtilityTariffAnalysis:
+    """Validate and score a `UtilityTariff` across depot, power, relay, pad, and shipyard fees."""
+    t_dict = validate_utility_tariff(tariff)
+    pub = bool(t_dict["public_access"])
+    if not pub:
+        return UtilityTariffAnalysis(
+            public_access=False,
+            depot_revenue_usd=0.0,
+            power_revenue_usd=0.0,
+            relay_revenue_usd=0.0,
+            pad_revenue_usd=0.0,
+            shipyard_revenue_usd=0.0,
+            total_revenue_per_tick_usd=0.0,
+            total_cost_per_tick_usd=0.0,
+            net_profit_per_tick_usd=0.0,
+            tariff_dict=t_dict,
+        )
+
+    depot_prices = t_dict.get("depot_price_per_t") or {}
+    d_sales = depot_sales_t_per_tick or {}
+    d_costs = depot_cost_per_t or {}
+    depot_rev = 0.0
+    depot_cost = 0.0
+    for comm, qty in d_sales.items():
+        q = max(0.0, float(qty))
+        if q > 0.0 and comm in depot_prices:
+            depot_rev += q * float(depot_prices[comm])
+            depot_cost += q * float(d_costs.get(comm, DEFAULT_EARTH_SPOT_PRICES_USD.get(comm, 0.0)))
+
+    pwr_price = float(t_dict.get("power_price_per_kwh") or 0.0)
+    pwr_qty = max(0.0, float(power_sales_kwh_per_tick))
+    pwr_rev = pwr_qty * pwr_price if "power_price_per_kwh" in t_dict else 0.0
+    pwr_cost = pwr_qty * max(0.0, float(power_cost_per_kwh))
+
+    relay_rev = max(0.0, float(relay_cmds_per_tick)) * float(t_dict.get("relay_price_per_cmd") or 0.0)
+    pad_rev = max(0.0, float(pad_landings_per_tick)) * float(t_dict.get("pad_fee_per_landing") or 0.0)
+    ship_qty = max(0.0, float(shipyard_tonnes_per_tick))
+    ship_rev = ship_qty * float(t_dict.get("shipyard_fee_per_t") or 0.0)
+    ship_cost = ship_qty * max(0.0, float(shipyard_cost_per_t)) if ship_rev > 0.0 else 0.0
+
+    tot_rev = depot_rev + pwr_rev + relay_rev + pad_rev + ship_rev
+    tot_cost = depot_cost + pwr_cost + ship_cost
+    return UtilityTariffAnalysis(
+        public_access=True,
+        depot_revenue_usd=depot_rev,
+        power_revenue_usd=pwr_rev,
+        relay_revenue_usd=relay_rev,
+        pad_revenue_usd=pad_rev,
+        shipyard_revenue_usd=ship_rev,
+        total_revenue_per_tick_usd=tot_rev,
+        total_cost_per_tick_usd=tot_cost,
+        net_profit_per_tick_usd=tot_rev - tot_cost,
+        tariff_dict=t_dict,
+    )
+
+
+def recommend_utility_tariff(
+    assembly_id: str,
+    *,
+    public_access: bool = True,
+    depot_cost_per_t: Optional[Mapping[str, float]] = None,
+    depot_margin_mult: float = 1.35,
+    power_price_per_kwh: Optional[float] = 0.22,
+    relay_price_per_cmd: Optional[float] = 1_200.0,
+    pad_fee_per_landing: Optional[float] = 18_000.0,
+    shipyard_fee_per_t: Optional[float] = 24_000.0,
+) -> Tuple[UtilityTariff, Dict[str, Any]]:
+    """Build a schema-validated `UtilityTariff` and ready `set_utility_tariff` action dict."""
+    depot_map: Optional[Dict[str, float]] = None
+    if depot_cost_per_t:
+        mult = max(1.0, float(depot_margin_mult))
+        depot_map = {str(k): round(max(0.0, float(v)) * mult, 2) for k, v in depot_cost_per_t.items()}
+    tariff = UtilityTariff(
+        public_access=bool(public_access),
+        depot_price_per_t=depot_map,
+        power_price_per_kwh=float(power_price_per_kwh) if power_price_per_kwh is not None else None,
+        relay_price_per_cmd=float(relay_price_per_cmd) if relay_price_per_cmd is not None else None,
+        pad_fee_per_landing=float(pad_fee_per_landing) if pad_fee_per_landing is not None else None,
+        shipyard_fee_per_t=float(shipyard_fee_per_t) if shipyard_fee_per_t is not None else None,
+    )
+    validated_dict = validate_utility_tariff(tariff)
+    action = {
+        "kind": "set_utility_tariff",
+        "assembly_id": assembly_id,
+        "tariff": validated_dict,
+    }
+    return tariff, action
+
+
+@dataclass(frozen=True)
+class RecipeProfitability:
+    """Economic evaluation of one catalog `.recipes[]` industrial conversion."""
+
+    recipe_id: str
+    module: str
+    duration_ticks: float
+    input_cost_usd: float
+    power_cost_usd: float
+    output_value_usd: float
+    net_profit_usd: float
+    net_profit_per_tick_usd: float
+    margin_pct: float
+    value_added_per_kwh_usd: float
+
+
+def evaluate_recipe_profitability(
+    recipe: Union[CatalogRecipe, Mapping[str, Any]],
+    *,
+    spot_prices: Optional[Mapping[str, float]] = None,
+    macro_state: Optional[Mapping[str, Any]] = None,
+    power_cost_per_kwh: float = 0.08,
+    tick: float = 0.0,
+    is_export_provenance: bool = True,
+) -> RecipeProfitability:
+    """Evaluate net value added and per-tick profitability for a catalog recipe."""
+    rec = recipe if isinstance(recipe, CatalogRecipe) else CatalogRecipe.from_dict(recipe)
+    prices = spot_prices if spot_prices is not None else DEFAULT_EARTH_SPOT_PRICES_USD
+
+    macro_curves_live: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(macro_state, Mapping):
+        raw_macro = macro_state.get("macro_economy", macro_state.get("curves", macro_state))
+        if isinstance(raw_macro, Mapping):
+            for k, v in raw_macro.items():
+                if isinstance(v, Mapping):
+                    macro_curves_live[str(k)] = v
+
+    input_cost = 0.0
+    for comm, qty in rec.inputs.items():
+        q = max(0.0, float(qty))
+        input_cost += q * float(prices.get(comm, DEFAULT_EARTH_SPOT_PRICES_USD.get(comm, 0.0)))
+
+    output_val = 0.0
+    for comm, qty in rec.outputs.items():
+        q = max(0.0, float(qty))
+        if is_export_provenance and comm in EXPORT_COMMODITY_TO_SECTOR:
+            sec = EXPORT_COMMODITY_TO_SECTOR[comm]
+            live_sec = macro_curves_live.get(sec, {})
+            qw = float(live_sec.get("q_world", live_sec.get("volume_world", 0.0)))
+            qc_raw = live_sec.get("q_cap")
+            qc = float(qc_raw) if qc_raw is not None else None
+            unit_px = macro_export_price(comm, qw, q_cap=qc, tick=tick)
+        else:
+            unit_px = float(prices.get(comm, DEFAULT_EARTH_SPOT_PRICES_USD.get(comm, 0.0)))
+        output_val += q * unit_px
+
+    total_kwh = (
+        rec.energy_kwh
+        if rec.energy_kwh > 0.0
+        else rec.power_kw * SIM_HOURS_PER_TICK * rec.duration_ticks
+    )
+    pwr_cost = total_kwh * max(0.0, float(power_cost_per_kwh))
+    net = output_val - input_cost - pwr_cost
+    net_per_tick = net / max(1e-6, rec.duration_ticks)
+    margin = net / max(1e-9, output_val) if output_val > 0.0 else 0.0
+    va_per_kwh = net / total_kwh if total_kwh > 0.0 else net
+
+    return RecipeProfitability(
+        recipe_id=rec.recipe_id,
+        module=rec.module,
+        duration_ticks=rec.duration_ticks,
+        input_cost_usd=input_cost,
+        power_cost_usd=pwr_cost,
+        output_value_usd=output_val,
+        net_profit_usd=net,
+        net_profit_per_tick_usd=net_per_tick,
+        margin_pct=margin,
+        value_added_per_kwh_usd=va_per_kwh,
+    )
+
+
+def evaluate_catalog_recipes(
+    catalog: Union[Mapping[str, Any], SpaceRaceCatalog],
+    *,
+    hub_id: str = "earth",
+    power_cost_per_kwh: float = 0.08,
+    tick: float = 0.0,
+    is_export_provenance: bool = True,
+) -> List[RecipeProfitability]:
+    """Parse `/v1/catalog` recipes and rank them descending by `net_profit_per_tick_usd`."""
+    parsed = catalog if isinstance(catalog, SpaceRaceCatalog) else parse_catalog(catalog)
+    prices = {**DEFAULT_EARTH_SPOT_PRICES_USD, **parsed.get_spot_prices(hub_id)}
+    results = [
+        evaluate_recipe_profitability(
+            rec,
+            spot_prices=prices,
+            macro_state=parsed.macro_economy,
+            power_cost_per_kwh=power_cost_per_kwh,
+            tick=tick,
+            is_export_provenance=is_export_provenance,
+        )
+        for rec in parsed.recipes.values()
+    ]
+    results.sort(key=lambda r: (-r.net_profit_per_tick_usd, -r.margin_pct, r.recipe_id))
+    return results
+
+
+@dataclass(frozen=True)
+class CatalogEconomics:
+    """Integrated economic view parsed from `/v1/catalog`."""
+
+    catalog: SpaceRaceCatalog
+    spot_prices_by_hub: Dict[str, Dict[str, float]]
+    macro_economy: Dict[str, Any]
+    modules: Dict[str, CatalogModule]
+    ranked_recipes: Tuple[RecipeProfitability, ...]
+
+
+def extract_catalog_economics(
+    catalog: Union[Mapping[str, Any], SpaceRaceCatalog],
+    *,
+    hub_id: str = "earth",
+    power_cost_per_kwh: float = 0.08,
+    tick: float = 0.0,
+) -> CatalogEconomics:
+    """Build a unified `CatalogEconomics` bundle from `/v1/catalog`."""
+    parsed = catalog if isinstance(catalog, SpaceRaceCatalog) else parse_catalog(catalog)
+    ranked = tuple(
+        evaluate_catalog_recipes(
+            parsed,
+            hub_id=hub_id,
+            power_cost_per_kwh=power_cost_per_kwh,
+            tick=tick,
+        )
+    )
+    return CatalogEconomics(
+        catalog=parsed,
+        spot_prices_by_hub={k: dict(v) for k, v in parsed.spot_prices_by_hub.items()},
+        macro_economy=dict(parsed.macro_economy),
+        modules=dict(parsed.modules),
+        ranked_recipes=ranked,
+    )
+
+
 __all__ = [
     # Constants
     "NEV_ACTIVE_OFF_EARTH_MULT",
@@ -1928,4 +2570,29 @@ __all__ = [
     "clear_uniform_price_batch",
     "MarketOpportunity",
     "evaluate_market_opportunities",
+    # Industrial Modules, UtilityTariff & Catalog Economics
+    "DEFAULT_MASS_DRIVER_EFFICIENCY",
+    "DEFAULT_MASS_DRIVER_CAPEX_PER_LAUNCH_USD",
+    "DEFAULT_COMPUTE_PFLOPS_PER_MODULE",
+    "DEFAULT_COMPUTE_POWER_KW_PER_MODULE",
+    "SOLAR_CONSTANT_KW_PER_M2_1AU",
+    "DEFAULT_SOLAR_TX_AREA_M2_PER_MODULE",
+    "DEFAULT_SOLAR_CELL_EFFICIENCY",
+    "DEFAULT_BEAM_TX_EFFICIENCY",
+    "UtilityTariff",
+    "validate_utility_tariff",
+    "MassDriverQuote",
+    "evaluate_mass_driver_launch",
+    "ComputeClusterQuote",
+    "evaluate_compute_cluster",
+    "SolarPowerTransmitterQuote",
+    "evaluate_solar_power_transmitter",
+    "UtilityTariffAnalysis",
+    "evaluate_utility_tariff",
+    "recommend_utility_tariff",
+    "RecipeProfitability",
+    "evaluate_recipe_profitability",
+    "evaluate_catalog_recipes",
+    "CatalogEconomics",
+    "extract_catalog_economics",
 ]

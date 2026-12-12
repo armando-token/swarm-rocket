@@ -95,6 +95,21 @@ KNOWN_STORE_TABLES: Tuple[str, ...] = (
     "company_state_snapshots",
     "market_snapshots",
     "epoch_transitions",
+    "mission_workflows",
+    "mission_transitions",
+)
+
+SUCCESS_FLIGHT_OUTCOMES: frozenset[str] = frozenset(
+    {
+        "success",
+        "orbit_inserted",
+        "orbit_achieved",
+        "booster_landed",
+        "capture_achieved",
+        "landed",
+        "docked",
+        "survived",
+    }
 )
 
 # Standard JSON-RPC 2.0 Error Codes
@@ -683,9 +698,12 @@ class ReadOnlyTelemetryDB:
 
             failed_flights = 0
             if "flight_playbacks" in tables:
+                ok_outcomes = sorted(SUCCESS_FLIGHT_OUTCOMES)
+                placeholders = ", ".join("?" for _ in ok_outcomes)
                 f_fail = conn.execute(
-                    "SELECT COUNT(*) AS c FROM flight_playbacks "
-                    "WHERE outcome IS NOT NULL AND LOWER(outcome) != 'success'"
+                    f"SELECT COUNT(*) AS c FROM flight_playbacks "
+                    f"WHERE outcome IS NOT NULL AND LOWER(outcome) NOT IN ({placeholders})",
+                    ok_outcomes,
                 ).fetchone()
                 failed_flights = int(f_fail["c"]) if f_fail else 0
 
@@ -1383,7 +1401,10 @@ class ReadOnlyTelemetryDB:
             clauses.append("LOWER(COALESCE(outcome, '')) = LOWER(?)")
             params.append(outcome)
         if failures_only:
-            clauses.append("outcome IS NOT NULL AND LOWER(outcome) != 'success'")
+            ok_outcomes = sorted(SUCCESS_FLIGHT_OUTCOMES)
+            placeholders = ", ".join("?" for _ in ok_outcomes)
+            clauses.append(f"outcome IS NOT NULL AND LOWER(outcome) NOT IN ({placeholders})")
+            params.extend(ok_outcomes)
         if min_tick is not None:
             clauses.append("tick >= ?")
             params.append(int(min_tick))
@@ -1439,7 +1460,7 @@ class ReadOnlyTelemetryDB:
             payload = raw_payload if isinstance(raw_payload, Mapping) else {}
             outcome_str = str(r["outcome"] or "unknown")
             outcomes_breakdown[outcome_str] = outcomes_breakdown.get(outcome_str, 0) + 1
-            is_failure = r["outcome"] is not None and outcome_str.lower() != "success"
+            is_failure = r["outcome"] is not None and outcome_str.lower() not in SUCCESS_FLIGHT_OUTCOMES
 
             telem = payload.get("telemetry") if isinstance(payload.get("telemetry"), list) else []
             booster_telem = (
@@ -1570,6 +1591,439 @@ class ReadOnlyTelemetryDB:
             }
         )
 
+    # -----------------------------------------------------------------------
+    # Tool 6: query_missions
+    # -----------------------------------------------------------------------
+
+    def query_missions(
+        self,
+        *,
+        mission_id: Optional[str] = None,
+        state: Optional[str] = None,
+        assembly_id: Optional[str] = None,
+        destination_node: Optional[str] = None,
+        include_transitions: bool = False,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        eff_limit = max(1, min(200, int(limit)))
+        filters = {
+            "mission_id": mission_id,
+            "state": state,
+            "assembly_id": assembly_id,
+            "destination_node": destination_node,
+            "include_transitions": include_transitions,
+        }
+
+        with self._connect_readonly() as conn:
+            tables = self._existing_tables(conn)
+            if "mission_workflows" not in tables:
+                return {
+                    "dsn_cost_usd": 0.0,
+                    "count": 0,
+                    "limit": eff_limit,
+                    "truncated": False,
+                    "filters": filters,
+                    "missions": [],
+                }
+
+            clauses: List[str] = []
+            params: List[Any] = []
+            if mission_id is not None:
+                clauses.append("mission_id = ?")
+                params.append(mission_id)
+            if state is not None:
+                clauses.append("UPPER(state) = UPPER(?)")
+                params.append(state)
+            if assembly_id is not None:
+                clauses.append("assembly_id = ?")
+                params.append(assembly_id)
+            if destination_node is not None:
+                clauses.append("destination_node = ?")
+                params.append(destination_node)
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"""
+                SELECT *
+                FROM mission_workflows
+                {where_sql}
+                ORDER BY updated_at DESC, created_at DESC, mission_id ASC
+                LIMIT ?
+            """
+            params.append(eff_limit + 1)
+            rows = conn.execute(sql, params).fetchall()
+
+            truncated = len(rows) > eff_limit
+            rows = rows[:eff_limit]
+            has_transitions = include_transitions and ("mission_transitions" in tables)
+
+            missions: List[Dict[str, Any]] = []
+            for r in rows:
+                row_keys = set(r.keys())
+                item: Dict[str, Any] = {
+                    "mission_id": r["mission_id"],
+                    "state": r["state"],
+                    "assembly_id": r["assembly_id"],
+                    "destination_node": r["destination_node"],
+                    "spaceport_id": r["spaceport_id"],
+                    "target_inc_deg": r["target_inc_deg"],
+                    "kit_id": r["kit_id"],
+                    "requires_pad_build": bool(r["requires_pad_build"]),
+                    "program_name": r["program_name"],
+                    "pending_step": r["pending_step"],
+                    "pending_idempotency_key": r["pending_idempotency_key"],
+                    "transit_id": r["transit_id"],
+                    "last_packet_epoch": int(r["last_packet_epoch"]),
+                    "last_packet_seq": int(r["last_packet_seq"]),
+                    "last_tick": int(r["last_tick"]),
+                    "last_reason": r["last_reason"],
+                    "metadata": _safe_json_loads(r["metadata_json"]),
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+                if "pending_actions_json" in row_keys:
+                    raw_pa = r["pending_actions_json"]
+                    item["pending_actions"] = _safe_json_loads(raw_pa) if raw_pa is not None else None
+                if "pending_sent_tick" in row_keys:
+                    item["pending_sent_tick"] = int(r["pending_sent_tick"])
+                if "dispatch_confirmed" in row_keys:
+                    item["dispatch_confirmed"] = bool(r["dispatch_confirmed"])
+                if "retry_count" in row_keys:
+                    item["retry_count"] = int(r["retry_count"])
+                if "next_retry_tick" in row_keys:
+                    item["next_retry_tick"] = int(r["next_retry_tick"])
+
+                if has_transitions:
+                    t_rows = conn.execute(
+                        """SELECT id, from_state, to_state, packet_kind, stream_epoch, seq, tick, reason, recorded_at
+                           FROM mission_transitions
+                           WHERE mission_id = ?
+                           ORDER BY id DESC
+                           LIMIT 20""",
+                        (r["mission_id"],),
+                    ).fetchall()
+                    item["transitions"] = [
+                        {
+                            "id": int(tr["id"]),
+                            "from_state": tr["from_state"],
+                            "to_state": tr["to_state"],
+                            "packet_kind": tr["packet_kind"],
+                            "stream_epoch": int(tr["stream_epoch"]),
+                            "seq": int(tr["seq"]),
+                            "tick": int(tr["tick"]),
+                            "reason": tr["reason"],
+                            "recorded_at": tr["recorded_at"],
+                        }
+                        for tr in t_rows
+                    ]
+                missions.append(item)
+
+        return sanitize_value(
+            {
+                "dsn_cost_usd": 0.0,
+                "count": len(missions),
+                "limit": eff_limit,
+                "truncated": truncated,
+                "filters": filters,
+                "missions": missions,
+            }
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 7: query_events
+    # -----------------------------------------------------------------------
+
+    def query_events(
+        self,
+        *,
+        severity: Optional[str] = None,
+        category: Optional[str] = None,
+        min_tick: Optional[int] = None,
+        max_tick: Optional[int] = None,
+        stream_epoch: Optional[int] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        eff_limit = max(1, min(500, int(limit)))
+        filters = {
+            "severity": severity,
+            "category": category,
+            "min_tick": min_tick,
+            "max_tick": max_tick,
+            "stream_epoch": stream_epoch,
+        }
+
+        with self._connect_readonly() as conn:
+            tables = self._existing_tables(conn)
+            if "events" not in tables:
+                return {
+                    "dsn_cost_usd": 0.0,
+                    "count": 0,
+                    "limit": eff_limit,
+                    "truncated": False,
+                    "filters": filters,
+                    "events": [],
+                }
+
+            clauses: List[str] = []
+            params: List[Any] = []
+            if severity is not None:
+                clauses.append("LOWER(COALESCE(severity, '')) = LOWER(?)")
+                params.append(severity)
+            if category is not None:
+                clauses.append("LOWER(COALESCE(category, '')) = LOWER(?)")
+                params.append(category)
+            if min_tick is not None:
+                clauses.append("tick >= ?")
+                params.append(int(min_tick))
+            if max_tick is not None:
+                clauses.append("tick <= ?")
+                params.append(int(max_tick))
+            if stream_epoch is not None:
+                clauses.append("stream_epoch = ?")
+                params.append(int(stream_epoch))
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"""
+                SELECT stream_epoch, seq, tick, company_id, severity, category, message,
+                       payload_json, received_at
+                FROM events
+                {where_sql}
+                ORDER BY tick DESC, stream_epoch DESC, seq DESC
+                LIMIT ?
+            """
+            params.append(eff_limit + 1)
+            rows = conn.execute(sql, params).fetchall()
+
+        truncated = len(rows) > eff_limit
+        rows = rows[:eff_limit]
+        events = [
+            {
+                "stream_epoch": int(r["stream_epoch"]),
+                "seq": int(r["seq"]),
+                "tick": int(r["tick"]),
+                "company_id": r["company_id"],
+                "severity": r["severity"],
+                "category": r["category"],
+                "message": r["message"],
+                "data": _safe_json_loads(r["payload_json"]),
+                "received_at": r["received_at"],
+            }
+            for r in rows
+        ]
+
+        return sanitize_value(
+            {
+                "dsn_cost_usd": 0.0,
+                "count": len(events),
+                "limit": eff_limit,
+                "truncated": truncated,
+                "filters": filters,
+                "events": events,
+            }
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 8: query_assays
+    # -----------------------------------------------------------------------
+
+    def query_assays(
+        self,
+        *,
+        node_id: Optional[str] = None,
+        min_survey_level: Optional[int] = None,
+        direct_only: bool = False,
+        min_tick: Optional[int] = None,
+        max_tick: Optional[int] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        eff_limit = max(1, min(500, int(limit)))
+        filters = {
+            "node_id": node_id,
+            "min_survey_level": min_survey_level,
+            "direct_only": direct_only,
+            "min_tick": min_tick,
+            "max_tick": max_tick,
+        }
+
+        with self._connect_readonly() as conn:
+            tables = self._existing_tables(conn)
+            if "assay_discoveries" not in tables:
+                return {
+                    "dsn_cost_usd": 0.0,
+                    "count": 0,
+                    "limit": eff_limit,
+                    "truncated": False,
+                    "filters": filters,
+                    "assays": [],
+                }
+
+            clauses: List[str] = []
+            params: List[Any] = []
+            if node_id is not None:
+                clauses.append("node_id = ?")
+                params.append(node_id)
+            if min_survey_level is not None:
+                clauses.append("survey_level >= ?")
+                params.append(int(min_survey_level))
+            if direct_only:
+                clauses.append("direct_survey = 1")
+            if min_tick is not None:
+                clauses.append("tick >= ?")
+                params.append(int(min_tick))
+            if max_tick is not None:
+                clauses.append("tick <= ?")
+                params.append(int(max_tick))
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"""
+                SELECT stream_epoch, seq, tick, node_id, survey_level, direct_survey,
+                       revealed_deposits_json, discovered_quirk, payload_json, received_at
+                FROM assay_discoveries
+                {where_sql}
+                ORDER BY tick DESC, stream_epoch DESC, seq DESC
+                LIMIT ?
+            """
+            params.append(eff_limit + 1)
+            rows = conn.execute(sql, params).fetchall()
+
+        truncated = len(rows) > eff_limit
+        rows = rows[:eff_limit]
+        assays = [
+            {
+                "stream_epoch": int(r["stream_epoch"]),
+                "seq": int(r["seq"]),
+                "tick": int(r["tick"]),
+                "node_id": r["node_id"],
+                "survey_level": int(r["survey_level"]) if r["survey_level"] is not None else None,
+                "direct_survey": bool(r["direct_survey"]) if r["direct_survey"] is not None else None,
+                "revealed_deposits": _safe_json_loads(r["revealed_deposits_json"]),
+                "discovered_quirk": r["discovered_quirk"],
+                "data": _safe_json_loads(r["payload_json"]),
+                "received_at": r["received_at"],
+            }
+            for r in rows
+        ]
+
+        return sanitize_value(
+            {
+                "dsn_cost_usd": 0.0,
+                "count": len(assays),
+                "limit": eff_limit,
+                "truncated": truncated,
+                "filters": filters,
+                "assays": assays,
+            }
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 9: query_market_snapshots
+    # -----------------------------------------------------------------------
+
+    def query_market_snapshots(
+        self,
+        *,
+        kind: Optional[str] = None,
+        node_id: Optional[str] = None,
+        commodity: Optional[str] = None,
+        min_tick: Optional[int] = None,
+        max_tick: Optional[int] = None,
+        latest_only: bool = False,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        eff_limit = max(1, min(200, int(limit)))
+        filters = {
+            "kind": kind,
+            "node_id": node_id,
+            "commodity": commodity,
+            "min_tick": min_tick,
+            "max_tick": max_tick,
+            "latest_only": latest_only,
+        }
+
+        with self._connect_readonly() as conn:
+            tables = self._existing_tables(conn)
+            if "market_snapshots" not in tables:
+                return {
+                    "dsn_cost_usd": 0.0,
+                    "count": 0,
+                    "limit": eff_limit,
+                    "truncated": False,
+                    "filters": filters,
+                    "snapshots": [],
+                }
+
+            clauses: List[str] = []
+            params: List[Any] = []
+            if kind is not None:
+                clauses.append("kind = ?")
+                params.append(kind)
+            if node_id is not None:
+                clauses.append("node_id = ?")
+                params.append(node_id)
+            if commodity is not None:
+                clauses.append("commodity = ?")
+                params.append(commodity)
+            if min_tick is not None:
+                clauses.append("tick >= ?")
+                params.append(int(min_tick))
+            if max_tick is not None:
+                clauses.append("tick <= ?")
+                params.append(int(max_tick))
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            if latest_only:
+                sql = f"""
+                    WITH ranked AS (
+                        SELECT id, tick, kind, node_id, commodity, payload_json, recorded_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY kind, COALESCE(node_id, ''), COALESCE(commodity, '')
+                                   ORDER BY tick DESC, id DESC
+                               ) AS rn
+                        FROM market_snapshots
+                        {where_sql}
+                    )
+                    SELECT id, tick, kind, node_id, commodity, payload_json, recorded_at
+                    FROM ranked
+                    WHERE rn = 1
+                    ORDER BY tick DESC, id DESC
+                    LIMIT ?
+                """
+            else:
+                sql = f"""
+                    SELECT id, tick, kind, node_id, commodity, payload_json, recorded_at
+                    FROM market_snapshots
+                    {where_sql}
+                    ORDER BY tick DESC, id DESC
+                    LIMIT ?
+                """
+            params.append(eff_limit + 1)
+            rows = conn.execute(sql, params).fetchall()
+
+        truncated = len(rows) > eff_limit
+        rows = rows[:eff_limit]
+        snapshots = [
+            {
+                "id": int(r["id"]),
+                "tick": int(r["tick"]),
+                "kind": r["kind"],
+                "node_id": r["node_id"],
+                "commodity": r["commodity"],
+                "data": _safe_json_loads(r["payload_json"]),
+                "recorded_at": r["recorded_at"],
+            }
+            for r in rows
+        ]
+
+        return sanitize_value(
+            {
+                "dsn_cost_usd": 0.0,
+                "count": len(snapshots),
+                "limit": eff_limit,
+                "truncated": truncated,
+                "filters": filters,
+                "snapshots": snapshots,
+            }
+        )
+
 
 # ---------------------------------------------------------------------------
 # MCP Tool Definitions
@@ -1584,7 +2038,7 @@ _READ_ONLY_ANNOTATIONS: Dict[str, bool] = {
 
 
 def build_tool_definitions(*, default_sql_limit: int = DEFAULT_SQL_LIMIT, max_sql_limit: int = MAX_SQL_LIMIT) -> List[Dict[str, Any]]:
-    """Return MCP `tools/list` schema definitions for the 5 read-only telemetry tools."""
+    """Return MCP `tools/list` schema definitions for the 9 read-only telemetry tools."""
     return [
         {
             "name": "telemetry_summary",
@@ -1812,6 +2266,177 @@ def build_tool_definitions(*, default_sql_limit: int = DEFAULT_SQL_LIMIT, max_sq
             },
             "annotations": dict(_READ_ONLY_ANNOTATIONS),
         },
+        {
+            "name": "query_missions",
+            "description": (
+                "Query persisted MissionStateMachine workflows (mission_workflows and optional "
+                "mission_transitions) filtered by mission_id, state, assembly_id, or destination_node."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {
+                        "type": "string",
+                        "description": "Filter by exact mission_id.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Filter by workflow state (e.g. PLANNED, FUELED, VM_UPLOADED, LAUNCHED, IN_TRANSIT, ARRIVED, DEPLOYED, FAILED).",
+                    },
+                    "assembly_id": {
+                        "type": "string",
+                        "description": "Filter by assembly_id.",
+                    },
+                    "destination_node": {
+                        "type": "string",
+                        "description": "Filter by destination_node.",
+                    },
+                    "include_transitions": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include recent mission_transitions history per mission (default: false).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 50,
+                        "description": "Maximum missions to return (default 50, max 200).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "annotations": dict(_READ_ONLY_ANNOTATIONS),
+        },
+        {
+            "name": "query_events",
+            "description": (
+                "Query persisted Space Race stream events filtered by severity, category, "
+                "tick range, stream_epoch, and limit."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "severity": {
+                        "type": "string",
+                        "description": "Filter by event severity (e.g. info, warning, error, critical).",
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Filter by event category (e.g. thermal_runaway, pad_operational, rud).",
+                    },
+                    "min_tick": {
+                        "type": "integer",
+                        "description": "Inclusive minimum simulation tick.",
+                    },
+                    "max_tick": {
+                        "type": "integer",
+                        "description": "Inclusive maximum simulation tick.",
+                    },
+                    "stream_epoch": {
+                        "type": "integer",
+                        "description": "Optional stream_epoch filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 50,
+                        "description": "Maximum events to return (default 50, max 500).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "annotations": dict(_READ_ONLY_ANNOTATIONS),
+        },
+        {
+            "name": "query_assays",
+            "description": (
+                "Query persisted resource assay_discoveries by node_id, min_survey_level, "
+                "direct_only, and tick range."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Filter by exact node_id.",
+                    },
+                    "min_survey_level": {
+                        "type": "integer",
+                        "description": "Minimum survey_level threshold.",
+                    },
+                    "direct_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Return only direct_survey = 1 rows (default: false).",
+                    },
+                    "min_tick": {
+                        "type": "integer",
+                        "description": "Inclusive minimum simulation tick.",
+                    },
+                    "max_tick": {
+                        "type": "integer",
+                        "description": "Inclusive maximum simulation tick.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 50,
+                        "description": "Maximum assay discoveries to return (default 50, max 500).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "annotations": dict(_READ_ONLY_ANNOTATIONS),
+        },
+        {
+            "name": "query_market_snapshots",
+            "description": (
+                "Query persisted market_snapshots (rfps, macro, orderbook, p2p_listings, "
+                "p2p_contracts, leaderboard, comms) by kind, node_id, commodity, and tick range."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "description": "Snapshot kind (e.g. rfps, macro, orderbook, p2p_listings, p2p_contracts, leaderboard, comms).",
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional node_id filter.",
+                    },
+                    "commodity": {
+                        "type": "string",
+                        "description": "Optional commodity filter.",
+                    },
+                    "min_tick": {
+                        "type": "integer",
+                        "description": "Inclusive minimum simulation tick.",
+                    },
+                    "max_tick": {
+                        "type": "integer",
+                        "description": "Inclusive maximum simulation tick.",
+                    },
+                    "latest_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Return only the latest snapshot per (kind, node_id, commodity) group (default: false).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 20,
+                        "description": "Maximum snapshots to return (default 20, max 200).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "annotations": dict(_READ_ONLY_ANNOTATIONS),
+        },
     ]
 
 
@@ -1981,6 +2606,59 @@ class TelemetryMCPServer:
                         max_value=self.db.max_sql_limit,
                     ),
                 )
+            elif name == "query_missions":
+                _reject_unknown_args(
+                    args,
+                    {"mission_id", "state", "assembly_id", "destination_node", "include_transitions", "limit"},
+                )
+                payload = self.db.query_missions(
+                    mission_id=_require_opt_str(args, "mission_id"),
+                    state=_require_opt_str(args, "state"),
+                    assembly_id=_require_opt_str(args, "assembly_id"),
+                    destination_node=_require_opt_str(args, "destination_node"),
+                    include_transitions=_require_opt_bool(args, "include_transitions", default=False),
+                    limit=_require_opt_int(args, "limit", default=50, min_value=1, max_value=200) or 50,
+                )
+            elif name == "query_events":
+                _reject_unknown_args(
+                    args,
+                    {"severity", "category", "min_tick", "max_tick", "stream_epoch", "limit"},
+                )
+                payload = self.db.query_events(
+                    severity=_require_opt_str(args, "severity"),
+                    category=_require_opt_str(args, "category"),
+                    min_tick=_require_opt_int(args, "min_tick"),
+                    max_tick=_require_opt_int(args, "max_tick"),
+                    stream_epoch=_require_opt_int(args, "stream_epoch"),
+                    limit=_require_opt_int(args, "limit", default=50, min_value=1, max_value=500) or 50,
+                )
+            elif name == "query_assays":
+                _reject_unknown_args(
+                    args,
+                    {"node_id", "min_survey_level", "direct_only", "min_tick", "max_tick", "limit"},
+                )
+                payload = self.db.query_assays(
+                    node_id=_require_opt_str(args, "node_id"),
+                    min_survey_level=_require_opt_int(args, "min_survey_level"),
+                    direct_only=_require_opt_bool(args, "direct_only", default=False),
+                    min_tick=_require_opt_int(args, "min_tick"),
+                    max_tick=_require_opt_int(args, "max_tick"),
+                    limit=_require_opt_int(args, "limit", default=50, min_value=1, max_value=500) or 50,
+                )
+            elif name == "query_market_snapshots":
+                _reject_unknown_args(
+                    args,
+                    {"kind", "node_id", "commodity", "min_tick", "max_tick", "latest_only", "limit"},
+                )
+                payload = self.db.query_market_snapshots(
+                    kind=_require_opt_str(args, "kind"),
+                    node_id=_require_opt_str(args, "node_id"),
+                    commodity=_require_opt_str(args, "commodity"),
+                    min_tick=_require_opt_int(args, "min_tick"),
+                    max_tick=_require_opt_int(args, "max_tick"),
+                    latest_only=_require_opt_bool(args, "latest_only", default=False),
+                    limit=_require_opt_int(args, "limit", default=20, min_value=1, max_value=200) or 20,
+                )
             else:
                 raise KeyError(f"Unknown tool: {name}")
         except (SQLValidationError, ReadOnlyDatabaseError, ValueError) as exc:
@@ -2069,7 +2747,8 @@ class TelemetryMCPServer:
                 "instructions": (
                     "Read-only SQLite WAL telemetry server for Space Race match history at $0 DSN cost. "
                     "Use telemetry_summary, query_packets, query_receipts, query_flight_playbacks, "
-                    "or query_sql_readonly (SELECT/WITH only)."
+                    "query_missions, query_events, query_assays, query_market_snapshots, or "
+                    "query_sql_readonly (SELECT/WITH only)."
                 ),
             }
             return _jsonrpc_result(req_id, result) if has_id else None
@@ -2375,12 +3054,14 @@ __all__ = [
     "DEFAULT_MCP_PROTOCOL_VERSION",
     "DEFAULT_SQL_LIMIT",
     "FORBIDDEN_SQL_KEYWORDS",
+    "KNOWN_STORE_TABLES",
     "MAX_SQL_LIMIT",
     "ReadOnlyDatabaseError",
     "ReadOnlyTelemetryDB",
     "SERVER_NAME",
     "SERVER_VERSION",
     "SQLValidationError",
+    "SUCCESS_FLIGHT_OUTCOMES",
     "SUPPORTED_MCP_PROTOCOL_VERSIONS",
     "TelemetryMCPError",
     "TelemetryMCPServer",

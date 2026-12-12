@@ -195,6 +195,7 @@ def build_runner_policy(
             DurableProxyClient,
             FoundryDecisionClient,
             HybridAdvisorPolicy,
+            SwarmAdvisor,
             TypeSafeJevClient,
         )
 
@@ -204,6 +205,7 @@ def build_runner_policy(
             )
             pol = HybridAdvisorPolicy(advisor=adv, advisor_enabled=False, tick_ms=eff_tick)
             pol.advisor_backend = "disabled_mock"
+            pol.durable_client = None
             return pol
 
         prov = (advisor_provider or os.environ.get("ADVISOR_PROVIDER", "auto")).strip().lower()
@@ -211,7 +213,9 @@ def build_runner_policy(
         if prov == "jev" or (prov == "auto" and os.environ.get("TYPESAFE_API_KEY")):
             adv = TypeSafeJevClient(model_id=os.environ.get("TYPESAFE_JEV_MODEL", "jev-1.14.0"))
             backend = "jev"
-        elif prov in ("claude", "anthropic") or (prov == "auto" and os.environ.get("ANTHROPIC_API_KEY")):
+        elif prov in ("claude", "anthropic") or (
+            prov == "auto" and (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_FOUNDRY_API_KEY"))
+        ):
             adv = Claude5Client(
                 model_id=os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
                 base_url=os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
@@ -225,16 +229,26 @@ def build_runner_policy(
                 endpoint=os.environ.get("AZURE_FOUNDRY_ENDPOINT") or os.environ.get("FOUNDRY_ENDPOINT")
             )
             backend = "foundry"
-        elif prov == "durable" or (prov == "auto" and _env_bool("DURABLE_API_ENABLED", False)):
-            adv = DurableProxyClient()
-            backend = "durable"
         else:
+            # DurableProxyClient lacks .advise() (commitment/approval checker only) and is never wired as SwarmAdvisor.
             adv = DeterministicLocalDouble(
                 fault_mode="nominal", model_id="jev-1.14.0-mock", bias_mode="state_aware"
             )
             backend = "mock"
+
+        if not isinstance(adv, SwarmAdvisor):
+            adv = DeterministicLocalDouble(
+                fault_mode="nominal", model_id="jev-1.14.0-mock", bias_mode="state_aware"
+            )
+            backend = "mock"
+
         pol = HybridAdvisorPolicy(advisor=adv, advisor_enabled=True, tick_ms=eff_tick)
         pol.advisor_backend = backend
+        pol.durable_client = (
+            DurableProxyClient()
+            if (prov == "durable" or _env_bool("DURABLE_API_ENABLED", False))
+            else None
+        )
         return pol
     if p == "v5":
         return _RunnerHybridPolicy(variant_id="V5_FACTORY_SWARM", tick_ms=eff_tick)
@@ -1010,6 +1024,12 @@ async def run_live(
             await eff_fable_advisor.aclose()
         if policy_obj is not None and hasattr(policy_obj, "advisor") and hasattr(policy_obj.advisor, "aclose"):
             await policy_obj.advisor.aclose()
+        if (
+            policy_obj is not None
+            and getattr(policy_obj, "durable_client", None) is not None
+            and hasattr(policy_obj.durable_client, "aclose")
+        ):
+            await policy_obj.durable_client.aclose()
         if fable_archive is not None:
             fable_archive.close()
         for sig in installed_sigs:

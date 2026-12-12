@@ -37,6 +37,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
+from swarm_rocket.spacerace import astro as _astro
 from swarm_rocket.spacerace.astro import (
     AU_KM,
     G0_MS2,
@@ -45,11 +46,17 @@ from swarm_rocket.spacerace.astro import (
     PLANETARY_BODIES,
     SIM_HOURS_PER_TICK,
     KeplerianElements,
+    Spaceport,
     compute_porkchop,
+    parse_spaceports_from_catalog,
 )
 from swarm_rocket.spacerace.flight_programs import (
+    ATMOSPHERIC_REENTRY_SRC,
+    ORBITAL_DOCKING_SRC,
+    REUSABLE_BOOSTER_LANDING_SRC,
     SITE_AUTONOMY_FDIR_SRC,
     STARTER_LEO_ASCENT_SRC,
+    VACUUM_TRANSFER_SRC,
 )
 from swarm_rocket.spacerace.rk4_twin import (
     SITE_SCENARIOS,
@@ -173,6 +180,146 @@ _BODY_ALIASES: dict[str, str] = {
     "psyche": "belt_psyche",
     "luna": "moon",
 }
+
+VALID_TRANSFER_MODES: tuple[str, ...] = ("hohmann", "lambert", "fast_burn", "low_energy")
+
+
+def load_catalog_snapshot(catalog: Mapping[str, Any] | str | Path) -> dict[str, Any]:
+    """Load a ``GET /v1/catalog`` JSON snapshot from path or mapping."""
+    if isinstance(catalog, Mapping):
+        return dict(catalog)
+    path = Path(catalog)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Catalog JSON at {path} must be a JSON object")
+    return dict(raw)
+
+
+def _resolve_catalog_context(catalog: Mapping[str, Any] | str | Path | None) -> dict[str, Any]:
+    """Extract nodes, spaceports, kits, and bodies from an optional catalog snapshot."""
+    if catalog is None:
+        return {"nodes": {}, "spaceports": {}, "kits": {}, "raw": {}}
+    raw = load_catalog_snapshot(catalog)
+    nodes: dict[str, dict[str, Any]] = {}
+    kits: dict[str, dict[str, Any]] = {}
+    spaceports: dict[str, Spaceport] = {}
+
+    if hasattr(_astro, "parse_catalog"):
+        try:
+            parsed = _astro.parse_catalog(raw)
+            if isinstance(parsed, Mapping):
+                for nid, node in (parsed.get("nodes") or {}).items():
+                    if isinstance(node, Mapping):
+                        nodes[str(nid)] = dict(node)
+                for sp_id, sp in (parsed.get("earth_spaceports") or parsed.get("spaceports") or {}).items():
+                    spaceports[str(sp_id)] = sp if isinstance(sp, Spaceport) else Spaceport.from_dict(sp)
+            else:
+                for nid, node in (getattr(parsed, "nodes", None) or {}).items():
+                    nodes[str(nid)] = dict(node) if isinstance(node, Mapping) else {"node_id": str(nid), "raw": node}
+                for sp_id, sp in (getattr(parsed, "earth_spaceports", None) or {}).items():
+                    spaceports[str(sp_id)] = sp if isinstance(sp, Spaceport) else Spaceport.from_dict(sp)
+        except Exception:
+            pass
+
+    if not spaceports:
+        try:
+            spaceports = parse_spaceports_from_catalog(raw)
+        except Exception:
+            spaceports = {}
+
+    for entry in raw.get("nodes") or []:
+        if isinstance(entry, Mapping):
+            nid = str(entry.get("node_id") or entry.get("id") or "").strip()
+            if nid and nid not in nodes:
+                nodes[nid] = dict(entry)
+
+    for kit_key in ("kits", "payload_kits", "catalog_kits"):
+        raw_kits = raw.get(kit_key)
+        if isinstance(raw_kits, Sequence) and not isinstance(raw_kits, (str, bytes)):
+            for item in raw_kits:
+                if isinstance(item, Mapping):
+                    kid = str(item.get("kit_id") or item.get("id") or item.get("name") or "").strip()
+                    if kid:
+                        kits[kid] = dict(item)
+        elif isinstance(raw_kits, Mapping):
+            for kid, item in raw_kits.items():
+                if isinstance(item, Mapping):
+                    kits[str(kid)] = dict(item)
+
+    return {"nodes": nodes, "spaceports": spaceports, "kits": kits, "raw": raw}
+
+
+def _compute_cargo_and_kits_mass_t(
+    cargo: Mapping[str, float] | None,
+    kits: Sequence[str | Mapping[str, Any]] | None,
+    catalog_ctx: Mapping[str, Any],
+) -> tuple[float, float]:
+    """Validate and sum cargo + payload kit masses in tonnes."""
+    cargo_t = 0.0
+    if cargo is not None:
+        if not isinstance(cargo, Mapping):
+            raise TypeError(f"cargo must be a mapping of commodity -> tonnes, got {type(cargo)!r}")
+        for commodity, qty in cargo.items():
+            q = float(qty)
+            if not math.isfinite(q) or q < 0.0:
+                raise ValueError(f"cargo[{commodity!r}] must be a finite non-negative number, got {qty!r}")
+            cargo_t += q
+
+    kits_t = 0.0
+    if kits is not None:
+        cat_kits: Mapping[str, Any] = catalog_ctx.get("kits", {})
+        for idx, item in enumerate(kits):
+            if isinstance(item, Mapping):
+                m_raw = item.get("mass_t", item.get("dry_mass_t", 1.5))
+                m_val = float(m_raw)
+            elif isinstance(item, str):
+                k_name = item.strip()
+                if not k_name:
+                    raise ValueError(f"kits[{idx}] must be non-empty")
+                k_meta = cat_kits.get(k_name)
+                if isinstance(k_meta, Mapping) and "mass_t" in k_meta:
+                    m_val = float(k_meta["mass_t"])
+                else:
+                    m_val = 1.5
+            else:
+                raise TypeError(f"kits[{idx}] must be a str or mapping, got {type(item)!r}")
+            if not math.isfinite(m_val) or m_val < 0.0:
+                raise ValueError(f"kits[{idx}] mass_t must be >= 0, got {m_val!r}")
+            kits_t += m_val
+
+    return (cargo_t, kits_t)
+
+
+def _resolve_land_anywhere(
+    target_body: str | None,
+    target_lat_deg: float | None,
+    target_lon_deg: float | None,
+) -> tuple[str | None, float | None, float | None]:
+    """Validate optional Land-Anywhere coordinates matching ``launch_transit`` rules."""
+    if target_lat_deg is not None or target_lon_deg is not None:
+        if target_body is None or target_lat_deg is None or target_lon_deg is None:
+            raise ValueError(
+                "Land-Anywhere target requires all three of 'target_body', 'target_lat_deg', 'target_lon_deg'"
+            )
+    if target_body is not None:
+        raw = str(target_body).strip().lower()
+        if not raw:
+            raise ValueError("target_body must be non-empty")
+        resolved = _BODY_ALIASES.get(raw, raw)
+        if resolved not in PLANETARY_BODIES:
+            raise ValueError(f"Unknown target_body {target_body!r}; known: {sorted(PLANETARY_BODIES)}")
+        target_body = resolved
+    if target_lat_deg is not None:
+        lat = float(target_lat_deg)
+        if not (-89.9 <= lat <= 89.9):
+            raise ValueError(f"target_lat_deg={lat} must be in [-89.9, 89.9]")
+        target_lat_deg = lat
+    if target_lon_deg is not None:
+        lon = float(target_lon_deg)
+        if not (-180.0 <= lon <= 180.0):
+            raise ValueError(f"target_lon_deg={lon} must be in [-180.0, 180.0]")
+        target_lon_deg = lon
+    return (target_body, target_lat_deg, target_lon_deg)
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +720,15 @@ class RK4SweepReport:
     executor: str
     elapsed_s: float
     mode: str = "rk4"
+    origin_node: str | None = None
+    target_body: str | None = None
+    target_lat_deg: float | None = None
+    target_lon_deg: float | None = None
+    transfer_mode: str | None = None
+    entry_fpa_deg: float = -3.5
+    effective_payload_mass_t: float = 0.0
+    cargo_mass_t: float = 0.0
+    kits_mass_t: float = 0.0
 
     def to_dict(self, *, include_per_seed: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -615,6 +771,25 @@ class RK4SweepReport:
             "executor": self.executor,
             "elapsed_s": round(self.elapsed_s, 4),
         }
+        if (
+            self.origin_node is not None
+            or self.target_body is not None
+            or self.transfer_mode is not None
+            or self.cargo_mass_t > 0.0
+            or self.kits_mass_t > 0.0
+            or abs(self.entry_fpa_deg - (-3.5)) > 1e-6
+        ):
+            payload["mission_params"] = {
+                "origin_node": self.origin_node,
+                "target_body": self.target_body,
+                "target_lat_deg": self.target_lat_deg,
+                "target_lon_deg": self.target_lon_deg,
+                "transfer_mode": self.transfer_mode,
+                "entry_fpa_deg": self.entry_fpa_deg,
+                "effective_payload_mass_t": self.effective_payload_mass_t,
+                "cargo_mass_t": self.cargo_mass_t,
+                "kits_mass_t": self.kits_mass_t,
+            }
         if include_per_seed:
             payload["per_seed"] = [s.to_dict() for s in self.per_seed]
         return payload
@@ -638,6 +813,8 @@ class _RK4WorkerTask:
     booster_source: str | None
     init_state: dict[str, float] | None
     max_time_s: float
+    entry_fpa_deg: float = -3.5
+    entry_speed_ms: float | None = None
 
 
 def _rk4_worker(task: _RK4WorkerTask) -> RK4SeedOutcome:
@@ -657,6 +834,8 @@ def _rk4_worker(task: _RK4WorkerTask) -> RK4SeedOutcome:
         fuel_fraction=task.fuel_fraction,
         booster_source=task.booster_source,
         init_state=task.init_state,
+        entry_speed_ms=task.entry_speed_ms,
+        entry_fpa_deg=task.entry_fpa_deg,
         max_time_s=task.max_time_s,
         record_trace=False,
     )
@@ -740,6 +919,16 @@ def run_rk4_monte_carlo_sweep(
     max_failure_diagnostics: int = 20,
     executor: ExecutorKind = "process",
     mp_context: str | None = None,
+    origin_node: str | None = None,
+    kits: Sequence[str | Mapping[str, Any]] | None = None,
+    cargo: Mapping[str, float] | None = None,
+    target_body: str | None = None,
+    target_lat_deg: float | None = None,
+    target_lon_deg: float | None = None,
+    transfer_mode: str | None = None,
+    entry_fpa_deg: float = -3.5,
+    entry_speed_ms: float | None = None,
+    catalog: Mapping[str, Any] | str | Path | None = None,
 ) -> RK4SweepReport:
     """Run a multi-core parallel 0.5 s polar RK4 Monte Carlo pre-flight sweep.
 
@@ -750,6 +939,52 @@ def run_rk4_monte_carlo_sweep(
     azimuth, atmospheric, and thrust perturbations across CPU workers.
     """
     t0 = time.perf_counter()
+    if transfer_mode is not None and transfer_mode not in VALID_TRANSFER_MODES:
+        raise ValueError(f"Unsupported transfer_mode {transfer_mode!r}; valid: {VALID_TRANSFER_MODES}")
+    eff_fpa = float(entry_fpa_deg)
+    if not (-89.0 <= eff_fpa <= -0.1):
+        raise ValueError(f"entry_fpa_deg={eff_fpa} must be in [-89.0, -0.1]")
+
+    catalog_ctx = _resolve_catalog_context(catalog)
+    res_target_body, res_target_lat, res_target_lon = _resolve_land_anywhere(
+        target_body, target_lat_deg, target_lon_deg
+    )
+    cargo_t, kits_t = _compute_cargo_and_kits_mass_t(cargo, kits, catalog_ctx)
+    eff_payload_t = float(payload_mass_t) + cargo_t + kits_t
+
+    eff_body_id = _BODY_ALIASES.get(str(body_id).strip().lower(), str(body_id).strip().lower())
+    eff_lat_deg = float(lat_deg)
+    eff_elev_m = float(elevation_m)
+    eff_min_az = min_azimuth_deg
+    eff_max_az = max_azimuth_deg
+
+    if origin_node is not None:
+        sp_map: Mapping[str, Spaceport] = catalog_ctx.get("spaceports", {})
+        if origin_node in sp_map:
+            sp = sp_map[origin_node]
+            eff_body_id = "earth"
+            eff_lat_deg = sp.lat_deg
+            eff_elev_m = sp.elevation_m
+            if eff_min_az is None:
+                eff_min_az = sp.min_azimuth_deg
+            if eff_max_az is None:
+                eff_max_az = sp.max_azimuth_deg
+        else:
+            o_low = _BODY_ALIASES.get(origin_node.strip().lower(), origin_node.strip().lower())
+            if o_low in PLANETARY_BODIES and phase == "ascent":
+                eff_body_id = o_low
+            elif origin_node in catalog_ctx.get("nodes", {}):
+                node_meta = catalog_ctx["nodes"][origin_node]
+                b_cand = str(node_meta.get("body_id") or node_meta.get("parent_body") or "").strip().lower()
+                b_cand = _BODY_ALIASES.get(b_cand, b_cand)
+                if b_cand in PLANETARY_BODIES and phase == "ascent":
+                    eff_body_id = b_cand
+
+    if res_target_body is not None and phase in ("powered_descent", "atmospheric_reentry"):
+        eff_body_id = res_target_body
+        if res_target_lat is not None:
+            eff_lat_deg = res_target_lat
+
     vehicle = _coerce_vehicle_config(vehicle_cfg)
     seed_list = _resolve_seeds(seeds, base_seed)
     wind_lo, wind_hi = float(wind_shear_range_ms[0]), float(wind_shear_range_ms[1])
@@ -794,7 +1029,7 @@ def run_rk4_monte_carlo_sweep(
         )
         return RK4SweepReport(
             phase=phase,
-            body_id=body_id,
+            body_id=eff_body_id,
             vehicle_name=vehicle.name,
             lint_ok=lint_res.ok,
             lint_errors=lint_res.errors,
@@ -827,20 +1062,29 @@ def run_rk4_monte_carlo_sweep(
             workers_used=0,
             executor="inline",
             elapsed_s=time.perf_counter() - t0,
+            origin_node=origin_node,
+            target_body=res_target_body,
+            target_lat_deg=res_target_lat,
+            target_lon_deg=res_target_lon,
+            transfer_mode=transfer_mode,
+            entry_fpa_deg=eff_fpa,
+            effective_payload_mass_t=eff_payload_t,
+            cargo_mass_t=cargo_t,
+            kits_mass_t=kits_t,
         )
 
     # 2. Build deterministic per-seed tasks
     tasks: list[_RK4WorkerTask] = []
     init_state_copy = dict(init_state) if init_state is not None else None
     for s_val in seed_list:
-        rng = _deterministic_sub_rng("rk4_sweep", s_val, f"{phase}:{body_id}")
+        rng = _deterministic_sub_rng("rk4_sweep", s_val, f"{phase}:{eff_body_id}")
         wind_val = round(rng.uniform(wind_lo, wind_hi), 3) if wind_hi > wind_lo else wind_lo
         override = rng.random() < override_p
         az = float(launch_azimuth_deg) + (rng.uniform(-az_jitter, az_jitter) if az_jitter > 0.0 else 0.0)
-        if min_azimuth_deg is not None:
-            az = max(float(min_azimuth_deg), az)
-        if max_azimuth_deg is not None:
-            az = min(float(max_azimuth_deg), az)
+        if eff_min_az is not None:
+            az = max(float(eff_min_az), az)
+        if eff_max_az is not None:
+            az = min(float(eff_max_az), az)
         az = round(max(0.0, min(360.0, az)), 4)
         tasks.append(
             _RK4WorkerTask(
@@ -848,18 +1092,20 @@ def run_rk4_monte_carlo_sweep(
                 vehicle=vehicle,
                 seed=s_val,
                 phase=phase,
-                body_id=body_id,
-                lat_deg=float(lat_deg),
-                elevation_m=float(elevation_m),
+                body_id=eff_body_id,
+                lat_deg=eff_lat_deg,
+                elevation_m=eff_elev_m,
                 launch_azimuth_deg=az,
                 target_alt_m=float(target_alt_m) if target_alt_m is not None else None,
-                payload_mass_t=float(payload_mass_t),
+                payload_mass_t=eff_payload_t,
                 wind_shear_ms=wind_val,
                 weather_override=override,
                 fuel_fraction=float(fuel_fraction),
                 booster_source=booster_source,
                 init_state=init_state_copy,
                 max_time_s=float(max_time_s),
+                entry_fpa_deg=eff_fpa,
+                entry_speed_ms=float(entry_speed_ms) if entry_speed_ms is not None else None,
             )
         )
 
@@ -919,7 +1165,23 @@ def run_rk4_monte_carlo_sweep(
         gate_reasons.append(
             f"pass_rate {pass_rate * 100.0:.2f}% < threshold {hitl_pass_rate_threshold * 100.0:.2f}%"
         )
-    hitl_ready = bool(lint_res.ok and booster_lint_ok and len(outcomes) > 0 and not gate_reasons)
+    if booster_source is not None:
+        if booster_pass_rate is None:
+            gate_reasons.append("booster_pass_rate is None (coupled booster did not run)")
+        elif booster_pass_rate < float(hitl_pass_rate_threshold):
+            gate_reasons.append(
+                f"booster_pass_rate {booster_pass_rate * 100.0:.2f}% < threshold {hitl_pass_rate_threshold * 100.0:.2f}%"
+            )
+    hitl_ready = bool(
+        lint_res.ok
+        and booster_lint_ok
+        and len(outcomes) > 0
+        and not gate_reasons
+        and (
+            booster_source is None
+            or (booster_pass_rate is not None and booster_pass_rate >= float(hitl_pass_rate_threshold))
+        )
+    )
     if hitl_ready:
         gate_reasons.append(
             f"PASSED pre-flight gate ({passed}/{len(outcomes)} = {pass_rate * 100.0:.2f}%, 0 lint errors)"
@@ -927,7 +1189,7 @@ def run_rk4_monte_carlo_sweep(
 
     return RK4SweepReport(
         phase=phase,
-        body_id=body_id,
+        body_id=eff_body_id,
         vehicle_name=vehicle.name,
         lint_ok=lint_res.ok,
         lint_errors=lint_res.errors,
@@ -960,6 +1222,15 @@ def run_rk4_monte_carlo_sweep(
         workers_used=workers_used,
         executor=exec_used,
         elapsed_s=time.perf_counter() - t0,
+        origin_node=origin_node,
+        target_body=res_target_body,
+        target_lat_deg=res_target_lat,
+        target_lon_deg=res_target_lon,
+        transfer_mode=transfer_mode,
+        entry_fpa_deg=eff_fpa,
+        effective_payload_mass_t=eff_payload_t,
+        cargo_mass_t=cargo_t,
+        kits_mass_t=kits_t,
     )
 
 
@@ -1556,9 +1827,11 @@ class PorkchopSweepReport:
     executor: str
     elapsed_s: float
     mode: str = "porkchop"
+    origin_node: str | None = None
+    transfer_mode: str = "lambert"
 
     def to_dict(self, *, include_matrices: bool = False) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "mode": self.mode,
             "targets": list(self.targets),
             "total_lambert_solves": self.total_lambert_solves,
@@ -1572,6 +1845,11 @@ class PorkchopSweepReport:
             "executor": self.executor,
             "elapsed_s": round(self.elapsed_s, 4),
         }
+        if self.origin_node is not None:
+            payload["origin_node"] = self.origin_node
+        if self.transfer_mode != "lambert":
+            payload["transfer_mode"] = self.transfer_mode
+        return payload
 
 
 def _coerce_kepler_elements(obj: KeplerianElements | Mapping[str, Any]) -> KeplerianElements:
@@ -1834,6 +2112,9 @@ def run_porkchop_sweep(
     chunk_rows: int = 16,
     executor: ExecutorKind = "process",
     mp_context: str | None = None,
+    origin_node: str | None = None,
+    transfer_mode: str = "lambert",
+    catalog: Mapping[str, Any] | str | Path | None = None,
 ) -> PorkchopSweepReport:
     """Compute multi-target 3D Lambert porkchop grids in parallel across CPU cores.
 
@@ -1842,12 +2123,42 @@ def run_porkchop_sweep(
     bit-for-bit identical matrices and ranked launch windows across worker counts.
     """
     t0 = time.perf_counter()
+    if transfer_mode not in VALID_TRANSFER_MODES:
+        raise ValueError(f"Unsupported transfer_mode {transfer_mode!r}; valid: {VALID_TRANSFER_MODES}")
+
     dep_arr = np.asarray(departure_ticks, dtype=np.float64).reshape(-1)
     tof_arr = np.asarray(tof_grid_hours, dtype=np.float64).reshape(-1)
     if dep_arr.size == 0 or tof_arr.size == 0:
         raise ValueError("departure_ticks and tof_grid_hours must be non-empty")
 
+    catalog_ctx = _resolve_catalog_context(catalog)
+    cat_nodes: Mapping[str, dict[str, Any]] = catalog_ctx.get("nodes", {})
+
     default_dep = _coerce_kepler_elements(depart_elements) if depart_elements is not None else None
+    eff_mu_central = mu_central_km3_s2
+    eff_depart_mu = depart_mu_km3_s2
+    eff_depart_r = depart_parking_r_km
+
+    if origin_node is not None and default_dep is None:
+        o_key = _BODY_ALIASES.get(origin_node.strip().lower(), origin_node.strip().lower())
+        if origin_node in cat_nodes and "orbital_elements" in cat_nodes[origin_node]:
+            node_d = cat_nodes[origin_node]
+            default_dep = _coerce_kepler_elements(node_d)
+            b_const = PLANETARY_BODIES.get(o_key)
+            if eff_depart_mu is MU_EARTH and b_const is not None:
+                eff_depart_mu = b_const.mu_km3_s2
+            if eff_depart_r is None and b_const is not None:
+                eff_depart_r = b_const.parking_radius_km
+        elif o_key in DEFAULT_BODY_EPHEMERIDES:
+            default_dep = DEFAULT_BODY_EPHEMERIDES[o_key]
+            b_const = PLANETARY_BODIES.get(o_key)
+            if b_const is not None:
+                eff_depart_mu = b_const.mu_km3_s2
+                if eff_depart_r is None:
+                    eff_depart_r = b_const.parking_radius_km
+            elif o_key == "leo_parking":
+                eff_depart_mu = None
+                eff_depart_r = None
 
     raw_targets: list[str | PorkchopTarget | Mapping[str, Any]]
     if isinstance(targets, Mapping):
@@ -1860,17 +2171,43 @@ def run_porkchop_sweep(
     if not raw_targets:
         raise ValueError("targets must be non-empty")
 
+    expanded_targets: list[str | PorkchopTarget | Mapping[str, Any]] = []
+    for spec in raw_targets:
+        if isinstance(spec, str):
+            s_strip = spec.strip()
+            if s_strip.lower() in ("all", "*") and cat_nodes:
+                for nid, ndata in cat_nodes.items():
+                    if nid == origin_node or nid.lower() in ("sun", "earth"):
+                        continue
+                    if "orbital_elements" in ndata or "semi_major_axis_km" in ndata:
+                        expanded_targets.append(ndata)
+                continue
+            if s_strip in cat_nodes and (
+                "orbital_elements" in cat_nodes[s_strip] or "semi_major_axis_km" in cat_nodes[s_strip]
+            ):
+                expanded_targets.append(cat_nodes[s_strip])
+                continue
+        expanded_targets.append(spec)
+
+    if not expanded_targets:
+        raise ValueError("No valid targets resolved (check --targets and --catalog)")
+
     resolved_targets = [
         resolve_porkchop_target(
             spec,
             default_depart=default_dep,
-            default_mu_central=mu_central_km3_s2,
-            default_depart_mu=depart_mu_km3_s2,
-            default_depart_parking_r_km=depart_parking_r_km,
+            default_mu_central=eff_mu_central,
+            default_depart_mu=eff_depart_mu,
+            default_depart_parking_r_km=eff_depart_r,
             default_prograde=prograde,
         )
-        for spec in raw_targets
+        for spec in expanded_targets
     ]
+    eff_tof_weight = float(tof_weight_kms_per_day)
+    if transfer_mode == "fast_burn":
+        eff_tof_weight = max(eff_tof_weight, 0.015)
+    elif transfer_mode == "low_energy":
+        eff_tof_weight = 0.0
     seen_ids: set[str] = set()
     for tgt in resolved_targets:
         if tgt.target_id in seen_ids:
@@ -1948,7 +2285,7 @@ def run_porkchop_sweep(
             dv_tot=stitched_dv_tot,
             top_k=top_k_per_target,
             min_window_sep_ticks=min_window_sep_ticks,
-            tof_weight_kms_per_day=tof_weight_kms_per_day,
+            tof_weight_kms_per_day=eff_tof_weight,
         )
         total_solves += int(stitched_dv_tot.size)
         valid_cells = int(np.isfinite(stitched_dv_tot).sum())
@@ -2009,6 +2346,8 @@ def run_porkchop_sweep(
         workers_used=workers_used,
         executor=exec_used,
         elapsed_s=time.perf_counter() - t0,
+        origin_node=origin_node,
+        transfer_mode=transfer_mode,
     )
 
 
@@ -2371,11 +2710,112 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Include 2D porkchop matrices in emitted JSON.",
     )
     parser.add_argument(
+        "--catalog",
+        type=Path,
+        default=None,
+        help="Optional path to GET /v1/catalog JSON snapshot to resolve nodes, kits, and spaceports.",
+    )
+    parser.add_argument(
+        "--origin-node",
+        type=str,
+        default=None,
+        help="Optional origin spaceport or catalog node id (e.g. earth_cape, earth, moon, leo_parking).",
+    )
+    parser.add_argument(
+        "--target-alt",
+        type=float,
+        default=None,
+        help="Optional target orbital altitude in meters (e.g. 220000, 400000, 560000, 620000).",
+    )
+    parser.add_argument(
+        "--payload-mass",
+        type=float,
+        default=0.0,
+        help="Payload mass in tonnes (default: 0.0).",
+    )
+    parser.add_argument(
+        "--cargo",
+        type=str,
+        default=None,
+        help="Optional JSON dict of commodity->tonnes cargo manifest (e.g. '{\"water_ice\": 4.0}').",
+    )
+    parser.add_argument(
+        "--kits",
+        type=str,
+        default=None,
+        help="Optional comma-separated kit IDs or JSON list of kit IDs/objects.",
+    )
+    parser.add_argument(
+        "--target-body",
+        type=str,
+        default=None,
+        help="Optional Land-Anywhere target body id (e.g. moon, mars, belt_ceres).",
+    )
+    parser.add_argument(
+        "--target-lat",
+        type=float,
+        default=None,
+        help="Optional Land-Anywhere target latitude in degrees [-89.9, 89.9].",
+    )
+    parser.add_argument(
+        "--target-lon",
+        type=float,
+        default=None,
+        help="Optional Land-Anywhere target longitude in degrees [-180.0, 180.0].",
+    )
+    parser.add_argument(
+        "--transfer-mode",
+        choices=VALID_TRANSFER_MODES,
+        default="lambert",
+        help="Orbital transfer mode (default: lambert).",
+    )
+    parser.add_argument(
+        "--entry-fpa",
+        type=float,
+        default=-3.5,
+        help="Atmospheric reentry flight-path angle in degrees [-89.0, -0.1] (default: -3.5).",
+    )
+    parser.add_argument(
         "--strict-gate",
         action="store_true",
         help="Exit with status 2 if any executed HITL/autonomy gate is not ready.",
     )
     return parser
+
+
+def _default_flight_source_for_phase(phase: FlightPhase, body_id: str) -> str:
+    if phase == "booster_landing":
+        return REUSABLE_BOOSTER_LANDING_SRC
+    if phase == "atmospheric_reentry":
+        return ATMOSPHERIC_REENTRY_SRC
+    if phase == "orbital_docking":
+        return ORBITAL_DOCKING_SRC
+    if phase == "powered_descent":
+        return VACUUM_TRANSFER_SRC
+    if body_id.strip().lower() != "earth":
+        return VACUUM_TRANSFER_SRC
+    return STARTER_LEO_ASCENT_SRC
+
+
+def _parse_cli_cargo(raw: str | None) -> dict[str, float] | None:
+    if raw is None or not raw.strip():
+        return None
+    obj = json.loads(raw)
+    if not isinstance(obj, Mapping):
+        raise ValueError("--cargo must be a JSON object mapping commodity -> tonnes")
+    return {str(k): float(v) for k, v in obj.items()}
+
+
+def _parse_cli_kits(raw: str | None) -> list[str | Mapping[str, Any]] | None:
+    if raw is None or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.startswith("["):
+        obj = json.loads(s)
+        if not isinstance(obj, list):
+            raise ValueError("--kits JSON must be a list")
+        return obj
+    return [part.strip() for part in s.split(",") if part.strip()]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2389,6 +2829,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "workers": args.workers,
         "executor": args.executor,
     }
+    catalog_data = load_catalog_snapshot(args.catalog) if args.catalog is not None else None
+    if args.catalog is not None:
+        json_payload["catalog"] = str(args.catalog)
+
+    cargo_map = _parse_cli_cargo(args.cargo)
+    kits_list = _parse_cli_kits(args.kits)
 
     custom_source = args.source.read_text(encoding="utf-8") if args.source is not None else None
     flight_override = (
@@ -2408,7 +2854,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     gate_ok = True
 
     if args.mode in ("rk4", "all"):
-        flight_src = flight_override if flight_override is not None else STARTER_LEO_ASCENT_SRC
+        flight_src = (
+            flight_override
+            if flight_override is not None
+            else _default_flight_source_for_phase(args.phase, args.body)
+        )
         rk4_report = run_rk4_monte_carlo_sweep(
             flight_src,
             STARTER_LIFTER_MK1_CFG,
@@ -2420,9 +2870,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             launch_azimuth_deg=args.azimuth,
             azimuth_jitter_deg=args.azimuth_jitter,
             wind_shear_range_ms=(args.wind_min, args.wind_max),
+            target_alt_m=args.target_alt,
+            payload_mass_t=args.payload_mass,
             booster_source=booster_src,
             hitl_pass_rate_threshold=args.hitl_threshold,
             executor=args.executor,
+            origin_node=args.origin_node,
+            kits=kits_list,
+            cargo=cargo_map,
+            target_body=args.target_body,
+            target_lat_deg=args.target_lat,
+            target_lon_deg=args.target_lon,
+            transfer_mode=args.transfer_mode,
+            entry_fpa_deg=args.entry_fpa,
+            catalog=catalog_data,
         )
         reports["rk4"] = rk4_report
         json_payload["rk4"] = rk4_report.to_dict(include_per_seed=args.include_per_seed)
@@ -2459,6 +2920,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             top_k_per_target=min(5, args.top_k),
             top_k_global=args.top_k,
             executor=args.executor,
+            origin_node=args.origin_node,
+            transfer_mode=args.transfer_mode,
+            catalog=catalog_data,
         )
         reports["porkchop"] = porkchop_report
         json_payload["porkchop"] = porkchop_report.to_dict(include_matrices=args.include_matrices)
@@ -2507,8 +2971,10 @@ __all__ = [
     "SiteSeedOutcome",
     "SiteSweepReport",
     "TargetPorkchopSummary",
+    "VALID_TRANSFER_MODES",
     "build_arg_parser",
     "format_markdown_summary",
+    "load_catalog_snapshot",
     "main",
     "resolve_output_paths",
     "resolve_porkchop_target",

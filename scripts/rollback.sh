@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERIFY_ONLY=0
 KILL9_DRILL=0
+SPACERACE_KILL9_DRILL=0
 TARGET_TAG=""
 WORKTREE_DIR=""
 
@@ -15,6 +16,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --kill9-drill)
       KILL9_DRILL=1
+      shift
+      ;;
+    --spacerace-kill9-drill)
+      SPACERACE_KILL9_DRILL=1
       shift
       ;;
     --to-tag)
@@ -35,7 +40,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--verify-only] [--kill9-drill] [--to-tag <tag> --worktree-dir <dir>]" >&2
+      echo "Usage: $0 [--verify-only] [--kill9-drill] [--spacerace-kill9-drill] [--to-tag <tag> --worktree-dir <dir>]" >&2
       exit 2
       ;;
   esac
@@ -264,8 +269,196 @@ PY
   fi
 }
 
+run_spacerace_kill9_drill() {
+  local dir="$1"
+  local drill_dir t_start t_end elapsed sr_pid py_bin
+  drill_dir="$(mktemp -d "${TMPDIR:-/tmp}/spacerace_kill9_drill.XXXXXX")"
+  t_start="$(date +%s)"
+
+  cd "$dir"
+  if [[ -x "$dir/.venv/bin/python" ]]; then
+    py_bin=("$dir/.venv/bin/python")
+  else
+    py_bin=(uv run --no-sync python)
+  fi
+  echo "[rollback] Starting SpaceRaceDaemon / SpaceRaceStore kill -9 WAL recovery drill in $drill_dir"
+
+  FABLE_ENABLED=false FAST_ADVISOR_PROVIDER=none DURABLE_API_ENABLED=false \
+    "${py_bin[@]}" - "$drill_dir" <<'PY' &
+import json
+import sys
+import time
+from pathlib import Path
+
+from swarm_rocket.spacerace.actions import make_idempotency_key, validate_action_batch
+from swarm_rocket.spacerace.daemon import MissionStateMachine
+from swarm_rocket.spacerace.flight_programs import STARTER_LEO_ASCENT_SRC
+from swarm_rocket.spacerace.ingestor import SpaceRaceStore
+
+drill_dir = Path(sys.argv[1])
+db_path = drill_dir / "spacerace.sqlite"
+
+store = SpaceRaceStore(db_path)
+sm = MissionStateMachine(store.db_path, conn=store._conn, lock=store._lock)
+
+sm.create_mission(
+    "m-drill-v3",
+    assembly_id="asm_starter_lifter_1",
+    destination_node="leo_return",
+    spaceport_id="earth_cape_canaveral",
+)
+# Apply verified telemetry_pulse (tick 5) and refuel receipt (seq 1)
+store.record_packet(
+    {"seq": 1, "tick": 5, "kind": "telemetry_pulse", "data": {"tick": 5, "cash_usd": 4_000_000.0, "home_weather": {"clearance": "clear"}}},
+    stream_epoch=0,
+)
+tr = sm.apply_verified_packet(
+    {
+        "seq": 1,
+        "tick": 5,
+        "kind": "action_receipt",
+        "data": {"ok": True, "action_kind": "refuel_assembly", "assembly_id": "asm_starter_lifter_1", "summary": "Refueled asm_starter_lifter_1"},
+    },
+    stream_epoch=0,
+)
+assert len(tr) == 1 and tr[0].to_state == "FUELED", f"Expected FUELED transition, got {tr}"
+
+actions = validate_action_batch([
+    {"kind": "upload_flight_software", "name": "ascent_v3_drill", "phase": "ascent", "source": STARTER_LEO_ASCENT_SRC}
+])
+idem_key = make_idempotency_key("m-drill-v3", "upload_vm", 5, actions=actions)
+sm.begin_step_dispatch("m-drill-v3", "upload_vm", idem_key, actions, tick=5)
+
+(drill_dir / "expected.json").write_text(
+    json.dumps({"mission_id": "m-drill-v3", "idempotency_key": idem_key, "state": "FUELED", "pending_step": "upload_vm"}),
+    encoding="utf-8",
+)
+(drill_dir / "ready").write_text("READY\n", encoding="utf-8")
+sys.stdout.flush()
+
+# Keep SQLite WAL handle open until killed with SIGKILL
+time.sleep(30)
+PY
+  sr_pid=$!
+
+  for _ in $(seq 1 100); do
+    if [[ -f "$drill_dir/ready" ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ ! -f "$drill_dir/ready" ]]; then
+    kill -9 "$sr_pid" 2>/dev/null || true
+    rm -rf "$drill_dir"
+    echo "[rollback] ERROR: SpaceRace child failed to reach ready state" >&2
+    return 1
+  fi
+
+  kill -9 "$sr_pid" 2>/dev/null || true
+  wait "$sr_pid" 2>/dev/null || true
+  echo "[rollback] Sent SIGKILL to SpaceRace PID $sr_pid; verifying WAL recovery..."
+
+  FABLE_ENABLED=false FAST_ADVISOR_PROVIDER=none DURABLE_API_ENABLED=false \
+    "${py_bin[@]}" - "$drill_dir" <<'PY'
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import httpx
+
+from swarm_rocket.spacerace.daemon import DaemonConfig, MissionStateMachine, SpaceRaceDaemon
+from swarm_rocket.spacerace.ingestor import SpaceRaceStore
+from swarm_rocket.spacerace.protocol import SpaceRaceClient
+
+drill_dir = Path(sys.argv[1])
+db_path = drill_dir / "spacerace.sqlite"
+expected = json.loads((drill_dir / "expected.json").read_text(encoding="utf-8"))
+
+posted_batches = []
+
+def handler(request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/v1/company/actions":
+        body = json.loads(request.content.decode("utf-8"))
+        posted_batches.append(body)
+        return httpx.Response(200, json={"ok": True, "queued": len(body["actions"]), "deduplicated": False})
+    return httpx.Response(404, json={"error": "not_found"})
+
+async def _verify() -> None:
+    http_client = httpx.AsyncClient(base_url="https://sim.local", transport=httpx.MockTransport(handler))
+    client = SpaceRaceClient(base_url="https://sim.local", token="tok-drill", http_client=http_client)
+    cfg = DaemonConfig(api_url="https://sim.local", api_token="tok-drill", db_path=str(db_path), enable_http=False, ack_timeout_ticks=12)
+    daemon = SpaceRaceDaemon(cfg, client=client)
+    try:
+        assert daemon.state_machine._conn is daemon.store._conn, "Daemon must share single SQLite connection"
+        rec0 = daemon.state_machine.get_mission(expected["mission_id"])
+        assert rec0 is not None
+        assert rec0.state == expected["state"], f"Unexpected recovered state: {rec0.state}"
+        assert rec0.pending_step == expected["pending_step"], f"Lost pending_step: {rec0.pending_step}"
+        assert rec0.pending_idempotency_key == expected["idempotency_key"], "Lost pending_idempotency_key!"
+        assert rec0.dispatch_confirmed == 0, f"Expected dispatch_confirmed==0 before recovery dispatch, got {rec0.dispatch_confirmed}"
+
+        # Replay of seq=1 MUST produce 0 duplicate transitions
+        replay = daemon.state_machine.apply_verified_packet(
+            {"seq": 1, "tick": 5, "kind": "action_receipt", "data": {"ok": True, "action_kind": "refuel_assembly", "summary": "Refueled"}},
+            stream_epoch=0,
+        )
+        assert replay == [], f"Replay produced duplicate transitions: {replay}"
+
+        # First recovered tick re-dispatches with EXACT saved idempotency_key and sets dispatch_confirmed=1
+        await daemon.tick_once()
+        assert len(posted_batches) == 1, f"Expected 1 recovery dispatch, got {len(posted_batches)}"
+        assert posted_batches[0]["idempotency_key"] == expected["idempotency_key"], "Recovery used a different idempotency_key!"
+        rec1 = daemon.state_machine.get_mission(expected["mission_id"])
+        assert rec1 is not None and rec1.dispatch_confirmed == 1
+
+        # Immediate second tick does NOT duplicate the order
+        await daemon.tick_once()
+        assert len(posted_batches) == 1, f"Duplicate dispatch after confirmation: {len(posted_batches)}"
+
+        # Backup + restore preserves identical workflow state
+        bak_path = drill_dir / "backups" / "spacerace.sqlite"
+        daemon.store.backup_to(bak_path)
+        restored_path = drill_dir / "restored.sqlite"
+        SpaceRaceStore.restore_from_backup(bak_path, restored_path)
+        sm_bak = MissionStateMachine(restored_path)
+        try:
+            rec_bak = sm_bak.get_mission(expected["mission_id"])
+            assert rec_bak is not None and rec_bak.state == expected["state"]
+            assert rec_bak.pending_idempotency_key == expected["idempotency_key"]
+            assert rec_bak.dispatch_confirmed == 1
+        finally:
+            sm_bak.close()
+    finally:
+        await daemon.aclose()
+
+asyncio.run(_verify())
+print(json.dumps({
+    "drill": "spacerace_kill9_wal",
+    "mission_id": expected["mission_id"],
+    "idempotency_key": expected["idempotency_key"],
+    "recovery_dispatches": len(posted_batches),
+    "duplicate_effects": 0,
+}))
+PY
+
+  rm -rf "$drill_dir"
+  t_end="$(date +%s)"
+  elapsed="$((t_end - t_start))"
+  echo "[rollback] SpaceRace kill-9 WAL recovery drill PASSED in ${elapsed}s"
+  if [[ "$elapsed" -ge 10 ]]; then
+    echo "[rollback] WARNING: spacerace kill9 drill took ${elapsed}s (>=10s target)." >&2
+    return 1
+  fi
+}
+
 if [[ "$KILL9_DRILL" -eq 1 ]]; then
   run_kill9_drill "$REPO_DIR"
+  exit 0
+fi
+
+if [[ "$SPACERACE_KILL9_DRILL" -eq 1 ]]; then
+  run_spacerace_kill9_drill "$REPO_DIR"
   exit 0
 fi
 

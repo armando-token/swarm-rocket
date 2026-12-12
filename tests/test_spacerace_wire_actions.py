@@ -6,12 +6,15 @@ import asyncio
 import gzip
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+
+from swarm_rocket.spacerace.protocol import DsnTokenBucket
 
 from swarm_rocket.spacerace import (
     ACTION_SCHEMAS,
@@ -1509,4 +1512,309 @@ def test_additional_endpoints_and_extra_validation_guards() -> None:
                 "heatshield": {"diameter_m": 4.0, "ablator_mass_t": 1.0, "lift_to_drag": 0.9, "has_chutes": True},
             }
         )
+
+
+def test_dsn_token_bucket_and_resync_on_gap(tmp_path: Path) -> None:
+    now_clock = [100.0]
+    bucket = DsnTokenBucket(
+        tick_seconds=1.0,
+        jitter_ratio=0.1,
+        now_fn=lambda: now_clock[0],
+        rand_fn=lambda: 0.5,
+    )
+    # 1 full / 32 ticks
+    assert bucket.try_acquire("full", current_tick=10) == (True, 0.0)
+    ok_full, wait_full = bucket.try_acquire("full", current_tick=20)
+    assert ok_full is False and wait_full > 0.0
+    assert bucket.try_acquire("full", current_tick=42) == (True, 0.0)
+
+    # 2 compact / 16 ticks
+    assert bucket.try_acquire("compact", current_tick=10) == (True, 0.0)
+    assert bucket.try_acquire("compact", current_tick=12) == (True, 0.0)
+    ok_cmp, wait_cmp = bucket.try_acquire("compact", current_tick=14)
+    assert ok_cmp is False and wait_cmp > 0.0
+    assert bucket.try_acquire("compact", current_tick=27) == (True, 0.0)
+
+    # 429 retry_after_ticks blocks until cooldown expires + jittered backoff
+    delay = bucket.record_rate_limit("compact", current_tick=30, retry_after_ticks=5)
+    assert delay >= 5.0
+    assert bucket.try_acquire("compact", current_tick=32)[0] is False
+    now_clock[0] += 6.0
+    assert bucket.try_acquire("compact", current_tick=35) == (True, 0.0)
+
+    # resync_on_gap=True triggers DSN-gated compact fallback when full bucket is exhausted
+    db_file = tmp_path / "gap_resync.db"
+    store = SpaceRaceStore(db_file)
+    store.record_packet({"seq": 2, "tick": 5, "kind": "event", "data": {"message": "before-gap"}}, stream_epoch=0)
+
+    calls: List[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path + ("?" + req.url.query.decode() if req.url.query else ""))
+        if req.url.path == "/v1/company/ws-ticket":
+            return httpx.Response(200, json={"ok": True, "ticket": "wst-gap", "expires_in_seconds": 60})
+        if req.url.path == "/v1/company/state":
+            return httpx.Response(200, json={"tick": 20, "cash_usd": 4_100_000.0, "home_spaceport_id": "earth_kourou"})
+        if req.url.path == "/v1/company/telemetry":
+            return httpx.Response(
+                200,
+                json={"tick": 20, "cash": 4_200_000.0, "home_spaceport_id": "earth_kourou", "assemblies": []},
+            )
+        return httpx.Response(404)
+
+    def ws_connect(url: str, **kwargs: Any) -> _FakeWS:
+        return _FakeWS(
+            [
+                {
+                    "kind": "hello",
+                    "stream_epoch": 0,
+                    "current_tick": 20,
+                    "latest_seq": 12,
+                    "min_available_seq": 10,
+                    "buffer_evicted_before_seq": 10,
+                },
+                {"seq": 12, "tick": 20, "kind": "event", "data": {"message": "after-gap"}},
+            ]
+        )
+
+    async def _run() -> int:
+        resync_bucket = DsnTokenBucket(tick_seconds=1.0, jitter_ratio=0.0, now_fn=lambda: 100.0)
+        # Pre-consume full quota so resync_on_gap falls back to compact telemetry without blocking
+        assert resync_bucket.try_acquire("full", current_tick=20) == (True, 0.0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_http:
+            client = SpaceRaceClient(
+                "https://sim.example.test",
+                token="sr-gap",
+                http_client=mock_http,
+                ws_connect_fn=ws_connect,
+            )
+            ingestor = StreamIngestor(client, store)
+            n = await ingestor.run(
+                max_reconnects=0,
+                resync_on_gap=True,
+                dsn_bucket=resync_bucket,
+            )
+            await asyncio.sleep(0.05)
+        return n
+
+    try:
+        assert asyncio.run(_run()) == 1
+        assert "/v1/company/telemetry?compact=1" in calls
+        assert "/v1/company/state" not in calls
+        snap = store.get_latest_state(source="telemetry_compact")
+        assert snap is not None and snap["cash"] == 4_200_000.0
+    finally:
+        store.close()
+
+
+def test_store_poison_pill_on_packet_isolation_merged_state_cache_backup_and_epoch_pk(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db_file = tmp_path / "resilience.db"
+    store = SpaceRaceStore(db_file, summary_cache_ttl_s=10.0)
+
+    try:
+        # 1. recon_geoscan poison-pill isolation (1 bad cell + 1 good cell)
+        with caplog.at_level(logging.WARNING):
+            inserted = store.record_packet(
+                {
+                    "seq": 1,
+                    "tick": 10,
+                    "kind": "recon_geoscan",
+                    "data": {
+                        "body_id": "moon",
+                        "cells": [
+                            {"body_id": "moon", "lat_deg": "BAD_FLOAT", "lon_deg": 10.0},
+                            {"body_id": "moon", "lat_deg": -89.4, "lon_deg": 122.0, "grades": {"water_ice": 0.08}},
+                        ],
+                    },
+                },
+                stream_epoch=0,
+            )
+        assert inserted is True
+        cells = store.get_geoscan_cells(body_id="moon")
+        assert len(cells) == 1 and cells[0]["grades"]["water_ice"] == 0.08
+        assert "malformed recon_geoscan" in caplog.text.lower()
+
+        # 2. summary_stats() caching + immediate write invalidation
+        s1 = store.summary_stats()
+        assert s1["total_packets"] == 1
+        assert store._summary_cache is not None
+        # Second call hits cache while TTL active
+        s1_cached = store.summary_stats()
+        assert s1_cached["total_packets"] == 1
+        # Writes immediately invalidate cache
+        store.record_market_snapshot("macro", {"tick": 10, "clearing_fee_bps": 50})
+        assert store._summary_cache is None
+        s2 = store.summary_stats()
+        assert s2["market_snapshots_count"] == 1
+
+        # 3. get_merged_company_state() preserves static base fields across telemetry_pulse ticks
+        store.record_company_state(
+            {
+                "tick": 10,
+                "company_id": "co-1",
+                "cash_usd": 4_000_000.0,
+                "home_spaceport_id": "earth_kourou",
+                "home_spaceport": {"id": "earth_kourou", "lat_deg": 5.24, "weather": {"clearance": "clear"}},
+                "inventories": {"earth_kourou": {"lox": 500.0}},
+                "blueprints": [{"blueprint_id": "bp-1"}],
+                "kits": [{"kit_id": "kit-1"}],
+                "assemblies": [
+                    {
+                        "assembly_id": "asm-1",
+                        "frame": "frame_launcher",
+                        "node_id": "earth_kourou",
+                        "fuel_t": 0.0,
+                    }
+                ],
+            },
+            source="state",
+        )
+        store.record_packet(
+            {
+                "seq": 2,
+                "tick": 11,
+                "kind": "telemetry_pulse",
+                "data": {
+                    "tick": 11,
+                    "cash": 3_850_000.0,
+                    "home_weather": {"clearance": "scrub"},
+                    "assemblies": [{"assembly_id": "asm-1", "fuel_t": 410.0, "link_tier": "high_gain_pass"}],
+                },
+            },
+            stream_epoch=0,
+        )
+        merged = store.get_merged_company_state()
+        assert merged is not None
+        assert merged["tick"] == 11
+        assert merged["cash_usd"] == 3_850_000.0
+        assert merged["home_spaceport"]["lat_deg"] == 5.24
+        assert merged["inventories"] == {"earth_kourou": {"lox": 500.0}}
+        assert merged["kits"] == [{"kit_id": "kit-1"}]
+        assert merged["home_weather"]["clearance"] == "scrub"
+        assert merged["assemblies"][0]["frame"] == "frame_launcher"
+        assert merged["assemblies"][0]["fuel_t"] == 410.0
+
+        # 4. backup_to / restore_from_backup
+        backup_path = tmp_path / "backups" / "snap.sqlite"
+        store.backup_to(backup_path)
+        assert backup_path.is_file() and backup_path.stat().st_size > 0
+        restored_path = tmp_path / "restored" / "spacerace.sqlite"
+        SpaceRaceStore.restore_from_backup(backup_path, restored_path)
+        restored = SpaceRaceStore(restored_path)
+        try:
+            assert restored.last_cursor() == (0, 2)
+            assert restored.get_merged_company_state()["cash_usd"] == 3_850_000.0
+        finally:
+            restored.close()
+    finally:
+        store.close()
+
+    # Corrupt backup rejected cleanly
+    bad_backup = tmp_path / "corrupt.sqlite"
+    bad_backup.write_bytes(b"not-a-sqlite-file")
+    with pytest.raises(sqlite3.DatabaseError):
+        SpaceRaceStore.restore_from_backup(bad_backup, tmp_path / "bad_restore.sqlite")
+
+    # 5. on_packet exception isolation in StreamIngestor.run
+    iso_store = SpaceRaceStore(tmp_path / "on_packet_iso.db")
+    seen_seqs: List[int] = []
+
+    def bad_http(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/company/ws-ticket":
+            return httpx.Response(200, json={"ok": True, "ticket": "wst-iso", "expires_in_seconds": 60})
+        return httpx.Response(404)
+
+    def iso_ws(url: str, **kwargs: Any) -> _FakeWS:
+        return _FakeWS(
+            [
+                {"kind": "hello", "stream_epoch": 0, "latest_seq": 2, "min_available_seq": 1},
+                {"seq": 1, "tick": 1, "kind": "event", "data": {"message": "first"}},
+                {"seq": 2, "tick": 2, "kind": "event", "data": {"message": "second"}},
+            ]
+        )
+
+    def flaky_callback(pkt: StreamPacket) -> None:
+        seen_seqs.append(pkt.seq)
+        if pkt.seq == 1:
+            raise RuntimeError("transient callback failure")
+
+    async def _run_iso() -> int:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(bad_http)) as mock_http:
+            client = SpaceRaceClient(
+                "https://sim.example.test",
+                token="sr-iso",
+                http_client=mock_http,
+                ws_connect_fn=iso_ws,
+            )
+            return await StreamIngestor(client, iso_store).run(max_reconnects=0, on_packet=flaky_callback)
+
+    try:
+        assert asyncio.run(_run_iso()) == 2
+        assert seen_seqs == [1, 2]
+        assert iso_store.last_cursor() == (0, 2)
+    finally:
+        iso_store.close()
+
+    # 6. flight_playbacks (stream_epoch, flight_id) PK + legacy migration
+    legacy_db = tmp_path / "legacy_flights.db"
+    with sqlite3.connect(str(legacy_db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE flight_playbacks (
+                flight_id TEXT PRIMARY KEY,
+                stream_epoch INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                tick INTEGER NOT NULL,
+                company_id TEXT,
+                assembly_id TEXT,
+                assembly_label TEXT,
+                body_id TEXT,
+                from_node TEXT,
+                to_node TEXT,
+                phase TEXT,
+                outcome TEXT,
+                diagnostic TEXT,
+                flight_time_s REAL,
+                peak_q_pa REAL,
+                peak_mach REAL,
+                peak_g_load REAL,
+                peak_heat_wm2 REAL,
+                achieved_apoapsis_m REAL,
+                achieved_periapsis_m REAL,
+                booster_recovered INTEGER,
+                delta_v_expended_ms REAL,
+                payload_json TEXT NOT NULL,
+                received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO flight_playbacks (flight_id, stream_epoch, seq, tick, assembly_id, phase, outcome, payload_json)
+            VALUES ('flt-shared', 0, 1, 10, 'asm-1', 'ascent', 'orbit_achieved', '{}');
+            """
+        )
+
+    migrated = SpaceRaceStore(legacy_db)
+    try:
+        pk_info = migrated._conn.execute("PRAGMA table_info(flight_playbacks);").fetchall()
+        pk_cols = {str(r["name"]) for r in pk_info if int(r["pk"] or 0) > 0}
+        assert pk_cols == {"stream_epoch", "flight_id"}
+
+        migrated.reset_cursor(1, reason="epoch_roll")
+        assert migrated.record_packet(
+            {
+                "seq": 1,
+                "tick": 1,
+                "kind": "flight_playback",
+                "data": {"id": "flt-shared", "tick": 1, "assembly_id": "asm-1", "phase": "ascent", "outcome": "rud"},
+            },
+            stream_epoch=1,
+        )
+        all_rows = migrated.get_flight_playbacks()
+        assert len(all_rows) == 2
+        active_rows = migrated.get_flight_playbacks(active_epoch_only=True)
+        assert len(active_rows) == 1
+        assert active_rows[0]["stream_epoch"] == 1
+        assert active_rows[0]["outcome"] == "rud"
+    finally:
+        migrated.close()
 

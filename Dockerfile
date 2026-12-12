@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim
 
-# Copy official uv binary (compatible with uv.lock revision 5)
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+# Copy official uv binary (pinned explicitly to match installed uv 0.13.13)
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /usr/local/bin/
 
 # Runtime & uv deterministic build settings
 ENV PYTHONUNBUFFERED=1 \
@@ -13,6 +13,8 @@ ENV PYTHONUNBUFFERED=1 \
     UV_CACHE_DIR=/tmp/uv-cache \
     DB_PATH=/data/spacerace.sqlite \
     SPACERACE_DB_PATH=/data/spacerace.sqlite \
+    SPACERACE_LOCAL_DB_PATH=/tmp/spacerace.sqlite \
+    SPACERACE_BACKUP_DIR=/data/backups \
     STATUS_HOST=0.0.0.0 \
     STATUS_PORT=8080
 

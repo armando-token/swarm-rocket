@@ -27,6 +27,9 @@ DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "deploy_azure_aca.sh"
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync_spacerace_docs.sh"
 MCP_TEMPLATE = REPO_ROOT / "configs" / "mcp.template.json"
 RUNBOOK = REPO_ROOT / "docs" / "SPACERACE_KICKOFF_RUNBOOK.md"
+GITIGNORE = REPO_ROOT / ".gitignore"
+DEVCONTAINER = REPO_ROOT / ".devcontainer" / "devcontainer.json"
+VSCODE_MCP = REPO_ROOT / ".vscode" / "mcp.json"
 
 OWNED_INFRA_FILES = [
     DOCKERFILE,
@@ -35,6 +38,8 @@ OWNED_INFRA_FILES = [
     SYNC_SCRIPT,
     MCP_TEMPLATE,
     RUNBOOK,
+    GITIGNORE,
+    DEVCONTAINER,
 ]
 
 BLACKLISTED_PACKAGES = [
@@ -58,9 +63,12 @@ def test_dockerfile_structure_and_entrypoint() -> None:
     assert DOCKERFILE.is_file(), "Dockerfile must exist at repo root"
     text = DOCKERFILE.read_text(encoding="utf-8")
 
-    # Base image & frozen uv build
+    # Base image, pinned uv tag & frozen uv build
     assert re.search(r"(?m)^FROM\s+python:3\.12-slim\b", text), "Must use python:3.12-slim base"
+    assert "ghcr.io/astral-sh/uv:0.13.13" in text, "Dockerfile must pin uv:0.13.13 explicitly"
     assert "uv sync --frozen --no-dev" in text, "Must perform frozen no-dev uv sync"
+    assert "SPACERACE_LOCAL_DB_PATH=/tmp/spacerace.sqlite" in text
+    assert "SPACERACE_BACKUP_DIR=/data/backups" in text
 
     # Non-root runtime user
     user_matches = re.findall(r"(?m)^USER\s+(\S+)", text)
@@ -155,16 +163,27 @@ def test_deploy_azure_aca_dry_run_and_secret_redaction() -> None:
     assert proc.returncode == 0, f"deploy_azure_aca.sh --dry-run failed: {proc.stderr}"
     combined = proc.stdout + "\n" + proc.stderr
 
-    # Alignment with rjygraham/Systems-of-Intelligence & ACA cookbook
+    # Alignment with rjygraham/Systems-of-Intelligence & ACA cookbook (Rev 1 /data mount + Proc3)
     assert "hack-rg" in combined
     assert "linux/amd64" in combined
     assert "--min-replicas 1" in combined
     assert "--max-replicas 1" in combined
     assert "azure-file" in combined
     assert "/data" in combined
+    assert "uid=10001,gid=10001,file_mode=0777,dir_mode=0777" in combined
+    assert "az containerapp create" in combined
+    assert 'az ad group show --group "Azure Admin"' in combined
+    assert "--role AcrPush" in combined
     assert "SPACERACE_API_TOKEN=secretref:spacerace-api-token" in combined
     assert "ANTHROPIC_API_KEY=secretref:anthropic-api-key" in combined
     assert "DURABLE_API_TOKEN=secretref:durable-api-token" in combined
+    assert "FAST_ADVISOR_PROVIDER=none" in combined
+    assert "STRATEGIST_MODEL=claude-fable-5-2" in combined
+    assert "FABLE_SPEED=standard" in combined
+    assert "FABLE_MAX_TOKENS=8192" in combined
+    assert "SPACERACE_LOCAL_DB_PATH=/tmp/spacerace.sqlite" in combined
+    assert "SPACERACE_BACKUP_DIR=/data/backups" in combined
+    assert "DURABLE_PROXY_URL=https://api.durableintel.com" in combined
     assert "swarm-rocket:v2" in combined
 
     # Zero secret leakage
@@ -184,6 +203,15 @@ def test_deploy_azure_aca_dry_run_minimal_env_and_variants() -> None:
     )
     assert proc_default.returncode == 0, f"minimal env --dry-run failed: {proc_default.stderr}"
     assert "docker build --platform linux/amd64" in proc_default.stdout
+    # When FABLE_ENABLED=false / DURABLE_API_ENABLED=false and keys unset, optional secretrefs are omitted
+    assert "ANTHROPIC_API_KEY=secretref:" not in proc_default.stdout
+    assert "DURABLE_API_TOKEN=secretref:" not in proc_default.stdout
+
+    # Live-mode guard fails cleanly if hack-rg check cannot run / keys optional when flags false
+    deploy_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "az group exists --name" in deploy_text
+    assert 'if [[ "$FABLE_ENABLED" == "true" && -z "$SECRET_ANTHROPIC" ]]' in deploy_text
+    assert 'if [[ "$DURABLE_API_ENABLED" == "true" && -z "$SECRET_DURABLE" ]]' in deploy_text
 
     proc_acr = subprocess.run(
         ["bash", str(DEPLOY_SCRIPT), "--dry-run", "--build-method", "acr-build"],
@@ -231,6 +259,8 @@ def test_sync_spacerace_docs_live_loopback_and_checksums(tmp_path: Path) -> None
         "/v1/openapi.json": ("application/json", json.dumps({"openapi": "3.1.0", "paths": {}}).encode()),
         "/v1/schema": ("application/json", json.dumps({"actions": 48, "modules": 27}).encode()),
         "/v1/catalog": ("application/json", json.dumps({"earth_spaceports": [], "bodies": []}).encode()),
+        "/v1/event": ("application/json", json.dumps({"retention_window_ticks": 16}).encode()),
+        "/v1/market/macro": ("application/json", json.dumps({"clearing_fee_bps": 50}).encode()),
     }
     seen_auth_headers: List[str] = []
     seen_source_headers: List[str] = []
@@ -302,6 +332,8 @@ def test_sync_spacerace_docs_live_loopback_and_checksums(tmp_path: Path) -> None
         "openapi.json",
         "schema.json",
         "catalog.json",
+        "event.json",
+        "market_macro.json",
         "SYNC_MANIFEST.sha256",
     ]
     for fname in expected_files:
@@ -358,6 +390,8 @@ def test_sync_spacerace_docs_dry_run_quoting_and_secret_redaction(tmp_path: Path
         "/v1/openapi.json",
         "/v1/schema",
         "/v1/catalog",
+        "/v1/event",
+        "/v1/market/macro",
     ]:
         assert endpoint in combined, f"Expected endpoint {endpoint} in dry-run plan"
 
@@ -441,8 +475,50 @@ def test_spanish_kickoff_runbook_covers_required_sections() -> None:
 
 
 def test_zero_leaked_secrets_across_infra_files() -> None:
-    for path in OWNED_INFRA_FILES:
+    files_to_scan = list(OWNED_INFRA_FILES)
+    if VSCODE_MCP.is_file():
+        files_to_scan.append(VSCODE_MCP)
+    for path in files_to_scan:
         content = path.read_text(encoding="utf-8")
         for label, pattern in SECRET_PATTERNS:
             match = pattern.search(content)
             assert match is None, f"Potential {label} secret found in {path}: {match.group(0)!r}"
+
+
+def test_gitignore_devcontainer_and_vscode_mcp() -> None:
+    assert GITIGNORE.is_file(), ".gitignore must exist"
+    gi_lines = {
+        ln.strip()
+        for ln in GITIGNORE.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    }
+    for required_ignore in [
+        ".mcp.json",
+        ".vscode/mcp.json",
+        "spacerace-docs/",
+        "*.db*",
+        ".hackathon-credentials/",
+        "credentials/",
+        "*.pem",
+        "*.p12",
+        "*.pfx",
+        ".venv-cpsat/",
+    ]:
+        assert required_ignore in gi_lines, f".gitignore missing required entry {required_ignore!r}"
+
+    assert DEVCONTAINER.is_file(), ".devcontainer/devcontainer.json must exist"
+    dc = json.loads(DEVCONTAINER.read_text(encoding="utf-8"))
+    assert "3.12" in dc["image"]
+    assert "uv==0.13.13" in dc["postCreateCommand"]
+    assert "uv sync --frozen" in dc["postCreateCommand"]
+    assert set(dc["forwardPorts"]) >= {8080, 8090}
+    assert dc["containerEnv"]["FABLE_ENABLED"] == "false"
+    assert dc["containerEnv"]["DURABLE_API_ENABLED"] == "false"
+    assert dc["containerEnv"]["FAST_ADVISOR_PROVIDER"] == "none"
+
+    assert VSCODE_MCP.is_file(), ".vscode/mcp.json must exist"
+    vmcp = json.loads(VSCODE_MCP.read_text(encoding="utf-8"))
+    servers = vmcp["servers"]
+    assert {"spacerace", "spacerace-telemetry", "microsoft-learn", "azure-mcp"}.issubset(servers.keys())
+    assert "${env:SPACERACE_API_TOKEN}" in servers["spacerace"]["headers"]["Authorization"]
+    assert "swarm_rocket.spacerace.telemetry_mcp" in servers["spacerace-telemetry"]["args"]

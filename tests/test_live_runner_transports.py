@@ -775,3 +775,22 @@ def test_p2_v4b_advisor_wiring_live_vs_disabled_default(monkeypatch: pytest.Monk
     assert pol_claude.base_policy.tick_ms == 250
     asyncio.run(pol_claude.advisor.aclose())
     asyncio.run(pol_jev.advisor.aclose())
+
+    # v4b SwarmAdvisor guard: advisor_provider="durable" must NEVER assign DurableProxyClient as SwarmAdvisor
+    from swarm_rocket.advisor import DurableProxyClient, FoundryDecisionClient, SwarmAdvisor
+
+    pol_dur = build_runner_policy("v4b", advisor_enabled=True, advisor_provider="durable", tick_ms=300)
+    assert isinstance(pol_dur.advisor, SwarmAdvisor)
+    assert not isinstance(pol_dur.advisor, DurableProxyClient)
+    assert isinstance(pol_dur.advisor, DeterministicLocalDouble)
+    assert pol_dur.advisor_backend == "mock"
+    assert isinstance(pol_dur.durable_client, DurableProxyClient)
+    asyncio.run(pol_dur.durable_client.aclose())
+
+    # Foundry provider wiring uses AZURE_FOUNDRY_ENDPOINT cleanly
+    monkeypatch.setenv("AZURE_FOUNDRY_ENDPOINT", "https://az-foundry.example.test")
+    pol_fd = build_runner_policy("v4b", advisor_enabled=True, advisor_provider="foundry", tick_ms=300)
+    assert isinstance(pol_fd.advisor, FoundryDecisionClient)
+    assert pol_fd.advisor_backend == "foundry"
+    assert pol_fd.advisor.endpoint == "https://az-foundry.example.test"
+    asyncio.run(pol_fd.advisor.aclose())

@@ -23,8 +23,9 @@ from swarm_rocket.spacerace.flight_programs import (
     REUSABLE_BOOSTER_LANDING_SRC,
     SITE_AUTONOMY_FDIR_SRC,
     STARTER_LEO_ASCENT_SRC,
+    VACUUM_TRANSFER_SRC,
 )
-from swarm_rocket.spacerace.rk4_twin import STARTER_LIFTER_MK1_CFG
+from swarm_rocket.spacerace.rk4_twin import LUNAR_LANDER_CFG, STARTER_LIFTER_MK1_CFG
 from swarm_rocket.spacerace.sweep_workbench import (
     DEFAULT_BODY_EPHEMERIDES,
     DEFAULT_SITE_REGIMES,
@@ -611,4 +612,116 @@ def test_corridor_clamping_weather_override_and_validation_errors():
         run_porkchop_sweep(["pluto_unknown"], [0.0, 100.0], [3000.0, 4000.0], workers=1)
     with pytest.raises(ValueError, match="Unsupported executor"):
         run_porkchop_sweep(["mars"], [0.0, 100.0], [3000.0, 4000.0], workers=2, executor="invalid")  # type: ignore[arg-type]
+
+
+def test_rk4_sweep_coupled_booster_gating_and_catalog_cli_options(tmp_path: Path) -> None:
+    # 1. hitl_ready MUST fail when coupled booster fails, even if primary ascent is 100%
+    failing_booster_src = """
+def step(telem, mem):
+    return {"throttle": 0.0, "pitch_deg": 90.0}
+"""
+    blocked = run_rk4_monte_carlo_sweep(
+        STARTER_LEO_ASCENT_SRC,
+        STARTER_LIFTER_MK1_CFG,
+        seeds=4,
+        workers=2,
+        booster_source=failing_booster_src,
+    )
+    assert blocked.pass_rate == 1.0
+    assert blocked.booster_pass_rate == 0.0
+    assert blocked.hitl_ready is False
+    assert any("booster_pass_rate" in r for r in blocked.hitl_gate_reasons)
+
+    # 2. Light payload (0 t) & high LEO (620 km) coupled ascent+booster sweep passes HITL gate
+    high_leo = run_rk4_monte_carlo_sweep(
+        STARTER_LEO_ASCENT_SRC,
+        STARTER_LIFTER_MK1_CFG,
+        target_alt_m=620_000.0,
+        payload_mass_t=0.0,
+        seeds=4,
+        workers=2,
+        booster_source=REUSABLE_BOOSTER_LANDING_SRC,
+    )
+    assert high_leo.pass_rate == 1.0
+    assert high_leo.booster_pass_rate == 1.0
+    assert high_leo.hitl_ready is True
+
+    # 3. --catalog CLI + origin_node + cargo + kits + transfer_mode + entry_fpa_deg + Land-Anywhere
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text(
+        json.dumps(
+            {
+                "earth_spaceports": [
+                    {
+                        "id": "earth_kourou",
+                        "name": "Kourou",
+                        "lat_deg": 5.24,
+                        "lon_deg": -52.77,
+                        "elevation_m": 15.0,
+                        "min_azimuth_deg": 350.0,
+                        "max_azimuth_deg": 95.0,
+                    }
+                ],
+                "kits": [{"id": "kit_miner", "mass_t": 2.5}],
+                "nodes": [
+                    {"id": "shackleton_rim", "body_id": "moon", "lat_deg": -89.4, "lon_deg": 122.0}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "catalog_rk4.json"
+    rc = main(
+        [
+            "--mode",
+            "rk4",
+            "--catalog",
+            str(catalog_path),
+            "--origin-node",
+            "earth_kourou",
+            "--payload-mass",
+            "2.0",
+            "--cargo",
+            '{"structural_parts": 1.5}',
+            "--kits",
+            "kit_miner",
+            "--transfer-mode",
+            "lambert",
+            "--entry-fpa",
+            "-4.2",
+            "--seeds",
+            "2",
+            "--workers",
+            "1",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))["rk4"]
+    mp = rep["mission_params"]
+    assert mp["origin_node"] == "earth_kourou"
+    assert mp["cargo_mass_t"] == pytest.approx(1.5)
+    assert mp["kits_mass_t"] == pytest.approx(2.5)
+    assert mp["effective_payload_mass_t"] == pytest.approx(6.0)
+    assert mp["transfer_mode"] == "lambert"
+    assert mp["entry_fpa_deg"] == pytest.approx(-4.2)
+    assert rep["hitl_ready"] is True
+
+    # Land-Anywhere powered_descent sweep using target_body / target_lat_deg / target_lon_deg
+    la_sweep = run_rk4_monte_carlo_sweep(
+        VACUUM_TRANSFER_SRC,
+        LUNAR_LANDER_CFG,
+        phase="powered_descent",
+        target_body="moon",
+        target_lat_deg=-89.4,
+        target_lon_deg=122.0,
+        seeds=2,
+        workers=1,
+    )
+    assert la_sweep.body_id == "moon"
+    assert la_sweep.target_body == "moon"
+    assert la_sweep.target_lat_deg == pytest.approx(-89.4)
+    assert la_sweep.pass_rate == 1.0
 
