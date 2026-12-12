@@ -811,7 +811,10 @@ def step_site(telem, mem):
     # Select healthiest active radiator coolant loop
     loop_a_ok = _num(telem, "loop_a_kpa", 240.0) > 45.0
     loop_b_ok = _num(telem, "loop_b_kpa", 240.0) > 45.0
-    degraded_rad = not (loop_a_ok and loop_b_ok)
+    # One healthy loop still rejects ~65-75% of 222 kW vs 71 kW heat -> full duty is safe.
+    # Only treat the radiator as degraded when BOTH loops are lost. Isolating to the
+    # single good loop (coolant_loop=hot_loop) freezes the leaking one in reserve.
+    degraded_rad = not (loop_a_ok or loop_b_ok)
     if loop_a_ok and loop_b_ok:
         hot_loop = "dual"
     elif loop_a_ok:
@@ -866,7 +869,14 @@ def step_site(telem, mem):
 
     # 3. Proactive shedding on degraded radiator loop or extreme ambient heat
     if degraded_rad:
-        cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.0 if (t_bus > 315.0 or t_env > 375.0) else 0.20)
+        # Live: a hard 0.20 clamp after one loop pinhole cut revenue 5x with the bus at 275 K.
+        # One healthy loop -> temperature-closed-loop duty; both loops lost -> keep the clamp.
+        if t_bus > 335.0 or t_env > 375.0:
+            cmd["duty_cycle"] = 0.0
+        elif not (loop_a_ok or loop_b_ok):
+            cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.20)
+        elif t_bus > 305.0:
+            cmd["duty_cycle"] = min(cmd["duty_cycle"], 1.0 - (t_bus - 305.0) / 37.5)
     elif t_env > 382.0:
         cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.15)
 
