@@ -2262,11 +2262,35 @@ class StrategicDirective:
         }
 
 
+def _as_entity_seq(raw: Any, key_field: str = "id") -> List[Any]:
+    """Normalize a live-telemetry collection to a list.
+
+    v18.x compact telemetry returns assemblies/blueprints/kits as a DICT keyed by id;
+    legacy fixtures use a list. A dict was silently treated as empty, so Fable saw an
+    empty fleet and recommended no actions. Fold the key back in as ``id`` when absent.
+    """
+    if isinstance(raw, Mapping):
+        out: List[Any] = []
+        for k, v in raw.items():
+            if isinstance(v, Mapping):
+                vv = dict(v)
+                vv.setdefault(key_field, k)
+                vv.setdefault("id", k)
+                out.append(vv)
+            else:
+                out.append(v)
+        return out
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return list(raw)
+    return []
+
+
 def _compact_state_assemblies(raw_assemblies: Any, limit: int = 16) -> List[Dict[str, Any]]:
-    if not isinstance(raw_assemblies, Sequence) or isinstance(raw_assemblies, (str, bytes)):
+    seq = _as_entity_seq(raw_assemblies, key_field="assembly_id")
+    if not seq:
         return []
     out: List[Dict[str, Any]] = []
-    for item in raw_assemblies[:limit]:
+    for item in seq[:limit]:
         if not isinstance(item, Mapping):
             continue
         compact: Dict[str, Any] = {}
@@ -2317,10 +2341,11 @@ def _compact_inventories(raw_inv: Any, limit: int = 16) -> Any:
 
 
 def _compact_named_items(raw_items: Any, limit: int = 16) -> List[Any]:
-    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+    seq = _as_entity_seq(raw_items)
+    if not seq:
         return []
     out: List[Any] = []
-    for item in raw_items[:limit]:
+    for item in seq[:limit]:
         if isinstance(item, Mapping):
             out.append(
                 {
