@@ -1974,6 +1974,8 @@ class SpaceRaceDaemon:
             if strategist is not None
             else FableStrategist(
                 interval_s=self.config.fable_interval_s,
+                # Fable 5.2 turns routinely exceed 45 s (live: first call timed out); the call is async.
+                timeout_s=float(os.environ.get("FABLE_TIMEOUT_S", "240")),
                 grader=self.grader,
                 workflow_runner=self.workflow_runner,
             )
