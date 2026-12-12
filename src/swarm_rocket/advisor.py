@@ -9,6 +9,7 @@ import asyncio
 import collections
 import concurrent.futures
 import copy
+import inspect
 import itertools
 import json
 import math
@@ -208,6 +209,7 @@ class AdvisorResult:
     trimmed_prefix_len: int = 0
     resolved_model_id: Optional[str] = None
     reason: Optional[str] = None
+    state_check: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_json_compatible(self)
@@ -1094,11 +1096,14 @@ async def run_safe_decision(
     t_val0 = time.perf_counter()
     live_obs = _observe_live()
     is_irrev = bool(irreversible or live_obs.irreversible or live_obs.state.get("irreversible", False))
+    eff_min_prob = float(min_prob)
+    if not is_irrev and eff_min_prob == 0.85 and hasattr(advisor, "effective_min_prob"):
+        eff_min_prob = float(advisor.effective_min_prob(irreversible=False))
     ok, reason = validate_against_executor(
         res,
         live_obs,
         step_fn=step_fn,
-        min_prob=min_prob,
+        min_prob=eff_min_prob,
         min_ratio=min_ratio,
         irreversible=is_irrev,
     )
@@ -1383,6 +1388,27 @@ def _parse_systemone_response(
 ) -> AdvisorResult:
     resolved_id = str(data.get("model", model_id))
     answers = data.get("answers", data)
+    state_check_raw = answers.get("state_check") if isinstance(answers, Mapping) else None
+    parsed_state_check: Optional[Dict[str, Any]] = None
+    if isinstance(state_check_raw, Mapping):
+        parsed_state_check = {}
+        if "type" in state_check_raw:
+            parsed_state_check["type"] = str(state_check_raw["type"])
+        if state_check_raw.get("noul") is not None:
+            try:
+                parsed_state_check["noul"] = float(state_check_raw["noul"])
+            except (TypeError, ValueError):
+                pass
+        if state_check_raw.get("confidence") is not None:
+            try:
+                parsed_state_check["confidence"] = float(state_check_raw["confidence"])
+            except (TypeError, ValueError):
+                pass
+        for k, v in state_check_raw.items():
+            sk = str(k)
+            if sk not in parsed_state_check:
+                parsed_state_check[sk] = v
+
     act_block = answers.get("act", answers) if isinstance(answers, Mapping) else {}
     if not isinstance(act_block, Mapping):
         return AdvisorResult(
@@ -1393,11 +1419,25 @@ def _parse_systemone_response(
             provider_ms=provider_ms,
             error_code="out_of_schema",
             resolved_model_id=resolved_id,
+            state_check=parsed_state_check,
         )
     choice = act_block.get("choice")
     probs = act_block.get("probabilities")
     confidence = act_block.get("confidence")
     usage = data.get("usage", {}) if isinstance(data.get("usage"), Mapping) else {}
+    sc_usage = (
+        parsed_state_check.get("usage", {})
+        if isinstance(parsed_state_check, Mapping) and isinstance(parsed_state_check.get("usage"), Mapping)
+        else {}
+    )
+    in_tok = int(usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("output_tokens") or 0)
+    if in_tok == 0 and sc_usage:
+        in_tok = int(sc_usage.get("input_tokens") or 0)
+    if out_tok == 0 and sc_usage:
+        out_tok = int(sc_usage.get("output_tokens") or 0)
+    elif out_tok == 0 and isinstance(parsed_state_check, Mapping) and parsed_state_check.get("output_tokens") is not None:
+        out_tok = int(parsed_state_check.get("output_tokens") or 0)
     return AdvisorResult(
         ok=choice is not None,
         source=model_id,
@@ -1408,9 +1448,10 @@ def _parse_systemone_response(
         confidence=float(confidence) if confidence is not None else None,
         provider_ms=provider_ms,
         error_code=None if choice is not None else "out_of_schema",
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
+        input_tokens=in_tok,
+        output_tokens=out_tok,
         resolved_model_id=resolved_id,
+        state_check=parsed_state_check,
     )
 
 
@@ -1425,6 +1466,8 @@ class TypeSafeJevClient:
         transport: Optional[httpx.AsyncBaseTransport] = None,
         zdr: bool = True,
         multi_question: bool = True,
+        reversible_min_prob: float = 0.65,
+        min_prob: Optional[float] = None,
     ) -> None:
         self.model_id = model_id
         self.base_url = base_url.rstrip("/")
@@ -1432,9 +1475,17 @@ class TypeSafeJevClient:
         self.transport = transport
         self.zdr = zdr
         self.multi_question = multi_question
+        self.reversible_min_prob = float(min_prob if min_prob is not None else reversible_min_prob)
         self.max_retries = 0
         self._sdk_client: Optional[typesafe_sdk.AsyncTypeSafeClient] = None
         self._sdk_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @property
+    def min_prob(self) -> float:
+        return self.reversible_min_prob
+
+    def effective_min_prob(self, irreversible: bool = False) -> float:
+        return max(self.reversible_min_prob, 0.92) if irreversible else self.reversible_min_prob
 
     def _get_client(self) -> typesafe_sdk.AsyncTypeSafeClient:
         try:
@@ -1553,19 +1604,25 @@ class TypeSafeJevClient:
 
 
 class FoundryDecisionClient:
-    """Microsoft Foundry `microsoft-decision-1.1` client with DefaultAzureCredential & HTTP pooling."""
+    """Microsoft Foundry `microsoft-decision-1.1` client with async DefaultAzureCredential & HTTP pooling."""
 
     def __init__(
         self,
         model_id: str = "microsoft-decision-1.1",
         endpoint: Optional[str] = None,
-        token_provider: Optional[Callable[[], str]] = None,
+        token_provider: Optional[Callable[[], Any]] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         multi_question: bool = True,
         credential_scope: str = "https://cognitiveservices.azure.com/.default",
     ) -> None:
         self.model_id = model_id
-        self.endpoint = (endpoint or os.environ.get("FOUNDRY_ENDPOINT", "https://westus.foundry.azure.local")).rstrip("/")
+        resolved_endpoint = (
+            endpoint
+            or os.environ.get("AZURE_FOUNDRY_ENDPOINT")
+            or os.environ.get("FOUNDRY_ENDPOINT")
+            or "https://westus.foundry.azure.local"
+        )
+        self.endpoint = resolved_endpoint.rstrip("/")
         self.token_provider = token_provider
         self.transport = transport
         self.multi_question = multi_question
@@ -1593,10 +1650,20 @@ class FoundryDecisionClient:
             await self._http_client.aclose()
             self._http_client = None
             self._client_loop = None
+        if self._credential is not None:
+            try:
+                close_res = self._credential.close()
+                if inspect.isawaitable(close_res):
+                    await close_res
+            finally:
+                self._credential = None
 
-    def _get_token(self) -> str:
+    async def _get_token(self) -> str:
         if self.token_provider is not None:
-            return self.token_provider()
+            tok_or_coro = self.token_provider()
+            if inspect.isawaitable(tok_or_coro):
+                return str(await tok_or_coro)
+            return str(tok_or_coro)
         env_tok = os.environ.get("AZURE_TOKEN", "")
         if env_tok:
             return env_tok
@@ -1604,11 +1671,11 @@ class FoundryDecisionClient:
         if self._cached_token and now < self._token_expires_on - 60.0:
             return self._cached_token
         try:
-            from azure.identity import DefaultAzureCredential
+            from azure.identity.aio import DefaultAzureCredential
 
             if self._credential is None:
                 self._credential = DefaultAzureCredential()
-            tok = self._credential.get_token(self.credential_scope)
+            tok = await self._credential.get_token(self.credential_scope)
             self._cached_token = str(tok.token)
             self._token_expires_on = float(tok.expires_on)
             return self._cached_token
@@ -1631,8 +1698,9 @@ class FoundryDecisionClient:
             "state": obs.state,
             "questions": _build_systemone_questions(obs, multi_question=self.multi_question),
         }
+        token = await self._get_token()
         headers = {
-            "Authorization": f"Bearer {self._get_token()}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
         client = self._get_client()
@@ -1651,6 +1719,16 @@ class FoundryDecisionClient:
                 revision=obs.revision,
                 provider_ms=(time.perf_counter() - t0) * 1000.0,
                 error_code="timeout",
+                resolved_model_id=self.model_id,
+            )
+        except httpx.RequestError:
+            return AdvisorResult(
+                ok=False,
+                source=self.model_id,
+                mode="choice",
+                revision=obs.revision,
+                provider_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code="transport_error",
                 resolved_model_id=self.model_id,
             )
         provider_ms = (time.perf_counter() - t0) * 1000.0
@@ -1678,7 +1756,7 @@ class FoundryDecisionClient:
 
 
 class Claude5Client:
-    """Anthropic Claude 5.x (API 2026-10-21) pooled AsyncAnthropic client with speed, 5m cache, advisor tool & Foundry."""
+    """Anthropic Claude 5.x (API 2026-10-21) pooled AsyncAnthropic / AsyncAnthropicFoundry client."""
 
     def __init__(
         self,
@@ -1694,14 +1772,28 @@ class Claude5Client:
         advisor_tool_model: str = "claude-fable-5-2",
         foundry_mode: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
+        betas: Optional[Sequence[str]] = None,
+        thinking: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.model_id = model_id
-        raw_base = base_url.rstrip("/")
+        effective_base = base_url
+        if foundry_mode and base_url == "https://api.anthropic.com":
+            effective_base = (
+                os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
+                or os.environ.get("AZURE_FOUNDRY_ENDPOINT")
+                or base_url
+            )
+        raw_base = effective_base.rstrip("/")
         if foundry_mode and not raw_base.endswith("/anthropic"):
             raw_base = f"{raw_base}/anthropic"
         self.base_url = raw_base
         self.foundry_mode = foundry_mode or raw_base.endswith("/anthropic")
-        self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
+        if api_key is not None:
+            self.api_key = api_key
+        elif self.foundry_mode:
+            self.api_key = os.environ.get("ANTHROPIC_FOUNDRY_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
+        else:
+            self.api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         self.effort = effort
         self.mode: Literal["choice", "plan", "fault_class"] = mode
         self.transport = transport
@@ -1710,6 +1802,8 @@ class Claude5Client:
         self.use_advisor_tool = use_advisor_tool
         self.advisor_tool_model = advisor_tool_model
         self.tools = list(tools) if tools is not None else None
+        self.betas: List[str] = [str(b) for b in betas] if betas is not None else []
+        self.thinking: Optional[Dict[str, Any]] = dict(thinking) if thinking is not None else None
         self.max_retries = 0
         self._sdk_client: Optional[anthropic.AsyncAnthropic] = None
         self._sdk_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -1727,13 +1821,22 @@ class Claude5Client:
                 base_url=self.base_url,
                 transport=_HttpxToHttpx2Transport(self.transport),
             )
-        self._sdk_client = anthropic.AsyncAnthropic(
-            api_key=self.api_key or "offline-mock-key",
-            base_url=self.base_url,
-            max_retries=0,
-            default_headers={"anthropic-version": ANTHROPIC_API_VERSION},
-            http_client=http_client,
-        )
+        if self.foundry_mode:
+            self._sdk_client = anthropic.AsyncAnthropicFoundry(
+                api_key=self.api_key or "offline-mock-key",
+                base_url=self.base_url,
+                max_retries=0,
+                default_headers={"anthropic-version": ANTHROPIC_API_VERSION},
+                http_client=http_client,
+            )
+        else:
+            self._sdk_client = anthropic.AsyncAnthropic(
+                api_key=self.api_key or "offline-mock-key",
+                base_url=self.base_url,
+                max_retries=0,
+                default_headers={"anthropic-version": ANTHROPIC_API_VERSION},
+                http_client=http_client,
+            )
         self._sdk_loop = loop
         return self._sdk_client
 
@@ -1760,6 +1863,17 @@ class Claude5Client:
             "additionalProperties": False,
         }
 
+    def _active_betas(self) -> List[str]:
+        merged: List[str] = []
+        for flag in self.betas:
+            if flag and flag not in merged:
+                merged.append(flag)
+        if self.use_advisor_tool and "advisor-tool-2026-03-01" not in merged:
+            merged.append("advisor-tool-2026-03-01")
+        if self.speed == "fast" and "fast-mode-2026-02-01" not in merged:
+            merged.append("fast-mode-2026-02-01")
+        return merged
+
     async def advise(self, obs: Observation, timeout_ms: int) -> AdvisorResult:
         if self.transport is None and not is_advisor_enabled():
             return AdvisorResult(
@@ -1782,10 +1896,19 @@ class Claude5Client:
                     model=self.advisor_tool_model,
                 )
             )
+        has_tools = bool(self.tools) or (adv_tool is not None)
+        thinking_override: Optional[Dict[str, Any]] = dict(self.thinking) if self.thinking is not None else None
+        if thinking_override is not None:
+            if thinking_override.get("type") == "between_tools" and not has_tools:
+                thinking_override = {"type": "adaptive"}
+        elif self.model_id == "claude-sonnet-5-5" and not has_tools:
+            thinking_override = {"type": "adaptive"}
+
         payload = build_claude5_payload(
             model=self.model_id,
             max_tokens=1024 if self.mode != "plan" else 2048,
             effort=self.effort,
+            thinking=thinking_override,
             output_schema=self._schema_for_obs(obs),
             speed=self.speed,
             cache_control=self.cache_control,
@@ -1808,6 +1931,7 @@ class Claude5Client:
         )
         client = self._get_client()
         timeout_s = max(0.05, timeout_ms / 1000.0)
+        active_betas = self._active_betas()
         try:
             create_kwargs: Dict[str, Any] = {
                 "model": payload["model"],
@@ -1827,8 +1951,8 @@ class Claude5Client:
             if "tools" in payload:
                 create_kwargs["tools"] = payload["tools"]
 
-            if self.use_advisor_tool:
-                raw_resp = await client.beta.messages.with_raw_response.create(**create_kwargs)
+            if active_betas:
+                raw_resp = await client.beta.messages.with_raw_response.create(**create_kwargs, betas=active_betas)
             else:
                 raw_resp = await client.messages.with_raw_response.create(**create_kwargs)
             body = await raw_resp.json()
@@ -1962,7 +2086,11 @@ class DurableProxyClient:
     ) -> None:
         resolved_url = base_url or os.environ.get("DURABLE_PROXY_URL", "https://api.durableintel.com")
         self.base_url = resolved_url.rstrip("/")
-        self.api_key = api_key if api_key is not None else os.environ.get("DURABLE_API_KEY", "")
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else (os.environ.get("DURABLE_API_TOKEN") or os.environ.get("DURABLE_API_KEY", ""))
+        )
         self.transport = transport
         self.bridge_mode = bridge_mode
         self.nenya_cmd = list(nenya_cmd) if nenya_cmd is not None else ["npx", "--no-install", "@durableintel/nenya"]
@@ -2049,6 +2177,13 @@ class DurableProxyClient:
                 "ok": False,
                 "stale": True,
                 "error_code": "timeout",
+                "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+        except httpx.RequestError:
+            return {
+                "ok": False,
+                "stale": False,
+                "error_code": "transport_error",
                 "latency_ms": (time.perf_counter() - t0) * 1000.0,
             }
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -2639,7 +2774,17 @@ class HybridAdvisorPolicy:
             self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
             return base_prop
 
-        outcome = await run_safe_decision(adv_obs, self.advisor, model_id=model_id)
+        is_irrev = bool(adv_obs.irreversible or adv_obs.state.get("irreversible", False))
+        if hasattr(self.advisor, "effective_min_prob"):
+            outcome = await run_safe_decision(
+                adv_obs,
+                self.advisor,
+                model_id=model_id,
+                min_prob=self.advisor.effective_min_prob(irreversible=is_irrev),
+                irreversible=is_irrev,
+            )
+        else:
+            outcome = await run_safe_decision(adv_obs, self.advisor, model_id=model_id)
         prop = self._record_and_select(obs, base_prop, adv_obs, outcome)
         self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
         return prop
@@ -2660,6 +2805,13 @@ class HybridAdvisorPolicy:
             self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
             return base_prop
 
+        is_irrev = bool(adv_obs.irreversible or adv_obs.state.get("irreversible", False))
+        eff_min_prob = (
+            self.advisor.effective_min_prob(irreversible=is_irrev)
+            if hasattr(self.advisor, "effective_min_prob")
+            else 0.85
+        )
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -2668,10 +2820,27 @@ class HybridAdvisorPolicy:
         if loop is not None and loop.is_running():
             # Bridge safely in a worker thread rather than silently disabling advisor inside asyncio
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                fut = ex.submit(asyncio.run, run_safe_decision(adv_obs, self.advisor, model_id=model_id))
+                fut = ex.submit(
+                    asyncio.run,
+                    run_safe_decision(
+                        adv_obs,
+                        self.advisor,
+                        model_id=model_id,
+                        min_prob=eff_min_prob,
+                        irreversible=is_irrev,
+                    ),
+                )
                 outcome = fut.result(timeout=max(0.2, adv_obs.deadline_ms / 1000.0 + 0.5))
         else:
-            outcome = asyncio.run(run_safe_decision(adv_obs, self.advisor, model_id=model_id))
+            outcome = asyncio.run(
+                run_safe_decision(
+                    adv_obs,
+                    self.advisor,
+                    model_id=model_id,
+                    min_prob=eff_min_prob,
+                    irreversible=is_irrev,
+                )
+            )
 
         prop = self._record_and_select(obs, base_prop, adv_obs, outcome)
         self._last_decision_ms = (time.perf_counter() - t0) * 1000.0

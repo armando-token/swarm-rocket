@@ -797,7 +797,13 @@ def _build_raw_flight_telem(
     v_rel_t = v_t - v_rot * (r_m / body.radius_m)
     v_surface = math.hypot(v_r, v_rel_t)
     orbital_speed = math.hypot(v_r, v_t)
-    speed_ms = orbital_speed if phase == "ascent" else v_surface
+    rel_speed = math.hypot(rel_vx_ms, rel_vy_ms)
+    if phase == "ascent":
+        speed_ms = orbital_speed
+    elif phase == "orbital_docking":
+        speed_ms = rel_speed
+    else:
+        speed_ms = v_surface
     escape_vel = math.sqrt(2.0 * body.mu_m3_s2 / r_m)
     range_m = math.hypot(rel_x_m, rel_y_m)
     closing_speed = (
@@ -880,10 +886,12 @@ def _simulate_orbital_docking(
     max_time_s: float,
     record_trace: bool,
     trace_stride: int,
+    target_alt_m: float | None = None,
 ) -> RK4FlightResult:
     """Clohessy-Wiltshire Hill-frame 0.5 s RK4 docking simulation (`/docs/physics` §4.3)."""
     st = init_state or {}
-    orbit_alt = float(st.get("alt_m", body.parking_alt_m))
+    default_alt = float(target_alt_m) if target_alt_m is not None else body.parking_alt_m
+    orbit_alt = float(st.get("alt_m", default_alt))
     r_orb = body.radius_m + orbit_alt
     n = math.sqrt(body.mu_m3_s2 / (r_orb**3))
     x = float(st.get("rel_x_m", 15.0))
@@ -953,7 +961,7 @@ def _simulate_orbital_docking(
             rcs_fuel_t=rcs_fuel_t,
         )
         rng_m = telem["range_m"]
-        spd = math.hypot(vx, vy)
+        spd = telem["speed_ms"]
         cone = telem["cone_angle_deg"]
         if record_trace and steps % max(1, trace_stride) == 0:
             trace.append({"t": t, "rel_x_m": x, "rel_y_m": y, "range_m": rng_m, "speed_ms": spd})
@@ -1046,15 +1054,33 @@ def simulate_flight_rk4(
     boulder_hazard: float = 0.0,
     entry_speed_ms: float | None = None,
     entry_fpa_deg: float = -3.5,
+    origin_node: str | None = None,
+    target_body: str | None = None,
+    target_lat_deg: float | None = None,
+    target_lon_deg: float | None = None,
+    transfer_mode: str | None = None,
     max_time_s: float = 1200.0,
     record_trace: bool = False,
     trace_stride: int = 4,
 ) -> RK4FlightResult:
     """Simulate onboard ``def step(telem, mem)`` on the exact 0.5 s polar 2D RK4 engine."""
+    _ = (origin_node, target_lon_deg, transfer_mode)
     vehicle = _coerce_vehicle_cfg(vehicle_cfg)
-    if body_id not in PLANETARY_BODIES:
-        raise ValueError(f"Unknown body_id: {body_id!r}")
-    body = PLANETARY_BODIES[body_id]
+    raw_body = target_body if (target_body is not None and (body_id == "earth" or phase in ("powered_descent", "atmospheric_reentry"))) else body_id
+    body_aliases = {
+        "ceres": "belt_ceres",
+        "psyche": "belt_psyche",
+        "luna": "moon",
+        "io": "jupiter_io",
+        "europa": "jupiter_europa",
+        "ganymede": "jupiter_ganymede",
+        "callisto": "jupiter_callisto",
+    }
+    eff_body_id = body_aliases.get(str(raw_body).lower(), str(raw_body).lower())
+    if eff_body_id not in PLANETARY_BODIES:
+        raise ValueError(f"Unknown body_id: {raw_body!r}")
+    body = PLANETARY_BODIES[eff_body_id]
+    eff_lat_deg = float(target_lat_deg) if (target_lat_deg is not None and phase in ("powered_descent", "atmospheric_reentry")) else float(lat_deg)
 
     try:
         prog = compile_vm_program(source, mode="flight")
@@ -1063,7 +1089,7 @@ def simulate_flight_rk4(
             success=False,
             outcome="compile_error",
             phase=phase,
-            body_id=body_id,
+            body_id=eff_body_id,
             flight_time_s=0.0,
             steps=0,
             final_alt_m=0.0,
@@ -1088,7 +1114,14 @@ def simulate_flight_rk4(
 
     if phase == "orbital_docking":
         return _simulate_orbital_docking(
-            prog, body, vehicle, init_state, max_time_s, record_trace, trace_stride
+            prog,
+            body,
+            vehicle,
+            init_state,
+            max_time_s,
+            record_trace,
+            trace_stride,
+            target_alt_m=target_alt_m,
         )
 
     atm_disp, thrust_disp, wind_disp = sample_dispersions(dispersion_seed)
@@ -1100,11 +1133,11 @@ def simulate_flight_rk4(
     if body.body_id == "earth":
         v_rot = (
             465.1
-            * math.cos(math.radians(lat_deg))
+            * math.cos(math.radians(eff_lat_deg))
             * math.sin(math.radians(launch_azimuth_deg))
         )
     else:
-        v_rot = body.rot_vel_eq_ms * math.cos(math.radians(lat_deg)) * math.sin(
+        v_rot = body.rot_vel_eq_ms * math.cos(math.radians(eff_lat_deg)) * math.sin(
             math.radians(launch_azimuth_deg)
         )
 
@@ -1492,7 +1525,14 @@ def simulate_flight_rk4(
                     error = f"Heatshield burn-through at q_dot={q_tot:.0f} W/m^2"
                     break
         else:  # powered_descent
-            cd_area = 0.0
+            if rho > 0.0:
+                d_ref = max(1.0, vehicle.heatshield_diameter_m or vehicle.fairing_diameter_m)
+                a_ref = math.pi * (0.5 * d_ref) ** 2
+                cd_area = 1.25 * a_ref
+                if body.k_sg > 0.0:
+                    conv_heat = body.k_sg * math.sqrt(rho / 1.5) * (v_air**3)
+            else:
+                cd_area = 0.0
             if alt_m < 800.0 and divert_cmd_ms > 0.0:
                 eff_slope_deg = max(2.0, eff_slope_deg - 0.15 * divert_cmd_ms * RK4_DT_S)
 

@@ -18,13 +18,17 @@ import importlib.util
 import inspect
 import json
 import logging
+import random
 import re
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import (
     Any,
     AsyncIterator,
     Awaitable,
     Callable,
+    Deque,
     Dict,
     List,
     Literal,
@@ -454,6 +458,178 @@ async def _maybe_await(fn: Optional[Callable[..., Any]], *args: Any, **kwargs: A
 
 
 # ---------------------------------------------------------------------------
+# DSN Quota Token Bucket & Rate-Limit Backoff
+# ---------------------------------------------------------------------------
+
+
+class DsnTokenBucket:
+    """Sliding-window token bucket enforcing Space Race DSN telemetry quotas.
+
+    Official Space Race DSN quotas:
+    - Full snapshot (`GET /v1/company/state` or `telemetry?compact=0`): 1 per 32 ticks.
+    - Compact snapshot (`GET /v1/company/telemetry?compact=1`): 2 per 16 ticks.
+
+    Also tracks server `retry_after_ticks` / `retry_after_seconds` penalties with
+    jittered exponential backoff so gap-recovery never storms the API or drops WS.
+    """
+
+    def __init__(
+        self,
+        *,
+        full_limit: int = 1,
+        full_window_ticks: int = 32,
+        compact_limit: int = 2,
+        compact_window_ticks: int = 16,
+        tick_seconds: float = 1.0,
+        jitter_ratio: float = 0.15,
+        max_backoff_s: float = 60.0,
+        now_fn: Optional[Callable[[], float]] = None,
+        rand_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.full_limit = max(1, int(full_limit))
+        self.full_window_ticks = max(1, int(full_window_ticks))
+        self.compact_limit = max(1, int(compact_limit))
+        self.compact_window_ticks = max(1, int(compact_window_ticks))
+        self.tick_seconds = max(0.01, float(tick_seconds))
+        self.jitter_ratio = max(0.0, float(jitter_ratio))
+        self.max_backoff_s = max(0.1, float(max_backoff_s))
+        self._now_fn: Callable[[], float] = now_fn or time.monotonic
+        self._rand_fn: Callable[[], float] = rand_fn or random.random
+
+        self._anchor_tick: float = 0.0
+        self._anchor_mono: float = self._now_fn()
+        self._grants: Dict[str, Deque[float]] = {
+            "full": deque(),
+            "compact": deque(),
+        }
+        self._blocked_until_tick: Dict[str, float] = {"full": 0.0, "compact": 0.0}
+        self._blocked_until_mono: Dict[str, float] = {"full": 0.0, "compact": 0.0}
+        self._consecutive_429: Dict[str, int] = {"full": 0, "compact": 0}
+
+    def _spec(self, kind: str) -> Tuple[int, int]:
+        if kind == "full":
+            return (self.full_limit, self.full_window_ticks)
+        if kind == "compact":
+            return (self.compact_limit, self.compact_window_ticks)
+        raise ValueError(f"Unsupported DSN bucket kind: {kind!r}")
+
+    def _effective_tick(self, current_tick: Optional[int] = None) -> float:
+        now = self._now_fn()
+        elapsed_ticks = max(0.0, (now - self._anchor_mono) / self.tick_seconds)
+        if current_tick is not None and current_tick > 0:
+            tick_f = float(current_tick)
+            if tick_f == self._anchor_tick:
+                return tick_f + elapsed_ticks
+            self._anchor_tick = tick_f
+            self._anchor_mono = now
+            return tick_f
+        return self._anchor_tick + elapsed_ticks
+
+    def _jittered(self, base_s: float) -> float:
+        base = max(0.0, float(base_s))
+        if base <= 0.0 or self.jitter_ratio <= 0.0:
+            return min(self.max_backoff_s, base)
+        jitter = base * self.jitter_ratio * float(self._rand_fn())
+        return min(self.max_backoff_s, base + jitter)
+
+    def reset(self) -> None:
+        """Clear sliding windows and rate-limit blocks (e.g. on server epoch reset)."""
+        now = self._now_fn()
+        self._anchor_tick = 0.0
+        self._anchor_mono = now
+        self._grants["full"].clear()
+        self._grants["compact"].clear()
+        self._blocked_until_tick = {"full": 0.0, "compact": 0.0}
+        self._blocked_until_mono = {"full": 0.0, "compact": 0.0}
+        self._consecutive_429 = {"full": 0, "compact": 0}
+
+    def try_acquire(
+        self,
+        kind: Literal["full", "compact"] = "compact",
+        *,
+        current_tick: Optional[int] = None,
+    ) -> Tuple[bool, float]:
+        """Attempt to consume 1 DSN token for `kind`; returns `(allowed, wait_seconds)`."""
+        limit, window_ticks = self._spec(kind)
+        now = self._now_fn()
+        eff_tick = self._effective_tick(current_tick)
+
+        blocked_mono_rem = max(0.0, self._blocked_until_mono[kind] - now)
+        if self._blocked_until_tick[kind] > 0.0 and current_tick is not None and current_tick > 0:
+            blocked_tick_rem = max(0.0, (self._blocked_until_tick[kind] - eff_tick) * self.tick_seconds)
+            if blocked_tick_rem <= 0.0:
+                self._blocked_until_tick[kind] = 0.0
+                self._blocked_until_mono[kind] = 0.0
+                blocked_mono_rem = 0.0
+            else:
+                return (False, self._jittered(blocked_tick_rem))
+        elif blocked_mono_rem > 0.0:
+            return (False, self._jittered(blocked_mono_rem))
+
+        q = self._grants[kind]
+        cutoff = eff_tick - float(window_ticks)
+        while q and q[0] <= cutoff:
+            q.popleft()
+
+        if len(q) >= limit:
+            wait_ticks = max(0.0, (q[0] + float(window_ticks)) - eff_tick)
+            return (False, self._jittered(wait_ticks * self.tick_seconds))
+
+        q.append(eff_tick)
+        self._consecutive_429[kind] = 0
+        return (True, 0.0)
+
+    def compute_backoff_seconds(
+        self,
+        *,
+        retry_after_ticks: Optional[int] = None,
+        retry_after_seconds: Optional[float] = None,
+        attempt: int = 0,
+    ) -> float:
+        """Compute jittered backoff respecting `retry_after_ticks` and `retry_after_seconds`."""
+        exp_base = min(self.max_backoff_s, float(2 ** min(max(0, attempt), 5)))
+        tick_wait = (
+            max(0.0, float(retry_after_ticks) * self.tick_seconds)
+            if retry_after_ticks is not None and retry_after_ticks > 0
+            else 0.0
+        )
+        sec_wait = (
+            max(0.0, float(retry_after_seconds))
+            if retry_after_seconds is not None and retry_after_seconds > 0
+            else 0.0
+        )
+        base = max(exp_base, tick_wait, sec_wait)
+        return self._jittered(base)
+
+    def record_rate_limit(
+        self,
+        kind: Literal["full", "compact"] = "compact",
+        *,
+        current_tick: Optional[int] = None,
+        retry_after_ticks: Optional[int] = None,
+        retry_after_seconds: Optional[float] = None,
+    ) -> float:
+        """Record a server 429 response and block further `kind` requests until cooldown expires."""
+        self._spec(kind)
+        now = self._now_fn()
+        eff_tick = self._effective_tick(current_tick)
+        attempt = self._consecutive_429[kind]
+        self._consecutive_429[kind] = attempt + 1
+        delay_s = self.compute_backoff_seconds(
+            retry_after_ticks=retry_after_ticks,
+            retry_after_seconds=retry_after_seconds,
+            attempt=attempt,
+        )
+        if retry_after_ticks is not None and retry_after_ticks > 0:
+            self._blocked_until_tick[kind] = max(
+                self._blocked_until_tick[kind],
+                eff_tick + float(retry_after_ticks),
+            )
+        self._blocked_until_mono[kind] = max(self._blocked_until_mono[kind], now + delay_s)
+        return delay_s
+
+
+# ---------------------------------------------------------------------------
 # SpaceRaceClient (Async HTTP + WebSocket)
 # ---------------------------------------------------------------------------
 
@@ -479,6 +655,7 @@ class SpaceRaceClient:
         http_client: Optional[httpx.AsyncClient] = None,
         ws_connect_fn: Optional[Callable[..., Any]] = None,
         sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+        dsn_bucket: Optional[DsnTokenBucket] = None,
     ) -> None:
         if not base_url or not isinstance(base_url, str):
             raise ValueError("base_url must be a non-empty URL string")
@@ -510,6 +687,7 @@ class SpaceRaceClient:
         )
         self._ws_connect_fn: Callable[..., Any] = ws_connect_fn or default_ws_connect
         self._sleep: Callable[[float], Awaitable[None]] = sleep_fn or asyncio.sleep
+        self.dsn_bucket: DsnTokenBucket = dsn_bucket or DsnTokenBucket()
 
     def __repr__(self) -> str:
         return (
@@ -995,6 +1173,84 @@ class SpaceRaceClient:
     # WebSocket Stream Reconnect & Resume State Machine
     # -----------------------------------------------------------------------
 
+    async def _safe_dsn_resync(
+        self,
+        *,
+        bucket: DsnTokenBucket,
+        current_tick: Optional[int],
+        store: Optional[Any],
+        on_resync: Optional[Callable[[Dict[str, Any]], Any]],
+        prefer_compact_fallback: bool = True,
+        allow_sleep_retry: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Pull cold-recovery state or compact telemetry gated by DsnTokenBucket + retry_after_ticks."""
+        attempts: List[Tuple[Literal["full", "compact"], str, Callable[[], Awaitable[Dict[str, Any]]]]] = [
+            ("full", "state", self.get_company_state),
+        ]
+        if prefer_compact_fallback:
+            attempts.append(
+                ("compact", "telemetry_compact", lambda: self.get_company_telemetry(compact=True))
+            )
+
+        for dsn_kind, snap_source, fetcher in attempts:
+            allowed, wait_s = bucket.try_acquire(dsn_kind, current_tick=current_tick)
+            if not allowed:
+                if allow_sleep_retry and wait_s > 0.0 and dsn_kind == "full":
+                    logger.warning(
+                        "DSN %s quota throttled; sleeping %.2fs before resync",
+                        dsn_kind,
+                        wait_s,
+                    )
+                    await self._sleep(wait_s)
+                    allowed, wait_s = bucket.try_acquire(dsn_kind, current_tick=current_tick)
+                if not allowed:
+                    logger.info(
+                        "DSN %s resync skipped by token bucket (cooldown %.2fs)",
+                        dsn_kind,
+                        wait_s,
+                    )
+                    continue
+            try:
+                snap = await fetcher()
+            except SpaceRaceAPIError as exc:
+                if exc.is_rate_limited:
+                    delay_s = bucket.record_rate_limit(
+                        dsn_kind,
+                        current_tick=current_tick,
+                        retry_after_ticks=exc.retry_after_ticks,
+                        retry_after_seconds=exc.retry_after_seconds,
+                    )
+                    logger.warning(
+                        "DSN %s resync rate-limited (retry_after_ticks=%s); backing off %.2fs",
+                        dsn_kind,
+                        exc.retry_after_ticks,
+                        delay_s,
+                    )
+                    if allow_sleep_retry and delay_s > 0.0:
+                        await self._sleep(delay_s)
+                    continue
+                logger.warning(
+                    "DSN %s resync failed cleanly (%s)",
+                    dsn_kind,
+                    self._redact(str(exc)),
+                )
+                return None
+            except SiteGateError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "DSN %s resync error (%s)",
+                    dsn_kind,
+                    self._redact(str(exc)),
+                )
+                return None
+
+            if store is not None and hasattr(store, "record_company_state"):
+                store.record_company_state(snap, source=snap_source)
+            await _maybe_await(on_resync, snap)
+            return snap
+        return None
+
     async def iter_stream(
         self,
         *,
@@ -1004,7 +1260,8 @@ class SpaceRaceClient:
         stop_event: Optional[asyncio.Event] = None,
         max_reconnects: Optional[int] = None,
         resync_on_reset: bool = True,
-        resync_on_gap: bool = False,
+        resync_on_gap: bool = True,
+        dsn_bucket: Optional[DsnTokenBucket] = None,
         on_hello: Optional[Callable[[HelloFrame], Any]] = None,
         on_epoch_reset: Optional[Callable[[HelloFrame, int, int], Any]] = None,
         on_gap: Optional[Callable[[HelloFrame, int], Any]] = None,
@@ -1018,15 +1275,19 @@ class SpaceRaceClient:
            (unless `after_seq` was explicitly overridden).
         2. Mints a fresh single-use ticket via `POST /v1/company/ws-ticket` before every connect.
         3. Connects to `WS /ws/company/stream?ticket=wst-...&after_seq=<last_seq>`.
-        4. On `hello`:
+        4. Decouples WS frame reading (dedicated reader task -> `asyncio.Queue`) from HTTP
+           backfill / DSN state resync so slow HTTP calls never stall WS heartbeats/reads.
+        5. On `hello`:
            - If `hello.stream_epoch != epoch` or `(last_seq > 0 and hello.latest_seq < last_seq)`:
              records epoch reset, resets `last_seq = 0`, optionally pulls cold-recovery
              `GET /v1/company/state`, and HTTP-backfills from `after_seq = 0`.
            - Else if `hello.buffer_evicted_before_seq is not None`:
-             notifies `on_gap` and optionally triggers a cold-recovery state snapshot.
-        5. On `stream_lagged`:
-           - Immediately backfills missed packets via `GET /v1/company/stream?after_seq=<last_seq>&limit=1000`.
-        6. On disconnect / error:
+             notifies `on_gap` and, when `resync_on_gap` is True and an unrecoverable eviction
+             gap occurred, schedules a DSN-token-bucket-gated background state resync.
+        6. On `stream_lagged`:
+           - Backfills missed packets via `GET /v1/company/stream?after_seq=<last_seq>&limit=1000`
+             while the WS reader task continues draining live WS frames concurrently.
+        7. On disconnect / error:
            - Reconnects with capped exponential backoff `(0.5s, 1.0s, 2.0s, 5.0s)` until
              `stop_event` is set or `max_reconnects` is reached.
         """
@@ -1038,6 +1299,7 @@ class SpaceRaceClient:
             cur_seq = int(after_seq) if after_seq is not None else 0
             send_after_seq = after_seq
 
+        bucket = dsn_bucket or self.dsn_bucket
         seen_keys: Set[Tuple[int, int]] = set()
         backoff_idx = 0
         reconnect_count = 0
@@ -1068,103 +1330,156 @@ class SpaceRaceClient:
                     ws_cm = await ws_cm
                 async with ws_cm as ws:
                     backoff_idx = 0
-                    async for raw in ws:
-                        if _is_stopped():
-                            return
-                        frame = parse_stream_frame(raw, stream_epoch=epoch)
+                    ws_queue: asyncio.Queue[Tuple[str, Any]] = asyncio.Queue()
+                    bg_tasks: Set[asyncio.Task[Any]] = set()
 
-                        if isinstance(frame, HelloFrame):
-                            await _maybe_await(on_hello, frame)
-                            epoch_changed = frame.stream_epoch != epoch
-                            seq_rewound = cur_seq > 0 and frame.latest_seq < cur_seq
-                            if epoch_changed or seq_rewound:
-                                old_epoch, old_seq = epoch, cur_seq
-                                epoch = frame.stream_epoch
-                                cur_seq = 0
-                                send_after_seq = 0
-                                seen_keys.clear()
-                                if store is not None and hasattr(store, "reset_cursor"):
-                                    store.reset_cursor(
-                                        epoch,
-                                        reason="epoch_change" if epoch_changed else "seq_rewind",
+                    async def _ws_reader() -> None:
+                        try:
+                            async for raw in ws:
+                                if _is_stopped():
+                                    break
+                                await ws_queue.put(("raw", raw))
+                            await ws_queue.put(("eof", None))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            await ws_queue.put(("error", exc))
+
+                    reader_task = asyncio.create_task(_ws_reader())
+                    try:
+                        while not _is_stopped():
+                            kind_tag, payload = await ws_queue.get()
+                            if kind_tag == "eof":
+                                break
+                            if kind_tag == "error":
+                                raise payload
+
+                            frame = parse_stream_frame(payload, stream_epoch=epoch)
+
+                            if isinstance(frame, HelloFrame):
+                                await _maybe_await(on_hello, frame)
+                                epoch_changed = frame.stream_epoch != epoch
+                                seq_rewound = cur_seq > 0 and frame.latest_seq < cur_seq
+                                if epoch_changed or seq_rewound:
+                                    old_epoch, old_seq = epoch, cur_seq
+                                    epoch = frame.stream_epoch
+                                    cur_seq = 0
+                                    send_after_seq = 0
+                                    seen_keys.clear()
+                                    bucket.reset()
+                                    if store is not None and hasattr(store, "reset_cursor"):
+                                        store.reset_cursor(
+                                            epoch,
+                                            reason="epoch_change" if epoch_changed else "seq_rewind",
+                                        )
+                                    await _maybe_await(on_epoch_reset, frame, old_epoch, old_seq)
+                                    if resync_on_reset:
+                                        await self._safe_dsn_resync(
+                                            bucket=bucket,
+                                            current_tick=frame.current_tick,
+                                            store=store,
+                                            on_resync=on_resync,
+                                            prefer_compact_fallback=False,
+                                            allow_sleep_retry=True,
+                                        )
+                                    epoch, cur_seq, replayed = await self.backfill_stream(
+                                        0,
+                                        limit=1000,
+                                        stream_epoch=epoch,
                                     )
-                                await _maybe_await(on_epoch_reset, frame, old_epoch, old_seq)
-                                if resync_on_reset:
-                                    snap = await self.get_company_state()
-                                    if store is not None and hasattr(store, "record_company_state"):
-                                        store.record_company_state(snap, source="state")
-                                    await _maybe_await(on_resync, snap)
-                                epoch, cur_seq, replayed = await self.backfill_stream(
-                                    0,
+                                    send_after_seq = cur_seq
+                                    for rpkt in replayed:
+                                        if rpkt.key in seen_keys:
+                                            continue
+                                        seen_keys.add(rpkt.key)
+                                        if store is not None:
+                                            store.record_packet(rpkt)
+                                        yield rpkt
+                                elif frame.buffer_evicted_before_seq is not None:
+                                    logger.warning(
+                                        "SpaceRace stream buffer evicted before seq=%s (stored_seq=%d, epoch=%d)",
+                                        frame.buffer_evicted_before_seq,
+                                        cur_seq,
+                                        epoch,
+                                    )
+                                    await _maybe_await(on_gap, frame, cur_seq)
+                                    has_eviction_gap = cur_seq < frame.buffer_evicted_before_seq and (
+                                        frame.min_available_seq <= 0
+                                        or (cur_seq + 1) < frame.min_available_seq
+                                    )
+                                    if resync_on_gap and has_eviction_gap:
+                                        resync_task = asyncio.create_task(
+                                            self._safe_dsn_resync(
+                                                bucket=bucket,
+                                                current_tick=frame.current_tick,
+                                                store=store,
+                                                on_resync=on_resync,
+                                                prefer_compact_fallback=True,
+                                                allow_sleep_retry=False,
+                                            )
+                                        )
+                                        bg_tasks.add(resync_task)
+                                        resync_task.add_done_callback(bg_tasks.discard)
+                                continue
+
+                            if isinstance(frame, StreamLaggedFrame):
+                                logger.warning(
+                                    "SpaceRace WS stream_lagged (skipped=%d, latest_seq=%d); backfilling via HTTP",
+                                    frame.skipped,
+                                    frame.latest_seq,
+                                )
+                                await _maybe_await(on_lagged, frame)
+                                epoch, cur_seq, backfilled = await self.backfill_stream(
+                                    cur_seq,
                                     limit=1000,
                                     stream_epoch=epoch,
                                 )
                                 send_after_seq = cur_seq
-                                for rpkt in replayed:
-                                    if rpkt.key in seen_keys:
+                                for bpkt in backfilled:
+                                    if bpkt.key in seen_keys:
                                         continue
-                                    seen_keys.add(rpkt.key)
+                                    seen_keys.add(bpkt.key)
                                     if store is not None:
-                                        store.record_packet(rpkt)
-                                    yield rpkt
-                            elif frame.buffer_evicted_before_seq is not None:
-                                logger.warning(
-                                    "SpaceRace stream buffer evicted before seq=%s (stored_seq=%d, epoch=%d)",
-                                    frame.buffer_evicted_before_seq,
-                                    cur_seq,
-                                    epoch,
+                                        store.record_packet(bpkt)
+                                    yield bpkt
+                                continue
+
+                            # Regular CompanyStreamPacket
+                            pkt = (
+                                frame
+                                if frame.stream_epoch == epoch
+                                else StreamPacket(
+                                    seq=frame.seq,
+                                    tick=frame.tick,
+                                    kind=frame.kind,
+                                    data=frame.data,
+                                    stream_epoch=epoch,
                                 )
-                                await _maybe_await(on_gap, frame, cur_seq)
-                                if resync_on_gap:
-                                    snap = await self.get_company_state()
-                                    if store is not None and hasattr(store, "record_company_state"):
-                                        store.record_company_state(snap, source="state")
-                                    await _maybe_await(on_resync, snap)
-                            continue
-
-                        if isinstance(frame, StreamLaggedFrame):
-                            logger.warning(
-                                "SpaceRace WS stream_lagged (skipped=%d, latest_seq=%d); backfilling via HTTP",
-                                frame.skipped,
-                                frame.latest_seq,
                             )
-                            await _maybe_await(on_lagged, frame)
-                            epoch, cur_seq, backfilled = await self.backfill_stream(
-                                cur_seq,
-                                limit=1000,
-                                stream_epoch=epoch,
-                            )
+                            if pkt.key in seen_keys:
+                                continue
+                            seen_keys.add(pkt.key)
+                            if pkt.seq > cur_seq:
+                                cur_seq = pkt.seq
                             send_after_seq = cur_seq
-                            for bpkt in backfilled:
-                                if bpkt.key in seen_keys:
-                                    continue
-                                seen_keys.add(bpkt.key)
-                                if store is not None:
-                                    store.record_packet(bpkt)
-                                yield bpkt
-                            continue
+                            if store is not None:
+                                store.record_packet(pkt)
+                            yield pkt
 
-                        # Regular CompanyStreamPacket
-                        pkt = (
-                            frame
-                            if frame.stream_epoch == epoch
-                            else StreamPacket(
-                                seq=frame.seq,
-                                tick=frame.tick,
-                                kind=frame.kind,
-                                data=frame.data,
-                                stream_epoch=epoch,
-                            )
-                        )
-                        if pkt.key in seen_keys:
-                            continue
-                        seen_keys.add(pkt.key)
-                        if pkt.seq > cur_seq:
-                            cur_seq = pkt.seq
-                        send_after_seq = cur_seq
-                        if store is not None:
-                            store.record_packet(pkt)
-                        yield pkt
+                        if bg_tasks:
+                            await asyncio.gather(*list(bg_tasks), return_exceptions=True)
+                    finally:
+                        if not reader_task.done():
+                            reader_task.cancel()
+                        try:
+                            await reader_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        for task in list(bg_tasks):
+                            if not task.done():
+                                task.cancel()
+                        if bg_tasks:
+                            await asyncio.gather(*list(bg_tasks), return_exceptions=True)
 
                 # Clean EOF from server -> reconnect from last cursor unless stopped / capped
                 if _is_stopped():
@@ -1194,6 +1509,7 @@ __all__ = [
     "CONTROL_FRAME_KINDS",
     "DEFAULT_HTTP_RETRY_DELAYS",
     "DEFAULT_WS_BACKOFF_DELAYS",
+    "DsnTokenBucket",
     "HelloFrame",
     "RETENTION_WINDOW_TICKS",
     "RETRYABLE_HTTP_STATUSES",

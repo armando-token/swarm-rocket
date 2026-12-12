@@ -1,0 +1,42 @@
+{
+  "name": "Swarm-Rocket / Space Race Ground Segment",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "features": {
+    "ghcr.io/devcontainers/features/azure-cli:1": {},
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/node:1": {}
+  },
+  "forwardPorts": [8080, 8090],
+  "portsAttributes": {
+    "8080": {
+      "label": "Space Race Daemon (/health, /status)",
+      "onAutoForward": "notify"
+    },
+    "8090": {
+      "label": "Space Race Telemetry MCP (/mcp)",
+      "onAutoForward": "silent"
+    }
+  },
+  "containerEnv": {
+    "DB_PATH": "${containerWorkspaceFolder}/runs/spacerace.sqlite",
+    "SPACERACE_DB_PATH": "${containerWorkspaceFolder}/runs/spacerace.sqlite",
+    "FABLE_ENABLED": "false",
+    "DURABLE_API_ENABLED": "false",
+    "FAST_ADVISOR_PROVIDER": "none"
+  },
+  "postCreateCommand": "bash -lc 'command -v uv >/dev/null 2>&1 || python3 -m pip install --no-cache-dir uv==0.13.13; uv sync --frozen'",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python",
+        "python.testing.pytestEnabled": true
+      },
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "ms-azuretools.vscode-azurecontainerapps",
+        "ms-azuretools.vscode-docker"
+      ]
+    }
+  }
+}

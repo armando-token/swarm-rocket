@@ -1046,3 +1046,158 @@ def test_runner_async_fable_worker_wiring_nonblocking_and_default_off(
     va = VerifiedArchive(db_path=str(ledger_dir / "fable_archive.sqlite"))
     assert va.count() >= 1
     va.close()
+
+
+def test_m3_advisor_fast_lane_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anthropic
+
+    obs_rev = fixture_to_observation(_fx("FX-04A"))
+    obs_irrev = fixture_to_observation(_fx("FX-10"))
+
+    async def _run() -> None:
+        # 1. TypeSafeJevClient: state_check parsing + min_prob=0.65 reversible vs 0.92 irreversible
+        def jev_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            is_irrev_obs = body.get("state", {}).get("fixture_id") == "FX-10"
+            if is_irrev_obs:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "jev-1.14.0",
+                        "revision": obs_irrev.revision,
+                        "answers": {
+                            "state_check": {"type": "noul", "noul": 0.85, "confidence": 0.88},
+                            "act": {
+                                "choice": "deorbit_pad_a",
+                                "probabilities": {"deorbit_pad_a": 0.89, "deorbit_pad_b": 0.08, "abort_hold_orbit": 0.03},
+                                "confidence": 0.89,
+                            },
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "revision": obs_rev.revision,
+                    "answers": {
+                        "state_check": {
+                            "type": "noul",
+                            "noul": 0.71,
+                            "confidence": 0.75,
+                            "usage": {"input_tokens": 111, "output_tokens": 19},
+                        },
+                        "act": {
+                            "choice": "reparar",
+                            "probabilities": {"reparar": 0.70, "redirigir_orden": 0.20, "esperar_un_ciclo": 0.10},
+                            "confidence": 0.70,
+                        },
+                    },
+                },
+            )
+
+        jev = TypeSafeJevClient(api_key="k", transport=httpx.MockTransport(jev_handler))
+        assert jev.effective_min_prob(irreversible=False) == pytest.approx(0.65)
+        assert jev.effective_min_prob(irreversible=True) == pytest.approx(0.92)
+
+        res_jev = await jev.advise(obs_rev, 1000)
+        assert res_jev.state_check is not None
+        assert res_jev.state_check["type"] == "noul"
+        assert res_jev.state_check["noul"] == pytest.approx(0.71)
+        assert res_jev.input_tokens == 111 and res_jev.output_tokens == 19
+
+        # Reversible 0.70 admitted under Jev 0.65 threshold
+        safe_rev = await run_safe_decision(obs_rev, jev)
+        assert safe_rev["source"] == "jev-1.14.0" and safe_rev["selected"] == "reparar"
+
+        # Irreversible 0.89 rejected (< 0.92) and falls back to local_rule
+        safe_irrev = await run_safe_decision(obs_irrev, jev, irreversible=True)
+        assert safe_irrev["source"] == "local_rule" and safe_irrev["reason"] == "fallback:below_threshold_escalate"
+        await jev.aclose()
+
+        # 2. FoundryDecisionClient: AZURE_FOUNDRY_ENDPOINT + aclose() closes async credential
+        monkeypatch.setenv("AZURE_FOUNDRY_ENDPOINT", "https://custom-az-foundry.example.test")
+        fd = FoundryDecisionClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"answers": {}})))
+        assert fd.endpoint == "https://custom-az-foundry.example.test"
+
+        closed_flag = {"closed": False}
+
+        class _FakeAsyncCredential:
+            async def close(self) -> None:
+                closed_flag["closed"] = True
+
+        fd._credential = _FakeAsyncCredential()
+        fd._get_client()
+        await fd.aclose()
+        assert closed_flag["closed"] is True
+        assert fd._credential is None
+
+        # 3. Claude5Client: AsyncAnthropicFoundry + merged betas + between_tools guard
+        seen_headers: List[Dict[str, str]] = []
+        seen_bodies: List[Dict[str, Any]] = []
+
+        def c5_handler(req: httpx.Request) -> httpx.Response:
+            seen_headers.append({k.lower(): v for k, v in req.headers.items()})
+            seen_bodies.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "model": "claude-sonnet-5-5",
+                    "content": [{"type": "text", "text": json.dumps({"action": "reparar"})}],
+                    "usage": {"input_tokens": 50, "output_tokens": 10},
+                },
+            )
+
+        c_foundry = Claude5Client(
+            model_id="claude-sonnet-5-5",
+            base_url="https://my.foundry.example",
+            api_key="fk",
+            foundry_mode=True,
+            use_advisor_tool=True,
+            speed="fast",
+            betas=["context-management-2025-06-27"],
+            thinking={"type": "between_tools"},
+            transport=httpx.MockTransport(c5_handler),
+        )
+        assert isinstance(c_foundry._get_client(), anthropic.AsyncAnthropicFoundry)
+        r_f = await c_foundry.advise(obs_rev, 2000)
+        await c_foundry.aclose()
+        assert r_f.ok
+        beta_hdr = seen_headers[0].get("anthropic-beta", "")
+        assert "context-management-2025-06-27" in beta_hdr
+        assert "advisor-tool-2026-03-01" in beta_hdr
+        assert "fast-mode-2026-02-01" in beta_hdr
+        assert seen_bodies[0]["thinking"] == {"type": "between_tools"}
+
+        # Empty tools guards between_tools -> adaptive
+        c_guard = Claude5Client(
+            model_id="claude-sonnet-5-5",
+            api_key="ak",
+            tools=None,
+            use_advisor_tool=False,
+            thinking={"type": "between_tools"},
+            transport=httpx.MockTransport(c5_handler),
+        )
+        r_g = await c_guard.advise(obs_rev, 2000)
+        await c_guard.aclose()
+        assert r_g.ok
+        assert seen_bodies[1]["thinking"] == {"type": "adaptive"}
+
+        # 4. DurableProxyClient: DURABLE_API_KEY fallback + httpx.RequestError -> transport_error
+        monkeypatch.delenv("DURABLE_API_TOKEN", raising=False)
+        monkeypatch.setenv("DURABLE_API_KEY", "dur-key-fallback-123")
+        seen_dur_auth: List[str] = []
+
+        def dur_err_handler(req: httpx.Request) -> httpx.Response:
+            seen_dur_auth.append(req.headers.get("authorization", ""))
+            raise httpx.ConnectError("connection refused", request=req)
+
+        dur = DurableProxyClient(transport=httpx.MockTransport(dur_err_handler))
+        assert dur.api_key == "dur-key-fallback-123"
+        dur_out = await dur.check_commitments(obs_rev, ["reparar"])
+        await dur.aclose()
+        assert dur_out["ok"] is False
+        assert dur_out["error_code"] == "transport_error"
+        assert seen_dur_auth == ["Bearer dur-key-fallback-123"]
+
+    asyncio.run(_run())

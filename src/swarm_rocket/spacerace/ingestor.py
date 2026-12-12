@@ -8,13 +8,28 @@ or events are lost when the server evicts its 16-tick RAM ring buffer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
+import inspect
 import json
+import logging
+import os
 import sqlite3
+import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
-from .protocol import HelloFrame, SpaceRaceClient, StreamLaggedFrame, StreamPacket
+from .protocol import (
+    DsnTokenBucket,
+    HelloFrame,
+    SpaceRaceClient,
+    StreamLaggedFrame,
+    StreamPacket,
+)
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS stream_cursor (
@@ -66,7 +81,7 @@ CREATE INDEX IF NOT EXISTS idx_receipts_command_id
     ON action_receipts (command_id);
 
 CREATE TABLE IF NOT EXISTS flight_playbacks (
-    flight_id             TEXT    PRIMARY KEY,
+    flight_id             TEXT    NOT NULL,
     stream_epoch          INTEGER NOT NULL,
     seq                   INTEGER NOT NULL,
     tick                  INTEGER NOT NULL,
@@ -89,11 +104,15 @@ CREATE TABLE IF NOT EXISTS flight_playbacks (
     booster_recovered     INTEGER,
     delta_v_expended_ms   REAL,
     payload_json          TEXT    NOT NULL,
-    received_at           TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+    received_at           TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (stream_epoch, flight_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_flights_tick
     ON flight_playbacks (tick DESC);
+
+CREATE INDEX IF NOT EXISTS idx_flights_epoch_tick
+    ON flight_playbacks (stream_epoch DESC, tick DESC, seq DESC);
 
 CREATE INDEX IF NOT EXISTS idx_flights_assembly
     ON flight_playbacks (assembly_id, tick DESC);
@@ -248,16 +267,24 @@ def _to_int_opt(val: Any) -> Optional[int]:
 class SpaceRaceStore:
     """Thread-safe SQLite WAL persistent store keyed by (stream_epoch, seq)."""
 
-    def __init__(self, db_path: Union[str, Path] = "spacerace_ground.db") -> None:
+    def __init__(
+        self,
+        db_path: Union[str, Path] = "spacerace_ground.db",
+        *,
+        summary_cache_ttl_s: float = 1.5,
+    ) -> None:
         self.db_path: str = str(db_path)
         if self.db_path != ":memory:" and not self.db_path.startswith("file:"):
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        self._summary_cache_ttl_s: float = max(0.0, float(summary_cache_ttl_s))
+        self._summary_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._conn = sqlite3.connect(
             self.db_path,
             check_same_thread=False,
             timeout=10.0,
+            isolation_level=None,
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -267,7 +294,167 @@ class SpaceRaceStore:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
+            self._migrate_flight_playbacks_pk()
+
+    def _migrate_flight_playbacks_pk(self) -> None:
+        """Idempotently migrate legacy `flight_id TEXT PRIMARY KEY` to `(stream_epoch, flight_id)`."""
+        rows = self._conn.execute("PRAGMA table_info(flight_playbacks);").fetchall()
+        if not rows:
+            return
+        pk_cols = {str(r["name"]) for r in rows if int(r["pk"] or 0) > 0}
+        if pk_cols == {"stream_epoch", "flight_id"}:
+            return
+        cols = [str(r["name"]) for r in rows]
+        col_list = ", ".join(cols)
+        with self._tx():
+            self._conn.execute("DROP TABLE IF EXISTS flight_playbacks__new;")
+            self._conn.execute(
+                """
+                CREATE TABLE flight_playbacks__new (
+                    flight_id             TEXT    NOT NULL,
+                    stream_epoch          INTEGER NOT NULL,
+                    seq                   INTEGER NOT NULL,
+                    tick                  INTEGER NOT NULL,
+                    company_id            TEXT,
+                    assembly_id           TEXT,
+                    assembly_label        TEXT,
+                    body_id               TEXT,
+                    from_node             TEXT,
+                    to_node               TEXT,
+                    phase                 TEXT,
+                    outcome               TEXT,
+                    diagnostic            TEXT,
+                    flight_time_s         REAL,
+                    peak_q_pa             REAL,
+                    peak_mach             REAL,
+                    peak_g_load           REAL,
+                    peak_heat_wm2         REAL,
+                    achieved_apoapsis_m   REAL,
+                    achieved_periapsis_m  REAL,
+                    booster_recovered     INTEGER,
+                    delta_v_expended_ms   REAL,
+                    payload_json          TEXT    NOT NULL,
+                    received_at           TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (stream_epoch, flight_id)
+                );
+                """
+            )
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO flight_playbacks__new ({col_list}) SELECT {col_list} FROM flight_playbacks;"
+            )
+            self._conn.execute("DROP TABLE flight_playbacks;")
+            self._conn.execute("ALTER TABLE flight_playbacks__new RENAME TO flight_playbacks;")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flights_tick ON flight_playbacks (tick DESC);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flights_epoch_tick ON flight_playbacks (stream_epoch DESC, tick DESC, seq DESC);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flights_assembly ON flight_playbacks (assembly_id, tick DESC);"
+            )
+
+    @contextlib.contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        """RLock-guarded explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK transaction."""
+        with self._lock:
+            self._ensure_open()
+            started_tx = not self._conn.in_transaction
+            if started_tx:
+                self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield self._conn
+            except BaseException:
+                if started_tx and self._conn.in_transaction:
+                    try:
+                        self._conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                raise
+            else:
+                if started_tx and self._conn.in_transaction:
+                    self._conn.execute("COMMIT;")
+
+    def _invalidate_summary_cache(self) -> None:
+        self._summary_cache = None
+
+    def backup_to(self, dest_path: Union[str, Path]) -> Path:
+        """Atomically snapshot the SQLite database to `dest_path` using sqlite3.backup + os.replace."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            dir=str(dest.parent),
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            dst_conn = sqlite3.connect(str(tmp_path), timeout=10.0, isolation_level=None)
+            try:
+                with self._lock:
+                    self._ensure_open()
+                    self._conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+            os.replace(tmp_path, dest)
+            return dest
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def restore_from_backup(
+        cls,
+        backup_path: Union[str, Path],
+        target_path: Union[str, Path],
+    ) -> Path:
+        """Validate `backup_path` and atomically restore it onto `target_path`."""
+        src = Path(backup_path)
+        if not src.is_file() or src.stat().st_size == 0:
+            raise FileNotFoundError(f"Backup SQLite file missing or empty: {src}")
+        target = Path(target_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.restore.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            src_uri = f"{src.expanduser().resolve().as_uri()}?mode=ro"
+            src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0, isolation_level=None)
+            try:
+                check_row = src_conn.execute("PRAGMA quick_check(1);").fetchone()
+                if check_row is None or str(check_row[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError(f"Corrupt SQLite backup {src}: {check_row}")
+                dst_conn = sqlite3.connect(str(tmp_path), timeout=10.0, isolation_level=None)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            finally:
+                src_conn.close()
+
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{target}{suffix}")
+                try:
+                    sidecar.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            os.replace(tmp_path, target)
+            return target
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def __enter__(self) -> "SpaceRaceStore":
         return self
@@ -301,7 +488,7 @@ class SpaceRaceStore:
         with self._lock:
             self._ensure_open()
             old_epoch, old_seq = self.last_cursor()
-            with self._conn:
+            with self._tx():
                 self._conn.execute(
                     """INSERT INTO epoch_transitions (old_epoch, old_seq, new_epoch, reason)
                        VALUES (?, ?, ?, ?)""",
@@ -312,6 +499,7 @@ class SpaceRaceStore:
                        VALUES (1, ?, 0, 0, CURRENT_TIMESTAMP)""",
                     (int(new_epoch),),
                 )
+            self._invalidate_summary_cache()
 
     def record_packet(
         self,
@@ -337,7 +525,7 @@ class SpaceRaceStore:
 
         with self._lock:
             self._ensure_open()
-            with self._conn:
+            with self._tx():
                 cur = self._conn.execute(
                     """INSERT OR IGNORE INTO stream_packets
                        (stream_epoch, seq, tick, kind, payload_json)
@@ -353,12 +541,14 @@ class SpaceRaceStore:
                 cur_row = self._conn.execute(
                     "SELECT stream_epoch, last_seq, last_tick FROM stream_cursor WHERE id = 1"
                 ).fetchone()
+                cursor_changed = False
                 if cur_row is None:
                     self._conn.execute(
                         """INSERT INTO stream_cursor (id, stream_epoch, last_seq, last_tick, updated_at)
                            VALUES (1, ?, ?, ?, CURRENT_TIMESTAMP)""",
                         (epoch, seq, tick),
                     )
+                    cursor_changed = True
                 else:
                     cur_epoch = int(cur_row["stream_epoch"])
                     cur_seq = int(cur_row["last_seq"])
@@ -370,6 +560,9 @@ class SpaceRaceStore:
                                WHERE id = 1""",
                             (epoch, seq, max(tick, cur_tick if epoch == cur_epoch else 0)),
                         )
+                        cursor_changed = True
+            if inserted or cursor_changed:
+                self._invalidate_summary_cache()
             return inserted
 
     def _dispatch_specialized(
@@ -441,30 +634,48 @@ class SpaceRaceStore:
             )
         elif kind == "recon_geoscan":
             default_body = data.get("body_id", "")
-            for cell in data.get("cells") or []:
+            raw_cells = data.get("cells") or []
+            if not isinstance(raw_cells, (list, tuple)):
+                logger.warning(
+                    "Skipping malformed recon_geoscan cells payload at epoch=%d seq=%d: expected list, got %s",
+                    epoch,
+                    seq,
+                    type(raw_cells).__name__,
+                )
+                raw_cells = []
+            for idx, cell in enumerate(raw_cells):
                 if not isinstance(cell, Mapping):
                     continue
-                self._conn.execute(
-                    """INSERT OR REPLACE INTO geoscan_cells
-                       (body_id, lat_deg, lon_deg, scanned_tick, noise_sigma, grades_json,
-                        terrain_slope_deg, boulder_hazard, horizon_sun_mask, co2_atm_available,
-                        stream_epoch, seq)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        str(cell.get("body_id", default_body)),
-                        float(cell["lat_deg"]),
-                        float(cell["lon_deg"]),
-                        int(cell.get("scanned_tick", tick)),
-                        _to_float_opt(cell.get("noise_sigma")),
-                        json.dumps(cell.get("grades", {}), separators=(",", ":"), sort_keys=True),
-                        _to_float_opt(cell.get("terrain_slope_deg")),
-                        _to_float_opt(cell.get("boulder_hazard")),
-                        _to_float_opt(cell.get("horizon_sun_mask")),
-                        _to_int_bool(cell.get("co2_atm_available")),
+                try:
+                    self._conn.execute(
+                        """INSERT OR REPLACE INTO geoscan_cells
+                           (body_id, lat_deg, lon_deg, scanned_tick, noise_sigma, grades_json,
+                            terrain_slope_deg, boulder_hazard, horizon_sun_mask, co2_atm_available,
+                            stream_epoch, seq)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            str(cell.get("body_id", default_body)),
+                            float(cell["lat_deg"]),
+                            float(cell["lon_deg"]),
+                            int(cell.get("scanned_tick", tick)),
+                            _to_float_opt(cell.get("noise_sigma")),
+                            json.dumps(cell.get("grades", {}), separators=(",", ":"), sort_keys=True),
+                            _to_float_opt(cell.get("terrain_slope_deg")),
+                            _to_float_opt(cell.get("boulder_hazard")),
+                            _to_float_opt(cell.get("horizon_sun_mask")),
+                            _to_int_bool(cell.get("co2_atm_available")),
+                            epoch,
+                            seq,
+                        ),
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    logger.warning(
+                        "Skipping malformed recon_geoscan cell[%d] at epoch=%d seq=%d: %s",
+                        idx,
                         epoch,
                         seq,
-                    ),
-                )
+                        exc,
+                    )
         elif kind == "assay_discovery":
             self._conn.execute(
                 """INSERT OR IGNORE INTO assay_discoveries
@@ -567,7 +778,7 @@ class SpaceRaceStore:
         payload_json = json.dumps(dict(state), separators=(",", ":"), sort_keys=True)
         with self._lock:
             self._ensure_open()
-            with self._conn:
+            with self._tx():
                 cur = self._conn.execute(
                     """INSERT INTO company_state_snapshots
                        (tick, source, company_id, cash_usd, credit_debt, payload_json)
@@ -581,7 +792,9 @@ class SpaceRaceStore:
                         payload_json,
                     ),
                 )
-                return int(cur.lastrowid)
+                rowid = int(cur.lastrowid)
+            self._invalidate_summary_cache()
+            return rowid
 
     def record_market_snapshot(
         self,
@@ -597,14 +810,16 @@ class SpaceRaceStore:
         payload_json = json.dumps(dict(payload), separators=(",", ":"), sort_keys=True)
         with self._lock:
             self._ensure_open()
-            with self._conn:
+            with self._tx():
                 cur = self._conn.execute(
                     """INSERT INTO market_snapshots
                        (tick, kind, node_id, commodity, payload_json)
                        VALUES (?, ?, ?, ?, ?)""",
                     (eff_tick, str(kind), node_id, commodity, payload_json),
                 )
-                return int(cur.lastrowid)
+                rowid = int(cur.lastrowid)
+            self._invalidate_summary_cache()
+            return rowid
 
     # -----------------------------------------------------------------------
     # Query Methods
@@ -733,10 +948,18 @@ class SpaceRaceStore:
         assembly_id: Optional[str] = None,
         phase: Optional[str] = None,
         outcome: Optional[str] = None,
+        stream_epoch: Optional[int] = None,
+        active_epoch_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Query persisted RK4 flight_playback traces."""
+        """Query persisted RK4 flight_playback traces (ordered by active epoch/tick)."""
         clauses: List[str] = []
         params: List[Any] = []
+        eff_epoch: Optional[int] = int(stream_epoch) if stream_epoch is not None else None
+        if eff_epoch is None and active_epoch_only:
+            eff_epoch, _ = self.last_cursor()
+        if eff_epoch is not None:
+            clauses.append("stream_epoch = ?")
+            params.append(eff_epoch)
         if assembly_id is not None:
             clauses.append("assembly_id = ?")
             params.append(assembly_id)
@@ -756,7 +979,7 @@ class SpaceRaceStore:
                    delta_v_expended_ms, payload_json, received_at
             FROM flight_playbacks
             {where_sql}
-            ORDER BY tick DESC, stream_epoch DESC, seq DESC
+            ORDER BY stream_epoch DESC, tick DESC, seq DESC
             LIMIT ?
         """
         params.append(max(1, int(limit)))
@@ -1096,6 +1319,127 @@ class SpaceRaceStore:
             "_recorded_at": row["recorded_at"],
         }
 
+    def get_merged_company_state(self) -> Optional[Dict[str, Any]]:
+        """Return latest base snapshot (`state`/`telemetry_full`/`telemetry_compact`/`whoami`)
+        merged with volatile fields from the latest `telemetry_pulse` snapshot.
+        """
+        with self._lock:
+            self._ensure_open()
+            base_row = self._conn.execute(
+                """SELECT tick, source, payload_json, recorded_at
+                   FROM company_state_snapshots
+                   WHERE source IN ('state', 'telemetry_full', 'telemetry_compact', 'whoami')
+                   ORDER BY tick DESC,
+                            CASE source
+                                WHEN 'state' THEN 4
+                                WHEN 'telemetry_full' THEN 3
+                                WHEN 'telemetry_compact' THEN 2
+                                WHEN 'whoami' THEN 1
+                                ELSE 0
+                            END DESC,
+                            id DESC
+                   LIMIT 1"""
+            ).fetchone()
+            pulse_row = self._conn.execute(
+                """SELECT tick, source, payload_json, recorded_at
+                   FROM company_state_snapshots
+                   WHERE source = 'telemetry_pulse'
+                   ORDER BY tick DESC, id DESC
+                   LIMIT 1"""
+            ).fetchone()
+
+        if base_row is None and pulse_row is None:
+            return None
+
+        def _row_to_dict(r: sqlite3.Row) -> Tuple[int, str, Any, Dict[str, Any]]:
+            raw = json.loads(r["payload_json"])
+            row_tick = int(r["tick"])
+            if isinstance(raw, Mapping):
+                d = copy.deepcopy(dict(raw))
+                d.setdefault("tick", row_tick)
+            else:
+                d = {"tick": row_tick, "data": copy.deepcopy(raw)}
+            return row_tick, str(r["source"]), r["recorded_at"], d
+
+        if base_row is None:
+            assert pulse_row is not None
+            _, pulse_src, pulse_rec, pulse_dict = _row_to_dict(pulse_row)
+            pulse_dict["_snapshot_source"] = pulse_src
+            pulse_dict["_recorded_at"] = pulse_rec
+            return pulse_dict
+
+        base_tick, base_src, base_rec, merged = _row_to_dict(base_row)
+        if pulse_row is None:
+            merged["_snapshot_source"] = base_src
+            merged["_recorded_at"] = base_rec
+            return merged
+
+        pulse_tick, pulse_src, pulse_rec, pulse_dict = _row_to_dict(pulse_row)
+        if pulse_tick < base_tick:
+            merged["_snapshot_source"] = base_src
+            merged["_recorded_at"] = base_rec
+            return merged
+
+        # Overlay volatile telemetry_pulse fields without erasing static base fields
+        merged["tick"] = pulse_dict.get("tick", pulse_tick)
+
+        if pulse_dict.get("cash_usd") is not None:
+            cash_val = pulse_dict["cash_usd"]
+            merged["cash_usd"] = cash_val
+            merged["cash"] = pulse_dict.get("cash", cash_val)
+        elif pulse_dict.get("cash") is not None:
+            cash_val = pulse_dict["cash"]
+            merged["cash"] = cash_val
+            merged["cash_usd"] = cash_val
+
+        for key in (
+            "credit_debt",
+            "home_weather",
+            "in_transit_count",
+            "command_queue_len",
+            "beamed_power_revenue_usd",
+            "orbital_compute_revenue_usd",
+        ):
+            if key in pulse_dict and pulse_dict[key] is not None:
+                merged[key] = copy.deepcopy(pulse_dict[key])
+
+        if not merged.get("home_spaceport_id") and pulse_dict.get("home_spaceport_id"):
+            merged["home_spaceport_id"] = pulse_dict["home_spaceport_id"]
+
+        pulse_assemblies = pulse_dict.get("assemblies")
+        if isinstance(pulse_assemblies, list):
+            base_assemblies = merged.get("assemblies")
+            if isinstance(base_assemblies, list):
+                merged_assemblies: List[Dict[str, Any]] = []
+                by_id: Dict[str, int] = {}
+                for item in base_assemblies:
+                    if not isinstance(item, Mapping):
+                        continue
+                    item_copy = copy.deepcopy(dict(item))
+                    aid = item_copy.get("assembly_id") or item_copy.get("id")
+                    if aid:
+                        by_id[str(aid)] = len(merged_assemblies)
+                    merged_assemblies.append(item_copy)
+                for p_item in pulse_assemblies:
+                    if not isinstance(p_item, Mapping):
+                        continue
+                    p_copy = copy.deepcopy(dict(p_item))
+                    aid = p_copy.get("assembly_id") or p_copy.get("id")
+                    if aid and str(aid) in by_id:
+                        merged_assemblies[by_id[str(aid)]].update(p_copy)
+                    else:
+                        if aid:
+                            by_id[str(aid)] = len(merged_assemblies)
+                        merged_assemblies.append(p_copy)
+                merged["assemblies"] = merged_assemblies
+            else:
+                merged["assemblies"] = copy.deepcopy(pulse_assemblies)
+
+        merged["_snapshot_source"] = f"{base_src}+{pulse_src}"
+        merged["_base_snapshot_source"] = base_src
+        merged["_recorded_at"] = pulse_rec
+        return merged
+
     def get_latest_market_snapshot(
         self,
         kind: str,
@@ -1134,9 +1478,17 @@ class SpaceRaceStore:
         }
 
     def summary_stats(self) -> Dict[str, Any]:
-        """Return compact JSON-serializable ingestion metrics (ideal for daemon /status)."""
+        """Return compact JSON-serializable ingestion metrics (cached up to 1.5 s, invalidated on writes)."""
         with self._lock:
             self._ensure_open()
+            now = time.monotonic()
+            if self._summary_cache is not None and self._summary_cache_ttl_s > 0.0:
+                cached_at, cached_val = self._summary_cache
+                if (now - cached_at) < self._summary_cache_ttl_s:
+                    out = dict(cached_val)
+                    out["packets_by_kind"] = dict(cached_val["packets_by_kind"])
+                    return out
+
             cur_row = self._conn.execute(
                 "SELECT stream_epoch, last_seq, last_tick, updated_at FROM stream_cursor WHERE id = 1"
             ).fetchone()
@@ -1155,7 +1507,7 @@ class SpaceRaceStore:
                 row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()
                 return int(row["c"]) if row else 0
 
-            return {
+            stats: Dict[str, Any] = {
                 "db_path": self.db_path,
                 "journal_mode": self.journal_mode,
                 "stream_epoch": epoch,
@@ -1175,6 +1527,11 @@ class SpaceRaceStore:
                 "market_snapshots_count": _count("market_snapshots"),
                 "epoch_transitions_count": _count("epoch_transitions"),
             }
+            if self._summary_cache_ttl_s > 0.0:
+                cached_copy = dict(stats)
+                cached_copy["packets_by_kind"] = dict(packets_by_kind)
+                self._summary_cache = (now, cached_copy)
+            return stats
 
 
 class StreamIngestor:
@@ -1204,7 +1561,8 @@ class StreamIngestor:
         stop_event: Optional[asyncio.Event] = None,
         max_reconnects: Optional[int] = None,
         resync_on_reset: bool = True,
-        resync_on_gap: bool = False,
+        resync_on_gap: bool = True,
+        dsn_bucket: Optional[DsnTokenBucket] = None,
         on_packet: Optional[Callable[[StreamPacket], Any]] = None,
         on_hello: Optional[Callable[[HelloFrame], Any]] = None,
         on_gap: Optional[Callable[[HelloFrame, int], Any]] = None,
@@ -1218,15 +1576,27 @@ class StreamIngestor:
             max_reconnects=max_reconnects,
             resync_on_reset=resync_on_reset,
             resync_on_gap=resync_on_gap,
+            dsn_bucket=dsn_bucket,
             on_hello=on_hello,
             on_gap=on_gap,
             on_lagged=on_lagged,
         ):
             count += 1
             if on_packet is not None:
-                res = on_packet(pkt)
-                if asyncio.iscoroutine(res):
-                    await res
+                try:
+                    res = on_packet(pkt)
+                    if inspect.isawaitable(res):
+                        await res
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "StreamIngestor on_packet callback failed at epoch=%d seq=%d kind=%s: %s",
+                        pkt.stream_epoch,
+                        pkt.seq,
+                        pkt.kind,
+                        exc,
+                    )
         return count
 
 

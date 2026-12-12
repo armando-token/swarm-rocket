@@ -30,7 +30,10 @@ from swarm_rocket.spacerace.astro import (
     SIM_HOURS_PER_TICK,
     SIM_SECONDS_PER_TICK,
     KeplerianElements,
+    LandAnywhereTarget,
+    SpaceRaceCatalog,
     Spaceport,
+    compute_hierarchical_porkchop,
     compute_launch_azimuth,
     compute_link_budget,
     compute_porkchop,
@@ -41,11 +44,15 @@ from swarm_rocket.spacerace.astro import (
     is_lunar_farside_occluded,
     next_high_gain_pass_tick,
     oberth_burn_dv_kms,
+    parse_catalog,
     parse_spaceports_from_catalog,
+    plan_hierarchical_transfer,
     propagate_kepler_j2000,
     propagate_kepler_j2000_batch,
     propagate_node_hierarchy_j2000,
     rank_spaceports_for_inclination,
+    resolve_land_anywhere_target,
+    resolve_transfer_hierarchy,
     sep_jet_power_thrust_kn,
     solve_lambert_3d,
     tsiolkovsky_dv_ms,
@@ -77,11 +84,19 @@ from swarm_rocket.spacerace.economics import (
     compute_stage_dry_mass_t,
     compute_venture_credit_cost,
     design_stage_blueprint,
+    evaluate_catalog_recipes,
+    evaluate_compute_cluster,
     evaluate_market_opportunities,
+    evaluate_mass_driver_launch,
+    evaluate_recipe_profitability,
+    evaluate_solar_power_transmitter,
+    evaluate_utility_tariff,
+    extract_catalog_economics,
     macro_export_price,
     nozzle_isp_and_efficiency,
     quote_spot_trade,
     radiator_rejection_kw,
+    recommend_utility_tariff,
 )
 
 
@@ -877,3 +892,247 @@ def test_lunar_lander_blueprint_and_deep_space_multi_tick_light_lag():
     lb_far = compute_link_budget(r_au=35.0, dish_mbps=150.0)
     assert lb_far.round_trip_lag_ticks == 2
     assert lb_far.pass_bandwidth_kbps == pytest.approx(80.0, rel=1e-12)
+
+
+def _sample_full_catalog() -> dict:
+    return {
+        "earth_spaceports": [
+            {
+                "id": "earth_cape_canaveral",
+                "name": "Cape Canaveral",
+                "lat_deg": 28.57,
+                "lon_deg": -80.65,
+                "elevation_m": 3.0,
+                "min_azimuth_deg": 35.0,
+                "max_azimuth_deg": 120.0,
+            }
+        ],
+        "nodes": [
+            {
+                "id": "shackleton_rim",
+                "name": "Shackleton Rim",
+                "parent_body": "Moon",
+                "body_id": "moon",
+                "lat_deg": -89.4,
+                "lon_deg": 122.0,
+                "market_hub": True,
+                "deposits": {"water_ice": 0.06},
+            },
+            {
+                "id": "jupiter_io",
+                "parent_body": "Jupiter",
+                "body_id": "jupiter_io",
+                "orbital_elements": {
+                    "semi_major_axis_km": 421_700.0,
+                    "eccentricity": 0.0041,
+                    "inclination_deg": 0.05,
+                    "lon_asc_node_deg": 43.9,
+                    "arg_periapsis_deg": 84.1,
+                    "mean_anomaly_epoch_deg": 10.0,
+                },
+            },
+            {
+                "id": "jupiter_europa",
+                "parent_body": "Jupiter",
+                "body_id": "jupiter_europa",
+                "orbital_elements": {
+                    "semi_major_axis_km": 671_034.0,
+                    "eccentricity": 0.009,
+                    "inclination_deg": 0.47,
+                    "lon_asc_node_deg": 219.1,
+                    "arg_periapsis_deg": 88.9,
+                    "mean_anomaly_epoch_deg": 120.0,
+                },
+            },
+        ],
+        "modules": [
+            {"id": "compute_cluster", "mass_t": 3.2, "cost_usd": 450_000.0, "power_kw": 55.0, "pflops": 14.0},
+            {"id": "mass_driver", "mass_t": 18.0, "cost_usd": 1_200_000.0, "power_kw": 200.0},
+            {"id": "solar_power_transmitter", "mass_t": 4.0, "cost_usd": 380_000.0, "power_gen_kw": 120.0},
+        ],
+        "recipes": [
+            {
+                "id": "ice_electrolysis",
+                "module": "electrolyzer",
+                "inputs": {"water_ice": 10.0},
+                "outputs": {"lox": 8.88, "lh2": 1.12},
+                "power_kw": 45.0,
+                "duration_ticks": 1.0,
+            },
+            {
+                "id": "zblan_pull",
+                "module": "zero_g_foundry",
+                "inputs": {"silicates": 2.0},
+                "outputs": {"zblan_fiber": 1.0},
+                "power_kw": 30.0,
+                "duration_ticks": 2.0,
+            },
+        ],
+        "spot_prices_by_hub": {
+            "earth": {"water_ice": 600.0, "lox": 240.0, "lh2": 1800.0, "silicates": 300.0},
+            "llo_depot": {"water_ice": 900.0, "lox": 1400.0, "lh2": 4800.0},
+        },
+        "macro_economy": {
+            "zero_g_manufacturing": {"q_world": 5.0, "q_cap": 62.0},
+            "orbital_compute": {"q_world": 100.0, "q_cap": 2000.0},
+            "beamed_energy": {"q_world": 20.0, "q_cap": 500.0},
+        },
+    }
+
+
+def test_parse_catalog_hierarchical_lambert_and_land_anywhere():
+    raw_cat = _sample_full_catalog()
+    cat = parse_catalog(raw_cat)
+    assert isinstance(cat, SpaceRaceCatalog)
+    assert "earth_cape_canaveral" in cat.earth_spaceports
+    assert cat.get_node("shackleton_rim").market_hub is True
+    assert cat.get_module("compute_cluster").power_kw == 55.0
+    assert cat.get_recipe("zblan_pull").outputs["zblan_fiber"] == pytest.approx(1.0)
+    assert cat.get_spot_prices("llo_depot")["lox"] == 1400.0
+    assert cat.macro_economy["orbital_compute"]["q_cap"] == 2000.0
+
+    # Hierarchical multi-body J2000 Lambert transfers: MU_EARTH, MU_SUN, MU_JUPITER
+    h_em = resolve_transfer_hierarchy("leo_return", "moon", cat)
+    assert h_em.central_body == "earth"
+    assert h_em.mu_central_km3_s2 == MU_EARTH
+
+    h_sun = resolve_transfer_hierarchy("earth", "mars", cat)
+    assert h_sun.central_body == "sun"
+    assert h_sun.mu_central_km3_s2 == MU_SUN
+
+    h_jup = resolve_transfer_hierarchy("jupiter_io", "jupiter_europa", cat)
+    assert h_jup.central_body == "jupiter"
+    assert h_jup.mu_central_km3_s2 == MU_JUPITER
+
+    pork_jup = compute_hierarchical_porkchop(
+        "jupiter_io",
+        "jupiter_europa",
+        depart_ticks=np.linspace(0.0, 20.0, 6),
+        tof_hours_grid=np.linspace(20.0, 60.0, 8),
+        nodes_by_id=cat,
+        top_k=3,
+    )
+    assert pork_jup.best_window.dv_total_kms > 0.0
+    assert 20.0 <= pork_jup.best_window.tof_hours <= 60.0
+
+    plan_mars = plan_hierarchical_transfer(
+        "earth",
+        "mars",
+        depart_tick=0.0,
+        window_ticks=2_200.0,
+        n_depart_samples=22,
+        n_tof_samples=8,
+        nodes_by_id=cat,
+        transfer_mode="hohmann",
+    )
+    assert plan_mars.transfer_mode == "hohmann"
+    assert 4.0 <= plan_mars.dv_total_kms <= 7.0
+
+    # LandAnywhereTarget resolution (named node vs arbitrary surface coordinates + farside occlusion)
+    la_near = resolve_land_anywhere_target(
+        target_body="moon", target_lat_deg=-89.4, target_lon_deg=0.0, catalog=cat
+    )
+    assert isinstance(la_near, LandAnywhereTarget)
+    assert la_near.is_land_anywhere is True and la_near.is_surface is True
+    assert la_near.lunar_farside_occluded is False
+
+    la_far = resolve_land_anywhere_target(
+        target_body="luna", target_lat_deg=0.0, target_lon_deg=175.0, catalog=cat
+    )
+    assert la_far.body_id == "moon" and la_far.lunar_farside_occluded is True
+
+    la_node = resolve_land_anywhere_target(destination_node="shackleton_rim", catalog=cat)
+    assert la_node.body_id == "moon" and la_node.is_land_anywhere is False
+
+    with pytest.raises(ValueError):
+        resolve_land_anywhere_target(target_body="moon", target_lat_deg=95.0, target_lon_deg=0.0)
+
+
+def test_industrial_modules_utility_tariff_and_catalog_recipes():
+    raw_cat = _sample_full_catalog()
+
+    # 1. Mass driver (allowed on Moon <=25 t/module, blocked on Earth dense atmosphere & over-mass)
+    md_ok = evaluate_mass_driver_launch(
+        {"regolith": 20.0},
+        body_id="moon",
+        module_count=1,
+        assembly_id="asm-md-1",
+        destination_node="llo_depot",
+    )
+    assert md_ok.feasible is True
+    assert md_ok.electrical_energy_kwh > md_ok.kinetic_energy_kwh
+    assert md_ok.recommended_action is not None
+    assert md_ok.recommended_action["kind"] == "fire_mass_driver"
+
+    md_earth = evaluate_mass_driver_launch({"regolith": 10.0}, body_id="earth")
+    assert md_earth.feasible is False and "atmosphere" in md_earth.reason
+
+    md_over = evaluate_mass_driver_launch({"regolith": 30.0}, body_id="moon", module_count=1)
+    assert md_over.feasible is False and "exceeds" in md_over.reason
+
+    # 2. Compute cluster (power/thermal throttling + catalog overrides)
+    cc_ok = evaluate_compute_cluster(
+        module_count=1,
+        available_power_kw=100.0,
+        radiator_cap_kw=200.0,
+        catalog=raw_cat,
+    )
+    assert cc_ok.power_throttled is False and cc_ok.thermal_throttled is False
+    assert cc_ok.pflops_per_tick == pytest.approx(14.0)
+    assert cc_ok.gross_revenue_per_tick_usd > 0.0
+
+    cc_throttled = evaluate_compute_cluster(
+        module_count=2,
+        available_power_kw=50.0,
+        radiator_cap_kw=200.0,
+        catalog=raw_cat,
+    )
+    assert cc_throttled.power_throttled is True
+    assert cc_throttled.effective_duty_cycle < 1.0
+
+    # 3. Solar power transmitter (beamed_energy macro vs p2p_grid)
+    tx_macro = evaluate_solar_power_transmitter(
+        module_count=2,
+        target_mode="beamed_energy",
+        assembly_id="asm-tx-1",
+        target_node="shackleton_rim",
+        catalog=raw_cat,
+    )
+    assert tx_macro.delivered_kw > 0.0
+    assert tx_macro.gross_revenue_per_tick_usd > 0.0
+    assert tx_macro.recommended_action["kind"] == "set_policy"
+
+    tx_p2p = evaluate_solar_power_transmitter(
+        module_count=1,
+        target_mode="p2p_grid",
+        power_price_per_kwh=0.35,
+    )
+    assert tx_p2p.unit_price_usd == pytest.approx(0.35)
+
+    # 4. UtilityTariff scoring & action builder
+    tariff, act = recommend_utility_tariff(
+        "asm-depot-1",
+        depot_cost_per_t={"lox": 800.0},
+        depot_margin_mult=1.5,
+        power_price_per_kwh=0.50,
+    )
+    assert act["kind"] == "set_utility_tariff"
+    t_eval = evaluate_utility_tariff(
+        tariff,
+        depot_sales_t_per_tick={"lox": 10.0},
+        depot_cost_per_t={"lox": 800.0},
+        power_sales_kwh_per_tick=100.0,
+        power_cost_per_kwh=0.10,
+    )
+    assert t_eval.depot_revenue_usd == pytest.approx(12_000.0)
+    assert t_eval.net_profit_per_tick_usd > 0.0
+    t_priv = evaluate_utility_tariff({"public_access": False, "power_price_per_kwh": 1.0}, power_sales_kwh_per_tick=100.0)
+    assert t_priv.total_revenue_per_tick_usd == 0.0
+
+    # 5. Catalog recipe profitability & ranking
+    cat_econ = extract_catalog_economics(raw_cat, hub_id="llo_depot")
+    assert len(cat_econ.ranked_recipes) == 2
+    assert cat_econ.ranked_recipes[0].recipe_id == "zblan_pull"
+    assert cat_econ.ranked_recipes[0].net_profit_per_tick_usd > cat_econ.ranked_recipes[1].net_profit_per_tick_usd
+    r_single = evaluate_recipe_profitability(raw_cat["recipes"][0], spot_prices=raw_cat["spot_prices_by_hub"]["llo_depot"])
+    assert r_single.net_profit_usd > 0.0

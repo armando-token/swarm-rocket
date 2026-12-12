@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -156,9 +156,27 @@ MU_BY_BODY: Dict[str, float] = {
     "sun": MU_SUN,
     "earth": MU_EARTH,
     "moon": MU_MOON,
+    "luna": MU_MOON,
     "mars": MU_MARS,
     "jupiter": MU_JUPITER,
+    "ceres": 62.6284,
+    "psyche": 1.528,
+    "io": 5_959.9,
+    "europa": 3_202.7,
+    "ganymede": 9_887.8,
+    "callisto": 7_179.3,
+    "phobos": 7.11e-4,
     **{k: v.mu_km3_s2 for k, v in PLANETARY_BODIES.items()},
+}
+
+BODY_ALIASES: Dict[str, str] = {
+    "ceres": "belt_ceres",
+    "psyche": "belt_psyche",
+    "luna": "moon",
+    "io": "jupiter_io",
+    "europa": "jupiter_europa",
+    "ganymede": "jupiter_ganymede",
+    "callisto": "jupiter_callisto",
 }
 
 
@@ -228,6 +246,391 @@ def parse_spaceports_from_catalog(
             raise ValueError("Spaceport record missing non-empty 'id'")
         result[sp.id] = sp
     return result
+
+
+@dataclass(frozen=True)
+class CatalogNode:
+    """Normalized catalog node entry from GET /v1/catalog .nodes[]."""
+
+    node_id: str
+    name: str = ""
+    kind: str = ""
+    parent_body: str = "Sun"
+    body_id: str = ""
+    orbital_elements: Optional["KeplerianElements"] = None
+    altitude_km: Optional[float] = None
+    lat_deg: Optional[float] = None
+    lon_deg: Optional[float] = None
+    elevation_m: float = 0.0
+    market_hub: bool = False
+    has_surface: bool = False
+    deposits: Mapping[str, Any] = field(default_factory=dict)
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "CatalogNode":
+        nid = str(data.get("id") or data.get("node_id") or "")
+        if not nid:
+            raise ValueError("Catalog node record missing non-empty 'id'/'node_id'")
+        parent = str(
+            data.get("parent_body")
+            or (
+                data.get("orbital_elements", {}).get("parent_body")
+                if isinstance(data.get("orbital_elements"), Mapping)
+                else ""
+            )
+            or data.get("body_id")
+            or data.get("body")
+            or "Sun"
+        )
+        body_id = str(data.get("body_id") or data.get("body") or "")
+        raw_el = data.get("orbital_elements")
+        el: Optional[KeplerianElements] = None
+        if isinstance(raw_el, Mapping) and "semi_major_axis_km" in raw_el:
+            el = KeplerianElements.from_dict({"parent_body": parent, "orbital_elements": raw_el})
+        elif "semi_major_axis_km" in data:
+            el = KeplerianElements(
+                semi_major_axis_km=float(data["semi_major_axis_km"]),
+                eccentricity=float(data.get("eccentricity", 0.0)),
+                inclination_deg=float(data.get("inclination_deg", 0.0)),
+                lon_asc_node_deg=float(data.get("lon_asc_node_deg", 0.0)),
+                arg_periapsis_deg=float(data.get("arg_periapsis_deg", 0.0)),
+                mean_anomaly_epoch_deg=float(data.get("mean_anomaly_epoch_deg", 0.0)),
+                orbital_period_hours=(
+                    float(data["orbital_period_hours"])
+                    if data.get("orbital_period_hours") is not None
+                    else None
+                ),
+                parent_body=parent,
+            )
+
+        alt_km = float(data["altitude_km"]) if data.get("altitude_km") is not None else None
+        lat_deg = float(data["lat_deg"]) if data.get("lat_deg") is not None else None
+        lon_deg = float(data["lon_deg"]) if data.get("lon_deg") is not None else None
+        deposits = data.get("deposits") if isinstance(data.get("deposits"), Mapping) else {}
+        return cls(
+            node_id=nid,
+            name=str(data.get("name", nid)),
+            kind=str(data.get("kind") or data.get("node_type") or data.get("archetype") or ""),
+            parent_body=parent,
+            body_id=body_id,
+            orbital_elements=el,
+            altitude_km=alt_km,
+            lat_deg=lat_deg,
+            lon_deg=lon_deg,
+            elevation_m=float(data.get("elevation_m", 0.0)),
+            market_hub=bool(data.get("market_hub", False)),
+            has_surface=bool(data.get("has_surface", lat_deg is not None or bool(deposits))),
+            deposits=dict(deposits),
+            raw=dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class CatalogModule:
+    """Normalized catalog module entry from GET /v1/catalog .modules[]."""
+
+    module_id: str
+    name: str = ""
+    category: str = ""
+    mass_t: float = 0.0
+    cost_usd: float = 0.0
+    power_kw: float = 0.0
+    power_gen_kw: float = 0.0
+    radiator_kw: float = 0.0
+    cargo_capacity_t: float = 0.0
+    vacuum_only: bool = False
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_entry(cls, entry: Union[str, Mapping[str, Any]]) -> "CatalogModule":
+        if isinstance(entry, str):
+            mid = entry.strip()
+            if not mid:
+                raise ValueError("Catalog module string must be non-empty")
+            return cls(
+                module_id=mid,
+                name=mid,
+                vacuum_only=mid in ("frame_shipyard", "nuclear_core", "ntp_thruster", "ion_thruster"),
+                raw={"id": mid},
+            )
+        if not isinstance(entry, Mapping):
+            raise TypeError(f"Expected str or Mapping for module, got {type(entry)!r}")
+        mid = str(entry.get("id") or entry.get("module_id") or entry.get("kind") or "")
+        if not mid:
+            raise ValueError("Catalog module record missing non-empty 'id'/'module_id'")
+        return cls(
+            module_id=mid,
+            name=str(entry.get("name", mid)),
+            category=str(entry.get("category") or entry.get("kind") or ""),
+            mass_t=float(entry.get("mass_t", entry.get("dry_mass_t", 0.0)) or 0.0),
+            cost_usd=float(entry.get("cost_usd", entry.get("build_cost_usd", entry.get("cost", 0.0))) or 0.0),
+            power_kw=float(entry.get("power_kw", entry.get("power_draw_kw", 0.0)) or 0.0),
+            power_gen_kw=float(entry.get("power_gen_kw", entry.get("generation_kw", 0.0)) or 0.0),
+            radiator_kw=float(entry.get("radiator_kw", entry.get("heat_reject_kw", 0.0)) or 0.0),
+            cargo_capacity_t=float(entry.get("cargo_capacity_t", entry.get("capacity_t", 0.0)) or 0.0),
+            vacuum_only=bool(
+                entry.get(
+                    "vacuum_only",
+                    mid in ("frame_shipyard", "nuclear_core", "ntp_thruster", "ion_thruster"),
+                )
+            ),
+            raw=dict(entry),
+        )
+
+
+def _normalize_commodity_qty_map(raw: Any) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            if v is not None:
+                out[str(k)] = float(v)
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for item in raw:
+            if isinstance(item, Mapping):
+                comm = str(item.get("commodity") or item.get("id") or "")
+                qty = item.get("tonnes", item.get("quantity", item.get("amount", 0.0)))
+                if comm:
+                    out[comm] = out.get(comm, 0.0) + float(qty or 0.0)
+    return out
+
+
+@dataclass(frozen=True)
+class CatalogRecipe:
+    """Normalized industrial recipe entry from GET /v1/catalog .recipes[]."""
+
+    recipe_id: str
+    name: str = ""
+    module: str = ""
+    inputs: Mapping[str, float] = field(default_factory=dict)
+    outputs: Mapping[str, float] = field(default_factory=dict)
+    power_kw: float = 0.0
+    energy_kwh: float = 0.0
+    duration_ticks: float = 1.0
+    allowed_nodes: Tuple[str, ...] = ()
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "CatalogRecipe":
+        rid = str(data.get("id") or data.get("recipe_id") or data.get("name") or "")
+        if not rid:
+            raise ValueError("Catalog recipe record missing non-empty 'id'/'recipe_id'")
+        allowed_raw = data.get("allowed_nodes") or data.get("node_kinds") or ()
+        allowed = tuple(str(x) for x in allowed_raw) if isinstance(allowed_raw, Sequence) and not isinstance(allowed_raw, str) else ()
+        return cls(
+            recipe_id=rid,
+            name=str(data.get("name", rid)),
+            module=str(data.get("module") or data.get("required_module") or data.get("facility") or ""),
+            inputs=_normalize_commodity_qty_map(data.get("inputs")),
+            outputs=_normalize_commodity_qty_map(data.get("outputs")),
+            power_kw=float(data.get("power_kw", data.get("power_draw_kw", 0.0)) or 0.0),
+            energy_kwh=float(data.get("energy_kwh", 0.0) or 0.0),
+            duration_ticks=max(1e-6, float(data.get("duration_ticks", data.get("ticks", 1.0)) or 1.0)),
+            allowed_nodes=allowed,
+            raw=dict(data),
+        )
+
+
+@dataclass(frozen=True)
+class SpaceRaceCatalog:
+    """Complete parsed representation of GET /v1/catalog."""
+
+    earth_spaceports: Dict[str, Spaceport]
+    nodes: Dict[str, CatalogNode]
+    modules: Dict[str, CatalogModule]
+    recipes: Dict[str, CatalogRecipe]
+    spot_prices_by_hub: Dict[str, Dict[str, float]]
+    macro_economy: Dict[str, Any]
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    def get_node(self, node_id: str) -> Optional[CatalogNode]:
+        if node_id in self.nodes:
+            return self.nodes[node_id]
+        low = node_id.lower()
+        for k, v in self.nodes.items():
+            if k.lower() == low:
+                return v
+        return None
+
+    def get_module(self, module_id: str) -> Optional[CatalogModule]:
+        return self.modules.get(module_id) or self.modules.get(module_id.lower())
+
+    def get_recipe(self, recipe_id: str) -> Optional[CatalogRecipe]:
+        return self.recipes.get(recipe_id) or self.recipes.get(recipe_id.lower())
+
+    def get_spot_prices(self, hub_id: str = "earth") -> Dict[str, float]:
+        if hub_id in self.spot_prices_by_hub:
+            return dict(self.spot_prices_by_hub[hub_id])
+        low = hub_id.lower()
+        for k, v in self.spot_prices_by_hub.items():
+            if k.lower() == low:
+                return dict(v)
+        if "earth" in self.spot_prices_by_hub:
+            return dict(self.spot_prices_by_hub["earth"])
+        for v in self.spot_prices_by_hub.values():
+            return dict(v)
+        return {}
+
+    def to_nodes_map(self, *, include_defaults: bool = True) -> Dict[str, Mapping[str, Any]]:
+        """Build a hierarchical node map compatible with `propagate_node_hierarchy_j2000`."""
+        merged: Dict[str, Mapping[str, Any]] = {}
+        if include_defaults:
+            for k, el in DEFAULT_BODY_ELEMENTS.items():
+                merged[k] = {
+                    "node_id": k,
+                    "parent_body": el.parent_body,
+                    "orbital_elements": {
+                        "semi_major_axis_km": el.semi_major_axis_km,
+                        "eccentricity": el.eccentricity,
+                        "inclination_deg": el.inclination_deg,
+                        "lon_asc_node_deg": el.lon_asc_node_deg,
+                        "arg_periapsis_deg": el.arg_periapsis_deg,
+                        "mean_anomaly_epoch_deg": el.mean_anomaly_epoch_deg,
+                        "orbital_period_hours": el.orbital_period_hours,
+                        "parent_body": el.parent_body,
+                    },
+                }
+        for nid, node in self.nodes.items():
+            if node.orbital_elements is not None:
+                el = node.orbital_elements
+                merged[nid] = {
+                    "node_id": nid,
+                    "parent_body": node.parent_body,
+                    "body_id": node.body_id,
+                    "orbital_elements": {
+                        "semi_major_axis_km": el.semi_major_axis_km,
+                        "eccentricity": el.eccentricity,
+                        "inclination_deg": el.inclination_deg,
+                        "lon_asc_node_deg": el.lon_asc_node_deg,
+                        "arg_periapsis_deg": el.arg_periapsis_deg,
+                        "mean_anomaly_epoch_deg": el.mean_anomaly_epoch_deg,
+                        "orbital_period_hours": el.orbital_period_hours,
+                        "parent_body": node.parent_body,
+                    },
+                }
+            else:
+                merged[nid] = {
+                    "node_id": nid,
+                    "parent_body": node.parent_body,
+                    "body_id": node.body_id,
+                    "altitude_km": node.altitude_km,
+                    "lat_deg": node.lat_deg,
+                    "lon_deg": node.lon_deg,
+                }
+        return merged
+
+
+def parse_catalog(catalog: Mapping[str, Any]) -> SpaceRaceCatalog:
+    """Parse full GET /v1/catalog payload (.nodes[], .modules[], .recipes[], .spot_prices_by_hub, .macro_economy, .earth_spaceports)."""
+    if not isinstance(catalog, Mapping):
+        raise TypeError(f"Expected Mapping for catalog, got {type(catalog)!r}")
+
+    spaceports = parse_spaceports_from_catalog(catalog)
+
+    # Parse .bodies[] and .nodes[] (nodes override bodies on collision)
+    nodes: Dict[str, CatalogNode] = {}
+    for section_key in ("bodies", "nodes"):
+        raw_nodes = catalog.get(section_key)
+        if isinstance(raw_nodes, Mapping):
+            for k, v in raw_nodes.items():
+                if isinstance(v, CatalogNode):
+                    nodes[v.node_id] = v
+                elif isinstance(v, Mapping):
+                    rec = dict(v)
+                    rec.setdefault("id", str(k))
+                    node = CatalogNode.from_dict(rec)
+                    nodes[node.node_id] = node
+        elif isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)):
+            for entry in raw_nodes:
+                if isinstance(entry, CatalogNode):
+                    nodes[entry.node_id] = entry
+                elif isinstance(entry, Mapping):
+                    node = CatalogNode.from_dict(entry)
+                    nodes[node.node_id] = node
+
+    # Parse .modules[]
+    modules: Dict[str, CatalogModule] = {}
+    raw_mods = catalog.get("modules")
+    if isinstance(raw_mods, Mapping):
+        for k, v in raw_mods.items():
+            if isinstance(v, CatalogModule):
+                modules[v.module_id] = v
+            elif isinstance(v, Mapping):
+                rec = dict(v)
+                rec.setdefault("id", str(k))
+                mod = CatalogModule.from_entry(rec)
+                modules[mod.module_id] = mod
+    elif isinstance(raw_mods, Sequence) and not isinstance(raw_mods, (str, bytes)):
+        for entry in raw_mods:
+            mod = entry if isinstance(entry, CatalogModule) else CatalogModule.from_entry(entry)
+            modules[mod.module_id] = mod
+
+    # Parse .recipes[]
+    recipes: Dict[str, CatalogRecipe] = {}
+    raw_recipes = catalog.get("recipes")
+    if isinstance(raw_recipes, Mapping):
+        for k, v in raw_recipes.items():
+            if isinstance(v, CatalogRecipe):
+                recipes[v.recipe_id] = v
+            elif isinstance(v, Mapping):
+                rec = dict(v)
+                rec.setdefault("id", str(k))
+                recipe = CatalogRecipe.from_dict(rec)
+                recipes[recipe.recipe_id] = recipe
+    elif isinstance(raw_recipes, Sequence) and not isinstance(raw_recipes, (str, bytes)):
+        for entry in raw_recipes:
+            if isinstance(entry, CatalogRecipe):
+                recipes[entry.recipe_id] = entry
+            elif isinstance(entry, Mapping):
+                recipe = CatalogRecipe.from_dict(entry)
+                recipes[recipe.recipe_id] = recipe
+
+    # Parse .spot_prices_by_hub
+    spot_prices_by_hub: Dict[str, Dict[str, float]] = {}
+    raw_spots = catalog.get("spot_prices_by_hub")
+    if raw_spots is None and isinstance(catalog.get("spot_prices"), Mapping):
+        raw_spots = {"earth": catalog.get("spot_prices")}
+    if isinstance(raw_spots, Mapping):
+        for hub_key, hub_val in raw_spots.items():
+            if isinstance(hub_val, Mapping):
+                price_source = hub_val.get("prices") if isinstance(hub_val.get("prices"), Mapping) else hub_val
+                spot_prices_by_hub[str(hub_key)] = {
+                    str(comm): float(px)
+                    for comm, px in price_source.items()
+                    if isinstance(px, (int, float)) and not isinstance(px, bool)
+                }
+            elif isinstance(hub_val, (int, float)) and not isinstance(hub_val, bool):
+                spot_prices_by_hub.setdefault("earth", {})[str(hub_key)] = float(hub_val)
+
+    # Parse .macro_economy
+    macro_economy: Dict[str, Any] = {}
+    raw_macro = catalog.get("macro_economy")
+    if isinstance(raw_macro, Mapping):
+        sectors_src = raw_macro.get("sectors") if isinstance(raw_macro.get("sectors"), Mapping) else raw_macro
+        for k, v in sectors_src.items():
+            if isinstance(v, Mapping):
+                macro_economy[str(k)] = dict(v)
+            else:
+                macro_economy[str(k)] = v
+        for extra_k, extra_v in raw_macro.items():
+            if extra_k != "sectors" and extra_k not in macro_economy:
+                macro_economy[str(extra_k)] = extra_v
+    elif isinstance(raw_macro, Sequence) and not isinstance(raw_macro, (str, bytes)):
+        for item in raw_macro:
+            if isinstance(item, Mapping):
+                sec = str(item.get("sector") or item.get("id") or item.get("name") or "")
+                if sec:
+                    macro_economy[sec] = dict(item)
+
+    return SpaceRaceCatalog(
+        earth_spaceports=spaceports,
+        nodes=nodes,
+        modules=modules,
+        recipes=recipes,
+        spot_prices_by_hub=spot_prices_by_hub,
+        macro_economy=macro_economy,
+        raw=dict(catalog),
+    )
 
 
 @dataclass(frozen=True)
@@ -503,6 +906,35 @@ def _as_kepler_elements(elements: Union[KeplerianElements, Mapping[str, Any]]) -
     raise TypeError(f"Expected KeplerianElements or Mapping, got {type(elements)!r}")
 
 
+DEFAULT_BODY_ELEMENTS: Dict[str, KeplerianElements] = {
+    "mercury": KeplerianElements(0.387098 * AU_KM, 0.205630, 7.005, 48.331, 29.124, 174.796, parent_body="Sun"),
+    "venus": KeplerianElements(0.723332 * AU_KM, 0.006772, 3.3946, 76.680, 54.884, 50.115, parent_body="Sun"),
+    "earth": KeplerianElements(AU_KM, 0.0167086, 0.0, 0.0, 102.937, 100.464, parent_body="Sun"),
+    "moon": KeplerianElements(384_400.0, 0.0549, 5.145, 125.08, 318.15, 135.27, parent_body="Earth"),
+    "mars": KeplerianElements(1.523679 * AU_KM, 0.0934, 1.850, 49.558, 286.502, 19.373, parent_body="Sun"),
+    "phobos": KeplerianElements(9_376.0, 0.0151, 1.093, 207.7, 150.1, 0.0, parent_body="Mars"),
+    "belt_ceres": KeplerianElements(2.7675 * AU_KM, 0.0758, 10.593, 80.305, 73.597, 77.372, parent_body="Sun"),
+    "belt_psyche": KeplerianElements(2.923 * AU_KM, 0.134, 3.096, 150.03, 228.05, 140.0, parent_body="Sun"),
+    "jupiter": KeplerianElements(5.2044 * AU_KM, 0.0489, 1.303, 100.464, 273.867, 20.020, parent_body="Sun"),
+    "jupiter_io": KeplerianElements(421_700.0, 0.0041, 0.050, 43.977, 84.129, 342.021, parent_body="Jupiter"),
+    "jupiter_europa": KeplerianElements(671_034.0, 0.0094, 0.470, 219.106, 88.970, 171.016, parent_body="Jupiter"),
+    "jupiter_ganymede": KeplerianElements(1_070_412.0, 0.0013, 0.204, 63.552, 192.417, 317.540, parent_body="Jupiter"),
+    "jupiter_callisto": KeplerianElements(1_882_709.0, 0.0074, 0.192, 298.848, 52.643, 181.408, parent_body="Jupiter"),
+    **{
+        shell_id: KeplerianElements(
+            semi_major_axis_km=shell.semi_major_axis_km,
+            eccentricity=0.0,
+            inclination_deg=shell.inclination_deg,
+            lon_asc_node_deg=0.0,
+            arg_periapsis_deg=0.0,
+            mean_anomaly_epoch_deg=0.0,
+            parent_body="Earth",
+        )
+        for shell_id, shell in EARTH_ORBITAL_SHELLS.items()
+    },
+}
+
+
 def solve_kepler_eccentric_anomaly(
     mean_anomaly_rad: Union[float, np.ndarray],
     ecc: float,
@@ -716,20 +1148,67 @@ def _lagrange_collinear_ratio(mass_ratio: float, l_point: Literal["L1", "L2"]) -
     return g
 
 
-def propagate_node_hierarchy_j2000(
+def _resolve_node_entry(
     node_id: str,
-    nodes_by_id: Mapping[str, Mapping[str, Any]],
+    nodes_by_id: Union[Mapping[str, Any], SpaceRaceCatalog],
+) -> Tuple[str, Any]:
+    if isinstance(nodes_by_id, SpaceRaceCatalog):
+        found = nodes_by_id.get_node(node_id)
+        if found is not None:
+            return found.node_id, found
+        low = BODY_ALIASES.get(node_id.lower(), node_id.lower())
+        if low in DEFAULT_BODY_ELEMENTS:
+            return low, DEFAULT_BODY_ELEMENTS[low]
+        raise KeyError(f"Node {node_id!r} not found in catalog nodes")
+    key = node_id
+    low = key.lower()
+    if key in nodes_by_id:
+        return key, nodes_by_id[key]
+    if low in nodes_by_id:
+        return low, nodes_by_id[low]
+    alias = BODY_ALIASES.get(low)
+    if alias and alias in nodes_by_id:
+        return alias, nodes_by_id[alias]
+    for k, v in nodes_by_id.items():
+        if k.lower() == low or (alias and k.lower() == alias):
+            return k, v
+    raise KeyError(f"Node {node_id!r} not found in catalog nodes")
+
+
+def _extract_parent_and_elements(
+    node_obj: Any,
+) -> Tuple[str, Optional[KeplerianElements]]:
+    if isinstance(node_obj, CatalogNode):
+        return node_obj.parent_body, node_obj.orbital_elements
+    if isinstance(node_obj, KeplerianElements):
+        return node_obj.parent_body, node_obj
+    if isinstance(node_obj, Mapping):
+        elem = node_obj.get("orbital_elements", node_obj)
+        parent = str(
+            node_obj.get("parent_body")
+            or (elem.get("parent_body") if isinstance(elem, Mapping) else None)
+            or node_obj.get("body_id")
+            or node_obj.get("body")
+            or "Sun"
+        )
+        if isinstance(elem, Mapping) and "semi_major_axis_km" in elem:
+            return parent, KeplerianElements.from_dict({"parent_body": parent, "orbital_elements": elem})
+        return parent, None
+    raise TypeError(f"Unsupported node object type: {type(node_obj)!r}")
+
+
+def propagate_node_relative_j2000(
+    node_id: str,
+    ancestor_id: str,
+    nodes_by_id: Union[Mapping[str, Any], SpaceRaceCatalog],
     epoch_ticks_or_s: float,
     *,
     time_unit: Literal["ticks", "seconds", "hours"] = "ticks",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Resolve heliocentric 3D J2000 (r_km, v_kms) across hierarchical ParentBody frames.
-
-    Supports Sun, Earth, Moon, Mars, Jupiter, EarthMoonL1/L2/L4/L5, and SunEarthL1/L2.
-    """
-    key = node_id
-    low = key.lower()
-    if low == "sun":
+    """Resolve 3D J2000 `(r_km, v_kms)` of `node_id` relative to `ancestor_id`."""
+    low = node_id.lower()
+    anc_low = ancestor_id.lower()
+    if low == anc_low:
         return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
 
     # Analytical Lagrange parent frames
@@ -740,18 +1219,32 @@ def propagate_node_hierarchy_j2000(
         "earthmoonl5": ("earth", "moon", MU_MOON / (MU_EARTH + MU_MOON), "L5"),
         "sunearthl1": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L1"),
         "sunearthl2": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L2"),
+        "sunearthl4": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L4"),
+        "sunearthl5": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L5"),
+        "sunmarsl1": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L1"),
+        "sunmarsl2": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L2"),
+        "sunmarsl4": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L4"),
+        "sunmarsl5": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L5"),
     }
-    if low in lagrange_map and key not in nodes_by_id:
+    in_nodes = (
+        nodes_by_id.get_node(node_id) is not None
+        if isinstance(nodes_by_id, SpaceRaceCatalog)
+        else (node_id in nodes_by_id or low in nodes_by_id)
+    )
+    if low in lagrange_map and not in_nodes:
         primary_id, secondary_id, q_ratio, lp = lagrange_map[low]
-        r_p, v_p = propagate_node_hierarchy_j2000(primary_id, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit)
-        r_s, v_s = propagate_node_hierarchy_j2000(secondary_id, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit)
+        r_p, v_p = propagate_node_relative_j2000(
+            primary_id, ancestor_id, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit
+        )
+        r_s, v_s = propagate_node_relative_j2000(
+            secondary_id, ancestor_id, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit
+        )
         dr = r_s - r_p
         dv = v_s - v_p
         if lp in ("L1", "L2"):
             gamma = _lagrange_collinear_ratio(q_ratio, lp)  # type: ignore[arg-type]
             scale = (1.0 - gamma) if lp == "L1" else (1.0 + gamma)
             return r_p + scale * dr, v_p + scale * dv
-        # L4 (+60 deg) / L5 (-60 deg) in orbital plane defined by h = dr x dv
         h = np.cross(dr, dv)
         h_hat = h / max(1e-12, float(np.linalg.norm(h)))
         angle = math.radians(60.0 if lp == "L4" else -60.0)
@@ -760,18 +1253,122 @@ def propagate_node_hierarchy_j2000(
         dv_rot = dv * ca + np.cross(h_hat, dv) * sa + h_hat * float(np.dot(h_hat, dv)) * (1.0 - ca)
         return r_p + dr_rot, v_p + dv_rot
 
-    node = nodes_by_id.get(key) or nodes_by_id.get(low)
-    if node is None:
-        raise KeyError(f"Node {node_id!r} not found in catalog nodes")
+    _, node_obj = _resolve_node_entry(node_id, nodes_by_id)
+    parent, el = _extract_parent_and_elements(node_obj)
+    if el is None:
+        # Surface site or co-located body node without independent orbital elements
+        if parent.lower() == low:
+            return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+        return propagate_node_relative_j2000(
+            parent, ancestor_id, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit
+        )
 
-    el = KeplerianElements.from_dict(node)
-    parent = el.parent_body
     mu_parent = MU_BY_BODY.get(parent.lower(), MU_SUN)
     st = propagate_kepler_j2000(el, epoch_ticks_or_s, mu_parent, time_unit=time_unit)
-    if parent.lower() == "sun":
+    if parent.lower() == anc_low:
         return st.r_km, st.v_kms
-    r_parent, v_parent = propagate_node_hierarchy_j2000(parent, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit)
+    r_parent, v_parent = propagate_node_relative_j2000(
+        parent, ancestor_id, nodes_by_id, epoch_ticks_or_s, time_unit=time_unit
+    )
     return r_parent + st.r_km, v_parent + st.v_kms
+
+
+def propagate_node_relative_j2000_batch(
+    node_id: str,
+    ancestor_id: str,
+    nodes_by_id: Union[Mapping[str, Any], SpaceRaceCatalog],
+    epochs: Union[Sequence[float], np.ndarray],
+    *,
+    time_unit: Literal["ticks", "seconds", "hours"] = "ticks",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Vectorized 3D J2000 propagation of `node_id` relative to `ancestor_id`."""
+    ep = np.asarray(epochs, dtype=np.float64)
+    low = node_id.lower()
+    anc_low = ancestor_id.lower()
+    if low == anc_low:
+        zeros = np.zeros((*ep.shape, 3), dtype=np.float64)
+        return zeros, zeros.copy()
+
+    # Lagrange frames fallback via scalar/vector composition
+    lagrange_map: Dict[str, Tuple[str, str, float, str]] = {
+        "earthmoonl1": ("earth", "moon", MU_MOON / (MU_EARTH + MU_MOON), "L1"),
+        "earthmoonl2": ("earth", "moon", MU_MOON / (MU_EARTH + MU_MOON), "L2"),
+        "earthmoonl4": ("earth", "moon", MU_MOON / (MU_EARTH + MU_MOON), "L4"),
+        "earthmoonl5": ("earth", "moon", MU_MOON / (MU_EARTH + MU_MOON), "L5"),
+        "sunearthl1": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L1"),
+        "sunearthl2": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L2"),
+        "sunearthl4": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L4"),
+        "sunearthl5": ("sun", "earth", MU_EARTH / (MU_SUN + MU_EARTH), "L5"),
+        "sunmarsl1": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L1"),
+        "sunmarsl2": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L2"),
+        "sunmarsl4": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L4"),
+        "sunmarsl5": ("sun", "mars", MU_MARS / (MU_SUN + MU_MARS), "L5"),
+    }
+    in_nodes = (
+        nodes_by_id.get_node(node_id) is not None
+        if isinstance(nodes_by_id, SpaceRaceCatalog)
+        else (node_id in nodes_by_id or low in nodes_by_id)
+    )
+    if low in lagrange_map and not in_nodes:
+        primary_id, secondary_id, q_ratio, lp = lagrange_map[low]
+        r_p, v_p = propagate_node_relative_j2000_batch(
+            primary_id, ancestor_id, nodes_by_id, ep, time_unit=time_unit
+        )
+        r_s, v_s = propagate_node_relative_j2000_batch(
+            secondary_id, ancestor_id, nodes_by_id, ep, time_unit=time_unit
+        )
+        dr = r_s - r_p
+        dv = v_s - v_p
+        if lp in ("L1", "L2"):
+            gamma = _lagrange_collinear_ratio(q_ratio, lp)  # type: ignore[arg-type]
+            scale = (1.0 - gamma) if lp == "L1" else (1.0 + gamma)
+            return r_p + scale * dr, v_p + scale * dv
+        h = np.cross(dr, dv)
+        h_n = np.maximum(1e-12, np.linalg.norm(h, axis=-1, keepdims=True))
+        h_hat = h / h_n
+        angle = math.radians(60.0 if lp == "L4" else -60.0)
+        ca, sa = math.cos(angle), math.sin(angle)
+        dot_hr = np.sum(h_hat * dr, axis=-1, keepdims=True)
+        dot_hv = np.sum(h_hat * dv, axis=-1, keepdims=True)
+        dr_rot = dr * ca + np.cross(h_hat, dr) * sa + h_hat * dot_hr * (1.0 - ca)
+        dv_rot = dv * ca + np.cross(h_hat, dv) * sa + h_hat * dot_hv * (1.0 - ca)
+        return r_p + dr_rot, v_p + dv_rot
+
+    _, node_obj = _resolve_node_entry(node_id, nodes_by_id)
+    parent, el = _extract_parent_and_elements(node_obj)
+    if el is None:
+        if parent.lower() == low:
+            zeros = np.zeros((*ep.shape, 3), dtype=np.float64)
+            return zeros, zeros.copy()
+        return propagate_node_relative_j2000_batch(
+            parent, ancestor_id, nodes_by_id, ep, time_unit=time_unit
+        )
+
+    mu_parent = MU_BY_BODY.get(parent.lower(), MU_SUN)
+    r_km, v_kms = propagate_kepler_j2000_batch(el, ep, mu_parent, time_unit=time_unit)
+    if parent.lower() == anc_low:
+        return r_km, v_kms
+    r_parent, v_parent = propagate_node_relative_j2000_batch(
+        parent, ancestor_id, nodes_by_id, ep, time_unit=time_unit
+    )
+    return r_parent + r_km, v_parent + v_kms
+
+
+def propagate_node_hierarchy_j2000(
+    node_id: str,
+    nodes_by_id: Union[Mapping[str, Any], SpaceRaceCatalog],
+    epoch_ticks_or_s: float,
+    *,
+    time_unit: Literal["ticks", "seconds", "hours"] = "ticks",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Resolve heliocentric 3D J2000 (r_km, v_kms) across hierarchical ParentBody frames.
+
+    Supports Sun, Earth, Moon, Mars, Ceres, Jupiter & Galilean moons, EarthMoonL1/L2/L4/L5,
+    SunEarthL1/L2/L4/L5, and SunMarsL1/L2/L4/L5.
+    """
+    return propagate_node_relative_j2000(
+        node_id, "sun", nodes_by_id, epoch_ticks_or_s, time_unit=time_unit
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1365,14 +1962,19 @@ def compute_transfer_plan(
 
     # Auto-bracket TOF around analytical Hohmann transfer time when omitted
     a_trans = 0.5 * (el_dep.semi_major_axis_km + el_arr.semi_major_axis_km)
-    t_hohmann_hours = math.pi * math.sqrt((a_trans ** 3) / mu_central_km3_s2) / 3_600.0
+    t_hohmann_hours = max(TOF_MIN_HOURS, math.pi * math.sqrt((a_trans ** 3) / mu_central_km3_s2) / 3_600.0)
     if tof_hours is not None:
         tof_grid = np.array([float(tof_hours)], dtype=np.float64)
+    elif transfer_mode == "hohmann":
+        lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.96 * t_hohmann_hours)
+        hi_h = tof_max_hours if tof_max_hours is not None else min(TOF_MAX_HOURS, max(lo_h + 0.5, 1.04 * t_hohmann_hours))
+        tof_grid = np.linspace(lo_h, hi_h, max(2, min(11, int(n_tof_samples))), dtype=np.float64)
     else:
         lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.45 * t_hohmann_hours)
         hi_h = tof_max_hours if tof_max_hours is not None else min(TOF_MAX_HOURS, 1.65 * t_hohmann_hours)
         if transfer_mode == "fast_burn":
-            hi_h = min(hi_h, max(lo_h + 1.0, 0.95 * t_hohmann_hours))
+            lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.30 * t_hohmann_hours)
+            hi_h = min(hi_h, max(lo_h + 1.0, 0.90 * t_hohmann_hours))
         elif transfer_mode == "low_energy":
             lo_h = max(lo_h, min(hi_h - 1.0, 0.85 * t_hohmann_hours))
         tof_grid = np.linspace(lo_h, hi_h, max(2, int(n_tof_samples)), dtype=np.float64)
@@ -1419,6 +2021,542 @@ def compute_transfer_plan(
         prograde=best.prograde,
         transfer_mode=transfer_mode,
         ranked_alternatives=pork.ranked_windows,
+    )
+
+
+@dataclass(frozen=True)
+class LandAnywhereTarget:
+    """Resolved target specification for destination_node or (target_body, target_lat_deg, target_lon_deg)."""
+
+    body_id: str
+    destination_node: Optional[str] = None
+    target_lat_deg: Optional[float] = None
+    target_lon_deg: Optional[float] = None
+    is_surface: bool = False
+    is_land_anywhere: bool = False
+    lunar_farside_occluded: bool = False
+    parking_radius_km: Optional[float] = None
+    body_mu_km3_s2: Optional[float] = None
+
+
+def resolve_land_anywhere_target(
+    *,
+    destination_node: Optional[str] = None,
+    target_body: Optional[str] = None,
+    target_lat_deg: Optional[float] = None,
+    target_lon_deg: Optional[float] = None,
+    catalog: Optional[Union[SpaceRaceCatalog, Mapping[str, Any]]] = None,
+) -> LandAnywhereTarget:
+    """Resolve either a named catalog node or Land-Anywhere `(target_body, target_lat_deg, target_lon_deg)`."""
+    if destination_node is None and (target_body is None or target_lat_deg is None or target_lon_deg is None):
+        raise ValueError(
+            "Provide either destination_node or all of (target_body, target_lat_deg, target_lon_deg)"
+        )
+
+    parsed_cat: Optional[SpaceRaceCatalog] = None
+    if isinstance(catalog, SpaceRaceCatalog):
+        parsed_cat = catalog
+    elif isinstance(catalog, Mapping):
+        parsed_cat = parse_catalog(catalog)
+
+    if target_body is not None and target_lat_deg is not None and target_lon_deg is not None:
+        lat = float(target_lat_deg)
+        lon = float(target_lon_deg)
+        if not (-89.9 <= lat <= 89.9):
+            raise ValueError(f"target_lat_deg must be in [-89.9, 89.9], got {lat}")
+        if not (-180.0 <= lon <= 180.0):
+            raise ValueError(f"target_lon_deg must be in [-180.0, 180.0], got {lon}")
+        raw_b = str(target_body).strip().lower()
+        canonical_b = BODY_ALIASES.get(raw_b, raw_b)
+        pbody = PLANETARY_BODIES.get(canonical_b)
+        mu_b = MU_BY_BODY.get(canonical_b)
+        park_r = pbody.parking_radius_km if pbody is not None else None
+        farside = (
+            is_lunar_farside_occluded(lat, lon)
+            if canonical_b == "moon"
+            else False
+        )
+        return LandAnywhereTarget(
+            body_id=canonical_b,
+            destination_node=destination_node,
+            target_lat_deg=lat,
+            target_lon_deg=lon,
+            is_surface=True,
+            is_land_anywhere=True,
+            lunar_farside_occluded=farside,
+            parking_radius_km=park_r,
+            body_mu_km3_s2=mu_b,
+        )
+
+    assert destination_node is not None
+    nid = str(destination_node).strip()
+    low = BODY_ALIASES.get(nid.lower(), nid.lower())
+    node_obj = parsed_cat.get_node(nid) if parsed_cat is not None else None
+    lat_val = node_obj.lat_deg if node_obj is not None else None
+    lon_val = node_obj.lon_deg if node_obj is not None else None
+    if node_obj is not None and node_obj.body_id:
+        body_id = BODY_ALIASES.get(node_obj.body_id.lower(), node_obj.body_id.lower())
+    elif low in PLANETARY_BODIES:
+        body_id = low
+    elif low in EARTH_ORBITAL_SHELLS or low.startswith("earth"):
+        body_id = "earth"
+    elif node_obj is not None and node_obj.parent_body:
+        p_low = BODY_ALIASES.get(node_obj.parent_body.lower(), node_obj.parent_body.lower())
+        body_id = p_low if p_low != "sun" else low
+    elif low.startswith("mars"):
+        body_id = "mars"
+    elif low.startswith("moon") or low.startswith("lunar") or low.startswith("shackleton"):
+        body_id = "moon"
+    else:
+        body_id = low
+
+    pbody = PLANETARY_BODIES.get(body_id)
+    mu_b = MU_BY_BODY.get(body_id)
+    park_r = pbody.parking_radius_km if pbody is not None else None
+    if low in EARTH_ORBITAL_SHELLS:
+        park_r = EARTH_ORBITAL_SHELLS[low].semi_major_axis_km
+    farside = (
+        is_lunar_farside_occluded(lat_val or 0.0, lon_val or 0.0, node_id=nid)
+        if body_id == "moon" and (node_obj is not None and node_obj.has_surface or nid == "farside_relay")
+        else False
+    )
+    return LandAnywhereTarget(
+        body_id=body_id,
+        destination_node=nid,
+        target_lat_deg=lat_val,
+        target_lon_deg=lon_val,
+        is_surface=bool(node_obj.has_surface) if node_obj is not None else False,
+        is_land_anywhere=False,
+        lunar_farside_occluded=farside,
+        parking_radius_km=park_r,
+        body_mu_km3_s2=mu_b,
+    )
+
+
+@dataclass(frozen=True)
+class TransferHierarchy:
+    """Resolved common central frame & patched-conic Oberth endpoints for two nodes."""
+
+    origin_node: str
+    destination_node: str
+    central_body: str
+    mu_central_km3_s2: float
+    depart_prop_node: str
+    arrive_prop_node: str
+    depart_mu_km3_s2: Optional[float]
+    depart_parking_r_km: Optional[float]
+    arrive_mu_km3_s2: Optional[float]
+    arrive_parking_r_km: Optional[float]
+
+
+def _merged_nodes_map(
+    nodes_by_id: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]],
+) -> Dict[str, Any]:
+    if isinstance(nodes_by_id, SpaceRaceCatalog):
+        return nodes_by_id.to_nodes_map(include_defaults=True)
+    merged: Dict[str, Any] = dict(DEFAULT_BODY_ELEMENTS)
+    if nodes_by_id is not None:
+        for k, v in nodes_by_id.items():
+            merged[k] = v
+    return merged
+
+
+def _infer_parent_chain(
+    node_id: str,
+    nodes_map: Mapping[str, Any],
+) -> List[str]:
+    chain: List[str] = []
+    cur = node_id
+    visited: set[str] = set()
+    while True:
+        low = BODY_ALIASES.get(cur.lower(), cur.lower())
+        if low in visited:
+            break
+        visited.add(low)
+        chain.append(low)
+        if low == "sun":
+            break
+        try:
+            _, obj = _resolve_node_entry(cur, nodes_map)
+            parent, _ = _extract_parent_and_elements(obj)
+            p_low = BODY_ALIASES.get(parent.lower(), parent.lower())
+            if p_low == low:
+                p_low = "sun"
+            cur = p_low
+        except KeyError:
+            if low.startswith("earth"):
+                cur = "earth"
+            elif low.startswith("mars"):
+                cur = "mars"
+            elif low.startswith("moon") or low.startswith("lunar") or low.startswith("shackleton"):
+                cur = "moon"
+            elif low.startswith("jupiter_"):
+                cur = "jupiter"
+            else:
+                cur = "sun"
+    if chain[-1] != "sun":
+        chain.append("sun")
+    return chain
+
+
+def resolve_transfer_hierarchy(
+    origin_node: str,
+    destination_node: str,
+    nodes_by_id: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
+) -> TransferHierarchy:
+    """Resolve lowest common ancestor central body (MU_EARTH/MU_SUN/MU_JUPITER/...) and Oberth endpoints."""
+    nodes_map = _merged_nodes_map(nodes_by_id)
+    orig_chain = _infer_parent_chain(origin_node, nodes_map)
+    dest_chain = _infer_parent_chain(destination_node, nodes_map)
+
+    dest_set = set(dest_chain)
+    central_body = "sun"
+    for anc in orig_chain:
+        if anc in dest_set:
+            central_body = anc
+            break
+    # If origin and destination are the same celestial body (e.g. "earth" -> "earth"), climb one level
+    if central_body == orig_chain[0] == dest_chain[0] and len(orig_chain) > 1:
+        central_body = orig_chain[1]
+
+    mu_central = MU_BY_BODY.get(central_body, MU_SUN)
+
+    def _endpoint(chain: List[str]) -> Tuple[str, Optional[float], Optional[float]]:
+        # Walk down from central_body toward the leaf node to find the orbiting body & parking shell
+        idx_c = chain.index(central_body)
+        sub = chain[: idx_c + 1]  # [leaf, ..., central_body]
+        # Find the outermost node in sub that actually has orbital elements around its parent
+        prop_node = sub[0]
+        for cand in sub[:-1]:
+            try:
+                _, obj = _resolve_node_entry(cand, nodes_map)
+                _, el = _extract_parent_and_elements(obj)
+                if el is not None:
+                    prop_node = cand
+                    break
+            except KeyError:
+                continue
+        else:
+            prop_node = sub[-2] if len(sub) >= 2 else sub[0]
+
+        leaf = sub[0]
+        # If leaf is an orbital shell directly orbiting central_body, no Oberth escape/capture burn needed
+        if leaf in EARTH_ORBITAL_SHELLS and central_body == "earth":
+            return prop_node, None, None
+        # If leaf has its own planetary body constants (e.g. moon, mars, belt_ceres, jupiter_europa)
+        body_key = prop_node if prop_node in PLANETARY_BODIES else (
+            sub[1] if len(sub) >= 2 and sub[1] in PLANETARY_BODIES else prop_node
+        )
+        if body_key in PLANETARY_BODIES and prop_node != central_body:
+            pbody = PLANETARY_BODIES[body_key]
+            r_park = (
+                EARTH_ORBITAL_SHELLS[leaf].semi_major_axis_km
+                if leaf in EARTH_ORBITAL_SHELLS
+                else pbody.parking_radius_km
+            )
+            return prop_node, pbody.mu_km3_s2, r_park
+        return prop_node, None, None
+
+    dep_prop, dep_mu, dep_r = _endpoint(orig_chain)
+    arr_prop, arr_mu, arr_r = _endpoint(dest_chain)
+
+    return TransferHierarchy(
+        origin_node=origin_node,
+        destination_node=destination_node,
+        central_body=central_body,
+        mu_central_km3_s2=mu_central,
+        depart_prop_node=dep_prop,
+        arrive_prop_node=arr_prop,
+        depart_mu_km3_s2=dep_mu,
+        depart_parking_r_km=dep_r,
+        arrive_mu_km3_s2=arr_mu,
+        arrive_parking_r_km=arr_r,
+    )
+
+
+def compute_hierarchical_porkchop(
+    origin_node: str,
+    destination_node: str,
+    depart_ticks: Union[Sequence[float], np.ndarray],
+    tof_hours_grid: Union[Sequence[float], np.ndarray],
+    *,
+    nodes_by_id: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
+    prograde: bool = True,
+    top_k: int = 10,
+    min_window_sep_ticks: float = 0.0,
+    tof_weight_kms_per_day: float = 0.0,
+) -> PorkchopResult:
+    """Vectorized 3D J2000 Lambert porkchop sweep supporting arbitrary hierarchical bodies."""
+    t0 = time.perf_counter()
+    nodes_map = _merged_nodes_map(nodes_by_id)
+    hier = resolve_transfer_hierarchy(origin_node, destination_node, nodes_map)
+
+    dep_ticks = np.asarray(depart_ticks, dtype=np.float64).reshape(-1)
+    tofs_h = np.asarray(tof_hours_grid, dtype=np.float64).reshape(-1)
+    if dep_ticks.size == 0 or tofs_h.size == 0:
+        raise ValueError("depart_ticks and tof_hours_grid must be non-empty")
+    if np.any(tofs_h < TOF_MIN_HOURS) or np.any(tofs_h > TOF_MAX_HOURS):
+        raise ValueError(f"tof_hours must lie within [{TOF_MIN_HOURS}, {TOF_MAX_HOURS}]")
+
+    n_dep = dep_ticks.size
+    n_tof = tofs_h.size
+
+    def _propagate_endpoint(
+        prop_node: str,
+        other_node: str,
+        epochs: np.ndarray,
+        time_unit: Literal["ticks", "seconds", "hours"],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if prop_node.lower() == hier.central_body.lower():
+            # Surface or center of central_body -> use planetary parking orbit in target plane
+            pbody = PLANETARY_BODIES.get(hier.central_body.lower())
+            r_park = pbody.parking_radius_km if pbody is not None else (EARTH_RADIUS_KM + 220.0)
+            inc_deg = 0.0
+            raan_deg = 0.0
+            if other_node.lower() != hier.central_body.lower():
+                try:
+                    _, other_obj = _resolve_node_entry(other_node, nodes_map)
+                    _, other_el = _extract_parent_and_elements(other_obj)
+                    if other_el is not None:
+                        inc_deg = other_el.inclination_deg
+                        raan_deg = other_el.lon_asc_node_deg
+                except KeyError:
+                    pass
+            park_el = KeplerianElements(
+                semi_major_axis_km=r_park,
+                eccentricity=0.0,
+                inclination_deg=inc_deg,
+                lon_asc_node_deg=raan_deg,
+                arg_periapsis_deg=0.0,
+                mean_anomaly_epoch_deg=0.0,
+                parent_body=hier.central_body,
+            )
+            return propagate_kepler_j2000_batch(park_el, epochs, hier.mu_central_km3_s2, time_unit=time_unit)
+        return propagate_node_relative_j2000_batch(
+            prop_node, hier.central_body, nodes_map, epochs, time_unit=time_unit
+        )
+
+    r1_dep, v1_dep = _propagate_endpoint(
+        hier.depart_prop_node, hier.arrive_prop_node, dep_ticks, "ticks"
+    )
+    dep_hours_grid = dep_ticks[:, None] * SIM_HOURS_PER_TICK
+    arr_hours_grid = dep_hours_grid + tofs_h[None, :]
+
+    r2_arr, v2_arr = _propagate_endpoint(
+        hier.arrive_prop_node, hier.depart_prop_node, arr_hours_grid, "hours"
+    )
+
+    r1_grid = np.broadcast_to(r1_dep[:, None, :], (n_dep, n_tof, 3))
+    v1_body_grid = np.broadcast_to(v1_dep[:, None, :], (n_dep, n_tof, 3))
+    tof_s_grid = np.broadcast_to(tofs_h[None, :] * 3_600.0, (n_dep, n_tof))
+
+    v1_trans, v2_trans = solve_lambert_3d_batch(
+        r1_grid, r2_arr, tof_s_grid, hier.mu_central_km3_s2, prograde=prograde
+    )
+
+    v_inf_dep = np.linalg.norm(v1_trans - v1_body_grid, axis=-1)
+    v_inf_arr = np.linalg.norm(v2_trans - v2_arr, axis=-1)
+    c3 = v_inf_dep * v_inf_dep
+
+    if hier.depart_mu_km3_s2 is not None and hier.depart_parking_r_km is not None:
+        dv_dep = np.asarray(
+            oberth_burn_dv_kms(v_inf_dep, hier.depart_parking_r_km, hier.depart_mu_km3_s2),
+            dtype=np.float64,
+        )
+    else:
+        dv_dep = v_inf_dep
+
+    if hier.arrive_mu_km3_s2 is not None and hier.arrive_parking_r_km is not None:
+        dv_arr = np.asarray(
+            oberth_burn_dv_kms(v_inf_arr, hier.arrive_parking_r_km, hier.arrive_mu_km3_s2),
+            dtype=np.float64,
+        )
+    else:
+        dv_arr = v_inf_arr
+
+    dv_tot = dv_dep + dv_arr
+    score_grid = dv_tot + float(tof_weight_kms_per_day) * (tofs_h[None, :] / 24.0)
+    flat_order = np.argsort(score_grid.ravel())
+
+    ranked: List[TransferPlan] = []
+    limit = max(1, int(top_k))
+    for flat_idx in flat_order:
+        i = int(flat_idx // n_tof)
+        j = int(flat_idx % n_tof)
+        dtick = float(dep_ticks[i])
+        if min_window_sep_ticks > 0.0 and any(
+            abs(dtick - w.depart_tick) < min_window_sep_ticks for w in ranked
+        ):
+            continue
+        th = float(tofs_h[j])
+        dvt = float(dv_tot[i, j])
+        ranked.append(
+            TransferPlan(
+                depart_tick=dtick,
+                arrive_tick=dtick + th / SIM_HOURS_PER_TICK,
+                depart_sim_hours=dtick * SIM_HOURS_PER_TICK,
+                tof_hours=th,
+                tof_s=th * 3_600.0,
+                v_inf_depart_kms=float(v_inf_dep[i, j]),
+                v_inf_arrive_kms=float(v_inf_arr[i, j]),
+                c3_km2_s2=float(c3[i, j]),
+                dv_depart_kms=float(dv_dep[i, j]),
+                dv_arrive_kms=float(dv_arr[i, j]),
+                dv_total_kms=dvt,
+                dv_total_ms=dvt * 1_000.0,
+                v1_transfer_kms=(
+                    float(v1_trans[i, j, 0]),
+                    float(v1_trans[i, j, 1]),
+                    float(v1_trans[i, j, 2]),
+                ),
+                v2_transfer_kms=(
+                    float(v2_trans[i, j, 0]),
+                    float(v2_trans[i, j, 1]),
+                    float(v2_trans[i, j, 2]),
+                ),
+                prograde=prograde,
+                transfer_mode="lambert",
+            )
+        )
+        if len(ranked) >= limit:
+            break
+
+    elapsed_ms = (time.perf_counter() - t0) * 1_000.0
+    return PorkchopResult(
+        depart_ticks=dep_ticks,
+        tof_hours=tofs_h,
+        v_inf_depart_kms=v_inf_dep,
+        v_inf_arrive_kms=v_inf_arr,
+        c3_km2_s2=c3,
+        dv_depart_kms=dv_dep,
+        dv_arrive_kms=dv_arr,
+        dv_total_kms=dv_tot,
+        best_window=ranked[0],
+        ranked_windows=tuple(ranked),
+        solve_time_ms=elapsed_ms,
+    )
+
+
+def plan_hierarchical_transfer(
+    origin_node: str,
+    destination_node: Optional[str] = None,
+    *,
+    depart_tick: float = 0.0,
+    tof_hours: Optional[float] = None,
+    nodes_by_id: Optional[Union[Mapping[str, Any], SpaceRaceCatalog]] = None,
+    target_body: Optional[str] = None,
+    target_lat_deg: Optional[float] = None,
+    target_lon_deg: Optional[float] = None,
+    transfer_mode: str = "lambert",
+    window_ticks: float = 0.0,
+    n_depart_samples: int = 25,
+    tof_min_hours: Optional[float] = None,
+    tof_max_hours: Optional[float] = None,
+    n_tof_samples: int = 41,
+    prograde: bool = True,
+    top_k: int = 5,
+) -> TransferPlan:
+    """Plan a hierarchical multi-body J2000 Lambert transfer (MU_EARTH/MU_SUN/MU_JUPITER).
+
+    Supports named nodes as well as Land-Anywhere `(target_body, target_lat_deg, target_lon_deg)`
+    and all 4 `transfer_mode`s (`hohmann`, `lambert`, `fast_burn`, `low_energy`).
+    """
+    nodes_map = _merged_nodes_map(nodes_by_id)
+    target = resolve_land_anywhere_target(
+        destination_node=destination_node,
+        target_body=target_body,
+        target_lat_deg=target_lat_deg,
+        target_lon_deg=target_lon_deg,
+        catalog=nodes_by_id if isinstance(nodes_by_id, SpaceRaceCatalog) else None,
+    )
+    dest_key = destination_node or target.body_id
+    hier = resolve_transfer_hierarchy(origin_node, dest_key, nodes_map)
+
+    if tof_hours is not None and window_ticks <= 0.0:
+        tof_grid = np.array([float(tof_hours)], dtype=np.float64)
+        dep_grid = np.array([float(depart_tick)], dtype=np.float64)
+        tof_weight = 0.0
+    else:
+        pbody_c = PLANETARY_BODIES.get(hier.central_body.lower())
+        park_c = pbody_c.parking_radius_km if pbody_c is not None else (EARTH_RADIUS_KM + 220.0)
+        if hier.depart_prop_node.lower() == hier.central_body.lower():
+            r1_n = park_c
+        else:
+            r1_0, _ = propagate_node_relative_j2000(
+                hier.depart_prop_node, hier.central_body, nodes_map, depart_tick, time_unit="ticks"
+            )
+            r1_n = max(1.0, float(np.linalg.norm(r1_0)))
+        if hier.arrive_prop_node.lower() == hier.central_body.lower():
+            r2_n = park_c
+        else:
+            r2_0, _ = propagate_node_relative_j2000(
+                hier.arrive_prop_node, hier.central_body, nodes_map, depart_tick, time_unit="ticks"
+            )
+            r2_n = max(1.0, float(np.linalg.norm(r2_0)))
+        a_trans = 0.5 * (r1_n + r2_n)
+        t_hohmann_hours = max(
+            TOF_MIN_HOURS,
+            math.pi * math.sqrt((a_trans ** 3) / hier.mu_central_km3_s2) / 3_600.0,
+        )
+        if tof_hours is not None:
+            tof_grid = np.array([float(tof_hours)], dtype=np.float64)
+            tof_weight = 0.0
+        elif transfer_mode == "hohmann":
+            lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.96 * t_hohmann_hours)
+            hi_h = tof_max_hours if tof_max_hours is not None else min(TOF_MAX_HOURS, max(lo_h + 0.5, 1.04 * t_hohmann_hours))
+            tof_grid = np.linspace(lo_h, hi_h, max(2, min(11, int(n_tof_samples))), dtype=np.float64)
+            tof_weight = 0.0
+        elif transfer_mode == "fast_burn":
+            lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.30 * t_hohmann_hours)
+            hi_h = tof_max_hours if tof_max_hours is not None else min(TOF_MAX_HOURS, max(lo_h + 1.0, 0.90 * t_hohmann_hours))
+            tof_grid = np.linspace(lo_h, hi_h, max(2, int(n_tof_samples)), dtype=np.float64)
+            tof_weight = 0.01
+        elif transfer_mode == "low_energy":
+            lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.85 * t_hohmann_hours)
+            hi_h = tof_max_hours if tof_max_hours is not None else min(TOF_MAX_HOURS, max(lo_h + 1.0, 1.75 * t_hohmann_hours))
+            tof_grid = np.linspace(lo_h, hi_h, max(2, int(n_tof_samples)), dtype=np.float64)
+            tof_weight = 0.0
+        else:
+            lo_h = tof_min_hours if tof_min_hours is not None else max(TOF_MIN_HOURS, 0.45 * t_hohmann_hours)
+            hi_h = tof_max_hours if tof_max_hours is not None else min(TOF_MAX_HOURS, max(lo_h + 1.0, 1.65 * t_hohmann_hours))
+            tof_grid = np.linspace(lo_h, hi_h, max(2, int(n_tof_samples)), dtype=np.float64)
+            tof_weight = 0.0
+
+        dep_grid = (
+            np.linspace(float(depart_tick), float(depart_tick) + float(window_ticks), max(2, int(n_depart_samples)), dtype=np.float64)
+            if window_ticks > 0.0
+            else np.array([float(depart_tick)], dtype=np.float64)
+        )
+
+    pork = compute_hierarchical_porkchop(
+        origin_node,
+        dest_key,
+        dep_grid,
+        tof_grid,
+        nodes_by_id=nodes_map,
+        prograde=prograde,
+        top_k=max(1, int(top_k)),
+        tof_weight_kms_per_day=tof_weight,
+    )
+    best = pork.best_window
+    return TransferPlan(
+        depart_tick=best.depart_tick,
+        arrive_tick=best.arrive_tick,
+        depart_sim_hours=best.depart_sim_hours,
+        tof_hours=best.tof_hours,
+        tof_s=best.tof_s,
+        v_inf_depart_kms=best.v_inf_depart_kms,
+        v_inf_arrive_kms=best.v_inf_arrive_kms,
+        c3_km2_s2=best.c3_km2_s2,
+        dv_depart_kms=best.dv_depart_kms,
+        dv_arrive_kms=best.dv_arrive_kms,
+        dv_total_kms=best.dv_total_kms,
+        dv_total_ms=best.dv_total_ms,
+        v1_transfer_kms=best.v1_transfer_kms,
+        v2_transfer_kms=best.v2_transfer_kms,
+        prograde=best.prograde,
+        transfer_mode=transfer_mode,
+        ranked_alternatives=pork.ranked_windows if (window_ticks > 0.0 or tof_hours is None) else (),
     )
 
 
@@ -1694,6 +2832,14 @@ __all__ = [
     "PlanetaryBodyConstants",
     "PLANETARY_BODIES",
     "MU_BY_BODY",
+    "BODY_ALIASES",
+    "DEFAULT_BODY_ELEMENTS",
+    # Catalog
+    "CatalogNode",
+    "CatalogModule",
+    "CatalogRecipe",
+    "SpaceRaceCatalog",
+    "parse_catalog",
     # Spaceports & Azimuth
     "Spaceport",
     "parse_spaceports_from_catalog",
@@ -1707,8 +2853,10 @@ __all__ = [
     "solve_kepler_eccentric_anomaly",
     "propagate_kepler_j2000",
     "propagate_kepler_j2000_batch",
+    "propagate_node_relative_j2000",
+    "propagate_node_relative_j2000_batch",
     "propagate_node_hierarchy_j2000",
-    # Lambert, Oberth, Porkchop, Transfers
+    # Lambert, Oberth, Porkchop, Transfers & Land-Anywhere
     "solve_lambert_3d_batch",
     "solve_lambert_3d",
     "oberth_burn_dv_kms",
@@ -1717,8 +2865,14 @@ __all__ = [
     "sep_jet_power_thrust_kn",
     "TransferPlan",
     "PorkchopResult",
+    "LandAnywhereTarget",
+    "TransferHierarchy",
     "compute_porkchop",
     "compute_transfer_plan",
+    "resolve_land_anywhere_target",
+    "resolve_transfer_hierarchy",
+    "compute_hierarchical_porkchop",
+    "plan_hierarchical_transfer",
     # Comms / Friis
     "angular_diff_deg",
     "dish_in_pass_cone",

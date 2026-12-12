@@ -3,7 +3,7 @@
 > **Evento:** *Systems of Intelligence* (Durable Intelligence · Anthropic · Microsoft)  
 > **Fecha y sede:** Sábado 12 de diciembre de 2026 · Microsoft Silicon Valley (`1045 La Avenida St, Mountain View, CA 94043`)  
 > **Repositorio base:** `/home/user/swarm-rocket` (rama `main`)  
-> **Regla de oro de seguridad:** **NUNCA** subir tokens, claves ni `.env*`/`.mcp.json`/`*.sqlite*` a Git ni imprimir secretos en logs. **NUNCA** instalar los paquetes bloqueados (`nenya`, `typesafe-ai`, `agent-framework`, `highspy==1.16.0`, `ortools==10.0.0rc1`).
+> **Regla de oro de seguridad:** **NUNCA** subir tokens, claves ni `.env*`/`.mcp.json`/`.vscode/mcp.json`/`*.sqlite*`/`*.db*`/`.hackathon-credentials/` a Git ni imprimir secretos en logs. **NUNCA** instalar los paquetes bloqueados (`nenya`, `typesafe-ai`, `agent-framework`, `highspy==1.16.0`, `ortools==10.0.0rc1`), ni cablear `agy` dentro del daemon/Docker/ACA (ToS §6).
 
 ---
 
@@ -12,7 +12,7 @@
 | Hora | Hito | Objetivo del Equipo |
 |---|---|---|
 | **Antes de 9:30 AM** | Pre-check local y Azure | Cuenta `platform.claude.com`, herramientas instaladas, Azure Proc1/Proc2 completos |
-| **9:30 – 10:00 AM** | Puertas, desayuno y Discord | Recibir créditos ($1,200/equipo), cargar `.env.local`, conectar los 3 MCP |
+| **9:30 – 10:00 AM** | Puertas, desayuno y Discord | Recibir créditos ($1,200/equipo), cargar `.env.local`, conectar los 4 MCP (`agy mcp add` / `claude mcp add`) |
 | **10:00 – 10:30 AM** | Kickoff oficial | Verificar acceso a `hack-rg`, Docker `linux/amd64` y smoke test local |
 | **10:30 AM** | **Inicio del partido (Build begins)** | Registrar compañía, sincronizar docs, arrancar ingestor WAL, lanzar a LEO |
 | **11:30 AM – 2:30 PM** | Escalado orbital y economía | Desplegar daemon 24/7 en Azure ACA, recuperación S1 (-62%), Lambert, `step_site()`, Fable 5.2 |
@@ -70,13 +70,21 @@ Referencia oficial: `https://github.com/rjygraham/Systems-of-Intelligence`
      - Crea el resource group **`hack-rg`** en la región elegida y asigna únicamente **Owner** y **Container Apps SandboxGroup Data Owner** al grupo **Azure Admin** en ámbito `hack-rg` (nunca en toda la suscripción).
    - **Manejo seguro de credenciales:** importar los JSON generados en `$HOME/.hackathon-credentials/setup.*` a un gestor de contraseñas, entregar a cada integrante solo su propio usuario y eliminar los archivos locales inmediatamente.
    - **Verificación Part E:** cada participante entra a `https://portal.azure.com` en ventana privada con `hack-user0X@<tenant>.onmicrosoft.com`, cambia la contraseña inicial y completa **MFA**.
-   - **Confirmar proveedores en estado `Registered` antes de desplegar:**
+   - **Confirmar los 17 proveedores en estado `Registered` antes de desplegar (Proc2):**
      ```bash
+     # Verificar los 17 resource providers de scripts/resource-providers.json (Systems-of-Intelligence)
+     for ns in $(jq -r '.[]' ../Systems-of-Intelligence/scripts/resource-providers.json); do
+       printf '%-38s ' "$ns"
+       az provider show --namespace "$ns" --subscription "<SUBSCRIPTION_ID>" --query registrationState -o tsv
+     done
+
+     # Chequeo rápido de los 5 proveedores críticos para ACA + ACR + Storage
      for ns in Microsoft.App Microsoft.ContainerRegistry Microsoft.Storage Microsoft.OperationalInsights Microsoft.ManagedIdentity; do
-       printf '%-34s ' "$ns"
+       printf '%-38s ' "$ns"
        az provider show --namespace "$ns" --subscription "<SUBSCRIPTION_ID>" --query registrationState -o tsv
      done
      ```
+   - **Container Apps Sandboxes (`Container Apps SandboxGroup Data Owner`):** `bootstrap-team.sh` otorga al grupo **Azure Admin** el rol **Container Apps SandboxGroup Data Owner** dentro de `hack-rg`, habilitando entornos/sesiones de **Container Apps Sandboxes** (ej. ejecución aislada de código/herramientas) junto con el Container App persistente sin elevar permisos a nivel de suscripción.
 
 ---
 
@@ -103,15 +111,24 @@ umask 077
 cat > .env.local <<'EOF'
 SPACERACE_API_URL=https://<MATCH_SERVER_FROM_DISCORD>
 SPACERACE_API_TOKEN=<SPACERACE_API_TOKEN>
+SPACERACE_GATE_PASSWORD=<OPTIONAL_SITE_GATE_PASSWORD>
 ANTHROPIC_API_KEY=<ANTHROPIC_API_KEY>
 DURABLE_API_TOKEN=<DURABLE_API_TOKEN>
 DURABLE_API_KEY=<DURABLE_API_TOKEN>
 DURABLE_PROXY_URL=https://api.durableintel.com
+TYPESAFE_API_KEY=<OPTIONAL_TYPESAFE_API_KEY>
 DB_PATH=/home/user/swarm-rocket/runs/spacerace.sqlite
 SPACERACE_DB_PATH=/home/user/swarm-rocket/runs/spacerace.sqlite
+SPACERACE_LOCAL_DB_PATH=/tmp/spacerace.sqlite
+SPACERACE_BACKUP_DIR=
 STATUS_PORT=8080
 FABLE_ENABLED=false
 DURABLE_API_ENABLED=false
+FAST_ADVISOR_PROVIDER=none
+STRATEGIST_MODEL=claude-fable-5-2
+STRATEGIST_FALLBACK_MODEL=claude-sonnet-5-5
+FABLE_SPEED=standard
+FABLE_MAX_TOKENS=8192
 AZURE_RESOURCE_GROUP=hack-rg
 AZURE_LOCATION=westus3
 AZURE_ACR_NAME=acrswarmrocket01
@@ -121,10 +138,29 @@ chmod 600 .env.local
 set -a; source .env.local; set +a
 ```
 
-### 2.3 Configuración de Servidores MCP (Quickstart + Proc4)
-Plantilla versionada sin secretos en [`configs/mcp.template.json`](../configs/mcp.template.json).
+### 2.3 Configuración de Servidores MCP (Quickstart, Antigravity `agy`, VS Code & Dev Container)
+Plantilla versionada sin secretos en [`configs/mcp.template.json`](../configs/mcp.template.json), configuración IDE en `.vscode/mcp.json` (ignorada por `.gitignore`, sin secretos) y entorno reproducible en `.devcontainer/devcontainer.json` (Python 3.12 + `uv`, puertos `8080`/`8090`).
 
-**Opción recomendada (CLI directa de Claude Code, sin guardar secretos en disco dentro del repo):**
+**Opción A — Antigravity CLI (`agy`, solo desarrollo local; NUNCA en runtime/Docker/ACA):**
+```bash
+# 1. Space Race HTTP MCP
+agy mcp add spacerace "$SPACERACE_API_URL/mcp" --transport http \
+  --header "Authorization: Bearer $SPACERACE_API_TOKEN"
+
+# 2. Microsoft Learn MCP (documentación oficial de Azure, sin login)
+agy mcp add microsoft-learn https://learn.microsoft.com/api/mcp --transport http
+
+# 3. Azure MCP Server (usa el login local de 'az login', nunca contraseñas en JSON)
+agy mcp add azure-mcp -- npx -y @azure/mcp@latest server start
+
+# 4. Space Race Telemetry MCP local (solo lectura sobre SQLite WAL, $0 costo DSN)
+agy mcp add spacerace-telemetry -- uv run --frozen --no-dev python -m swarm_rocket.spacerace.telemetry_mcp --db "$SPACERACE_DB_PATH"
+
+# Verificar los 4 servidores conectados
+agy mcp list
+```
+
+**Opción B — CLI directa de Claude Code (sin guardar secretos en disco dentro del repo):**
 ```bash
 # 1. Space Race HTTP MCP (leer 5 ICDs, /v1/catalog, whoami, HITL en desarrollo)
 claude mcp add --transport http spacerace "$SPACERACE_API_URL/mcp" \
@@ -143,7 +179,7 @@ claude mcp add spacerace-telemetry -- uv run --frozen --no-dev python -m swarm_r
 claude mcp list
 ```
 
-**Opción alternativa con `.mcp.json` local (sin commitear):** copiar `configs/mcp.template.json` a `.mcp.json`, reemplazar únicamente `<MATCH_SERVER>` manteniendo `${SPACERACE_API_TOKEN}`, y agregar `.mcp.json` a `.git/info/exclude`.
+**Opción alternativa con `.mcp.json` / `.vscode/mcp.json` local (ignorados por `.gitignore`):** copiar `configs/mcp.template.json` a `.mcp.json`, reemplazar únicamente `<MATCH_SERVER>` manteniendo `${SPACERACE_API_TOKEN}`, o usar `.vscode/mcp.json` con `${workspaceFolder}` y variables de entorno (cero secretos en texto plano).
 
 > **Advertencia de seguridad (Proc4):** `azure-mcp` opera con tu cuenta `hack-user0X` que hereda **Owner** en `hack-rg`. Revisa y aprueba explícitamente cada operación destructiva o cambio RBAC antes de confirmarlo.
 
@@ -164,7 +200,7 @@ curl -fsSL -X POST -H "Content-Type: application/json" \
     "passcode": "<EVENT_PASSCODE_FROM_DISCORD>"
   }' "$SPACERACE_API_URL/v1/register" | jq .
 ```
-Guardar el token devuelto en `.env.local` como `SPACERACE_API_TOKEN`, recargar `set -a; source .env.local; set +a`, verificar capital/corredor de azimut (`$0`) y descargar los 5 ICDs + OpenAPI + schema + catalog en `./spacerace-docs/`:
+Guardar el token devuelto en `.env.local` como `SPACERACE_API_TOKEN`, recargar `set -a; source .env.local; set +a`, verificar capital/corredor de azimut (`$0`) y descargar los 5 ICDs + OpenAPI + schema + catalog + `/v1/event` + `/v1/market/macro` en `./spacerace-docs/` (si hay site password gate, `SPACERACE_GATE_PASSWORD` desbloquea `/v1/gate/unlock` automáticamente):
 ```bash
 curl -fsSL -H "Authorization: Bearer $SPACERACE_API_TOKEN" \
   "$SPACERACE_API_URL/v1/company/whoami" \
@@ -245,10 +281,12 @@ Ideal para mantener el ingestor WebSocket y el daemon activos incluso si falla e
 
 **Decisiones clave de arquitectura (alineadas con Proc3 y Cookbook ACA):**
 - **`--min-replicas 1 --max-replicas 1`:** prohíbe scale-to-zero (que cortaría el cursor WebSocket) y prohíbe múltiples réplicas compitiendo por escribir en SQLite WAL.
-- **Build local `linux/amd64` + `docker push` a ACR:** según Proc3, *ACR Tasks (`az acr build`) está pausado para créditos gratuitos*, por lo que `deploy_azure_aca.sh` construye localmente con `docker build --platform linux/amd64`, verifica la arquitectura con `docker image inspect` y sube a ACR.
-- **Autenticación Entra sin claves de ACR:** crea una identidad administrada (`id-swarm-rocket-aca`) con rol mínimo `AcrPull` sobre el ACR (`--admin-enabled false`).
-- **Volumen persistente Azure Files en `/data` (`nobrl,cache=none`):** conserva `/data/spacerace.sqlite` entre reinicios de contenedor.
-- **Container App Secrets:** `SPACERACE_API_TOKEN`, `ANTHROPIC_API_KEY` y `DURABLE_API_TOKEN` se inyectan exclusivamente como `secretref:*`, nunca en variables en texto plano ni en Git.
+- **`hack-rg` pre-existente (Proc3):** los participantes no pueden crear resource groups; `deploy_azure_aca.sh` falla limpiamente si `hack-rg` no existe.
+- **`AcrPush` en `Azure Admin` + `AcrPull` con espera de propagación:** asigna `AcrPush` únicamente al grupo de seguridad **`Azure Admin`** (`az ad group show --group "Azure Admin"`) y asigna `AcrPull` a la identidad administrada (`id-swarm-rocket-aca`, `--admin-enabled false`), esperando la propagación RBAC antes de crear la Revisión 1.
+- **Build local `linux/amd64` + `docker push` a ACR:** según Proc3, *ACR Tasks (`az acr build`) está pausado para créditos gratuitos*, por lo que `deploy_azure_aca.sh` construye localmente con `docker build --platform linux/amd64`, verifica la arquitectura con `docker image inspect` y sube a ACR (`uv` fijado explícitamente en `0.13.13` en `Dockerfile`).
+- **Arquitectura SSD local (`/tmp/spacerace.sqlite`) + `/data/backups` (1 única conexión SQLite):** evita bloqueos/corrupción de doble conexión SQLite WAL sobre SMB; `SpaceRaceStore` y `MissionStateMachine` comparten una sola conexión en `/tmp/spacerace.sqlite` (`SPACERACE_LOCAL_DB_PATH`) y ejecutan `sqlite3.backup()` asíncrono cada 20–30 s hacia `/data/backups/` (`SPACERACE_BACKUP_DIR`), restaurando automáticamente el último backup válido al arrancar.
+- **Volumen persistente Azure Files en `/data` desde Revisión 1 (`nobrl,cache=none,uid=10001,gid=10001,file_mode=0777,dir_mode=0777`):** se monta directamente en `az containerapp create --yaml` con los permisos de `appuser` (UID/GID `10001`).
+- **Container Apps Sandboxes + Secretos opcionales:** compatible con `Container Apps SandboxGroup Data Owner` en `hack-rg`; `SPACERACE_API_TOKEN`, `ANTHROPIC_API_KEY` (solo requerida si `FABLE_ENABLED=true`), `DURABLE_API_TOKEN` (solo requerida si `DURABLE_API_ENABLED=true`), `SPACERACE_GATE_PASSWORD` y `TYPESAFE_API_KEY` se inyectan exclusivamente como `secretref:*`.
 
 **Comandos de despliegue idempotente:**
 ```bash
@@ -310,7 +348,7 @@ tmux attach -t spacerace
 | Criterio | Azure Container Apps (`deploy_azure_aca.sh`) | Servidor Linux / Ubuntu VM |
 |---|---|---|
 | Continuidad sin laptops (3:00–4:30 PM) | Automática (`--min-replicas 1 --max-replicas 1`) | Automática si corre en VM Azure (`--restart unless-stopped`) |
-| Almacenamiento SQLite WAL | Azure Files `/data` (`nobrl,cache=none`, 1 escritor) | Disco local ext4/NVMe (máximo rendimiento WAL) |
+| Almacenamiento SQLite WAL | SSD local `/tmp/spacerace.sqlite` + `sqlite3.backup()` asíncrono a Azure Files `/data/backups` (`uid=10001,gid=10001,nobrl,cache=none`, 1 conexión compartida) | Disco local ext4/NVMe (máximo rendimiento WAL) |
 | HTTPS público para jueces (`/status`) | Incluido (`https://<FQDN>/status`) | Requiere IP pública / túnel o proxy TLS |
 | Gestión de secretos | Container App `secretref:` nativo + Entra `AcrPull` | Archivo `chmod 600` fuera de Git |
 | Barridos CPU intensivos (RK4/Lambert) | Escalar `--cpu 2.0 --memory 4.0Gi` | Ideal en VM multi-core dedicada (4–8 vCPU) |
@@ -330,13 +368,14 @@ curl -fsSL "https://${FQDN}/status" | jq .
 az containerapp logs show -g hack-rg -n swarm-rocket-daemon --follow
 ```
 Destacar ante el juez:
-- `stream_epoch`, `last_seq`, último `tick`, estado de la `MissionStateMachine` y conteo de paquetes capturados.
-- Separación de dos velocidades: bucle determinista de `1 s` abajo (verificado antes de volar por `vm_linter` + `rk4_twin`) y `FableStrategist` (`claude-fable-5-2` con prefijo inmutable + `OutcomeGrader`) arriba cada 15–60 s.
+- **`/health` real (`200` vs `503`):** ejecuta una sonda real de lectura/escritura en SQLite y verifica que `StreamIngestor` esté vivo (`allow_nan=False`), además de logs JSON estructurados a `stdout`.
+- **`stream_epoch`, `last_seq`, último `tick`**, estado de la `MissionStateMachine` (incluyendo `QUEUED_COMMS` y recuperaciones de booster) y conteo de paquetes capturados.
+- Separación de dos velocidades: bucle reactivo guiado por eventos WebSocket (`< 5 ms` de despertar) + `verify_onboard_program` en `asyncio.to_thread` abajo, y `FableStrategist` (`claude-fable-5-2` con `context_management`, `OutcomeGrader` y carril rápido opt-in) arriba cada 15–60 s.
 
-### 5.2 Terminal 2 — Telemetría persistente SQLite WAL (prueba contra la ventana de 16 ticks)
+### 5.2 Terminal 2 — Telemetría persistente SQLite WAL + MCP de 9 herramientas (`$0` DSN)
 Demostrar historial completo retenido localmente a costo `$0` de DSN, mucho más allá del buffer de 16 ticks del servidor:
 ```bash
-DB="${DB_PATH:-/home/user/swarm-rocket/runs/spacerace.sqlite}"
+DB="${SPACERACE_LOCAL_DB_PATH:-${DB_PATH:-/home/user/swarm-rocket/runs/spacerace.sqlite}}"
 sqlite3 -header -column "$DB" "
   PRAGMA journal_mode;
   SELECT kind, COUNT(*) AS total, MIN(tick) AS first_tick, MAX(tick) AS last_tick
@@ -345,11 +384,12 @@ sqlite3 -header -column "$DB" "
   ORDER BY total DESC;
 "
 ```
-Mostrar también el cursor actual y trazas persistidas (`action_receipts`, `flight_playbacks`, `assay_discoveries`) consultables por Claude Code / Claude Fable 5.2 a costo `$0` DSN a través de nuestro servidor MCP local de solo lectura (`uv run python -m swarm_rocket.spacerace.telemetry_mcp --db "$DB"`, herramientas `telemetry_summary`, `query_packets`, `query_receipts`, `query_flight_playbacks`, `query_sql_readonly`) sin gastar cuota de `GET /v1/company/state`.
+Mostrar también el cursor actual, backups periódicos en `/data/backups/` y trazas persistidas (`action_receipts`, `flight_playbacks`, `mission_workflows`, `mission_transitions`, `assay_discoveries`, `events`, `market_snapshots`) consultables a costo `$0` DSN vía nuestro servidor MCP local de solo lectura (`uv run python -m swarm_rocket.spacerace.telemetry_mcp --db "$DB"`, disponible en stdio y HTTP `POST /mcp` en puerto `8090`):
+- **9 herramientas read-only (100% stdlib Python):** `telemetry_summary`, `query_packets`, `query_receipts`, `query_flight_playbacks`, `query_missions`, `query_events`, `query_assays`, `query_market_snapshots` y `query_sql_readonly` (con reconocimiento completo de `orbit_achieved`, `booster_landed`, `capture_achieved`, `survived`).
 
-### 5.3 Terminal 3 — Prueba de Durabilidad ante `kill -9` y Rollback `<10 s`
+### 5.3 Terminal 3 — Prueba real de Durabilidad ante `kill -9` y Rollback `<10 s`
 Demostrar en vivo que una muerte abrupta (`SIGKILL` / `kill -9`) **no corrompe el estado ni duplica acciones**:
-1. **Drill determinista `kill -9` en SQLite WAL (`<10 s`):**
+1. **Drill real `kill -9` contra `SpaceRaceDaemon` + `SpaceRaceStore` en SQLite WAL (`<10 s`):**
    ```bash
    cd /home/user/swarm-rocket
    bash scripts/rollback.sh --kill9-drill

@@ -75,12 +75,15 @@ from ..advisor import (
     AdvisorKillSwitch,
     Claude5Client,
     DurableProxyClient,
+    FoundryDecisionClient,
     Observation,
+    TypeSafeJevClient,
     _HttpxToHttpx2Transport,
     build_claude5_payload,
     extract_claude5_text,
     validate_claude5_payload,
 )
+from . import astro
 from ..verified_archive import (
     SessionContextManager,
     VerifiedArchive,
@@ -97,15 +100,57 @@ R = TypeVar("R")
 FABLE_52_MODEL: str = "claude-fable-5-2"
 SONNET_55_MODEL: str = "claude-sonnet-5-5"
 HAIKU_55_MODEL: str = "claude-haiku-5-5"
+JEV_MODEL: str = "jev-1.14.0"
+FOUNDRY_DECISION_MODEL: str = "microsoft-decision-1.1"
 
 FableEffort = Literal["low", "medium", "high", "xhigh", "max"]
 FABLE_EFFORT_LEVELS: Tuple[FableEffort, ...] = ("low", "medium", "high", "xhigh", "max")
 
 TriggerKind = Literal["periodic", "crash", "rfp", "assay", "manual"]
+FastAdvisorProvider = Literal["none", "jev", "foundry", "haiku"]
+FableSpeedMode = Literal["standard", "fast"]
+ThinkingDisplayMode = Literal["omitted", "updates", "summarized"]
+
+TRIGGER_PRIORITY: Dict[str, int] = {
+    "crash": 3,
+    "rfp": 2,
+    "assay": 1,
+    "manual": 1,
+    "periodic": 0,
+}
+
+DEFAULT_EVENT_COOLDOWNS_S: Dict[str, float] = {
+    "crash": 10.0,
+    "rfp": 15.0,
+    "assay": 10.0,
+    "manual": 0.0,
+}
+
+ALL_FLIGHT_PHASES_5: Tuple[str, ...] = (
+    "ascent",
+    "booster_landing",
+    "powered_descent",
+    "atmospheric_reentry",
+    "orbital_docking",
+)
+
+DEFAULT_SITE_SCENARIOS_7: Tuple[str, ...] = (
+    "lunar_night",
+    "cme_storm",
+    "cryo_boiloff",
+    "silica_glaze",
+    "high_heat",
+    "kessler_debris",
+    "combined_stress",
+)
 
 MIN_STRATEGIST_INTERVAL_S: float = 15.0
 MAX_STRATEGIST_INTERVAL_S: float = 60.0
 DEFAULT_STRATEGIST_INTERVAL_S: float = 30.0
+DEFAULT_CIRCUIT_COOLDOWN_S: float = 60.0
+DEFAULT_FABLE_MAX_TOKENS: int = 8192
+MIN_FABLE_MAX_TOKENS: int = 2048
+MAX_FABLE_MAX_TOKENS: int = 32768
 
 DEFAULT_WORKFLOW_CONCURRENCY: int = 16
 MAX_WORKFLOW_CONCURRENCY: int = 256
@@ -113,14 +158,68 @@ DEFAULT_MAX_TASKS_PER_RUN: int = 1000
 
 # Public list rates ($ / MTok) used for transparent Plan-Big-Execute-Small metering
 MODEL_PRICING_PER_MTOK: Dict[str, Dict[str, float]] = {
-    "claude-fable-5-2": {"input": 10.0, "output": 50.0, "cache_read": 0.25},
-    "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25},
-    "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20},
-    "claude-haiku-5-5": {"input": 0.5, "output": 2.5, "cache_read": 0.05},
+    "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20},
+    "claude-fable-5-1": {"input": 8.0, "output": 40.0, "cache_read": 0.20},
+    "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.10},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01},
+    "jev-1.14.0": {"input": 0.042, "output": 0.0, "cache_read": 0.0},
+    "microsoft-decision-1.1": {"input": 0.042, "output": 0.0, "cache_read": 0.0},
 }
 
 _TRUTHY_ENV: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+
+def get_strategist_model() -> str:
+    raw = os.environ.get("STRATEGIST_MODEL", "").strip()
+    return raw or FABLE_52_MODEL
+
+
+def get_strategist_fallback_model() -> str:
+    raw = os.environ.get("STRATEGIST_FALLBACK_MODEL", "").strip()
+    return raw or SONNET_55_MODEL
+
+
+def get_fast_advisor_provider() -> FastAdvisorProvider:
+    raw = os.environ.get("FAST_ADVISOR_PROVIDER", "none").strip().lower()
+    if raw in ("jev", "foundry", "haiku"):
+        return raw  # type: ignore[return-value]
+    return "none"
+
+
+def get_fable_speed() -> FableSpeedMode:
+    raw = os.environ.get("FABLE_SPEED", "standard").strip().lower()
+    return "fast" if raw == "fast" else "standard"
+
+
+def get_fable_max_tokens() -> int:
+    raw = os.environ.get("FABLE_MAX_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_FABLE_MAX_TOKENS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_FABLE_MAX_TOKENS
+    return max(MIN_FABLE_MAX_TOKENS, min(MAX_FABLE_MAX_TOKENS, val))
+
+
+def get_fable_thinking_display() -> ThinkingDisplayMode:
+    raw = os.environ.get("FABLE_THINKING_DISPLAY", "updates").strip().lower()
+    if raw in ("omitted", "updates", "summarized"):
+        return raw  # type: ignore[return-value]
+    return "updates"
+
+
+def is_fable_compaction_enabled() -> bool:
+    raw = os.environ.get("FABLE_COMPACTION_ENABLED")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in _FALSY_ENV
+
+
+def is_fable_advisor_tool_enabled() -> bool:
+    raw = os.environ.get("FABLE_ADVISOR_TOOL_ENABLED", "").strip().lower()
+    return raw in _TRUTHY_ENV
 
 
 def is_fable_enabled() -> bool:
@@ -173,7 +272,8 @@ _FABLE_DOMAIN_CONTRACT_DIRECTIVE = """# Space Race Ground-Segment contract
 - Never assume hosted autopilots: ascent requires explicit throttle=0.0 SECO inside a valid orbit using raw vis-viva calculations; booster_landing and powered_descent require explicit retrograde pitch_deg.
 - Every Earth surface launch requires explicit launch_azimuth_deg inside the home spaceport's [min_azimuth_deg, max_azimuth_deg] corridor; every orbital or inter-body transfer requires explicit tof_hours from J2000 Lambert kinematics.
 - Onboard VM scripts must obey the strict Python-subset grammar (import math only, == None instead of is, no try/lambda/class, <= 24,576 bytes, <= 4,000 ops/step flight, <= 2,400 ops/tick site).
-- Action batches must strictly obey POST /v1/company/actions schemas with zero unknown fields, max 64 actions per batch, and deterministic idempotency keys."""
+- Action batches must strictly obey POST /v1/company/actions schemas with zero unknown fields, max 64 actions per batch, and deterministic idempotency keys.
+- In JSON output, emit each item of recommended_actions strictly as {"kind": "<action_kind>", "params_json": "<JSON object string of parameters>"} matching the strict output schema."""
 
 
 def build_fable_system_prompt(
@@ -261,6 +361,29 @@ def _normalize_system_blocks(system: Union[str, Sequence[Mapping[str, Any]]]) ->
     if isinstance(system, str):
         return [{"type": "text", "text": system}]
     return [copy.deepcopy(dict(blk)) for blk in system]
+
+
+def _select_thinking_for_model(
+    model_id: str,
+    *,
+    has_tools: bool = False,
+    thinking_display: ThinkingDisplayMode = "updates",
+) -> Dict[str, Any]:
+    """Select per-model Claude 5.x thinking configuration (adaptive / between_tools / disabled)."""
+    low = str(model_id or "").lower()
+    if "haiku" in low:
+        return {"type": "disabled"}
+    if "sonnet" in low:
+        if has_tools:
+            return {"type": "between_tools"}
+        cfg: Dict[str, Any] = {"type": "adaptive"}
+        if thinking_display:
+            cfg["display"] = thinking_display
+        return cfg
+    cfg = {"type": "adaptive"}
+    if thinking_display:
+        cfg["display"] = thinking_display
+    return cfg
 
 
 @dataclass
@@ -371,9 +494,10 @@ class FableSessionState:
         self,
         *,
         effort: FableEffort = "high",
-        max_tokens: int = 2048,
+        max_tokens: Optional[int] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         cache_control: Optional[Dict[str, Any]] = None,
+        speed: Optional[str] = None,
         system_override: Optional[Union[str, Sequence[Mapping[str, Any]]]] = None,
         tools_override: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
@@ -389,9 +513,12 @@ class FableSessionState:
         if self._messages[-1].get("role") != "user":
             raise ValueError("Claude 5.x forbids assistant prefill; newest message must have role='user'.")
 
-        thinking_cfg: Dict[str, Any] = {"type": "adaptive"}
-        if self.thinking_display != "omitted":
-            thinking_cfg["display"] = self.thinking_display
+        eff_max_tokens = get_fable_max_tokens() if max_tokens is None else int(max_tokens)
+        thinking_cfg = _select_thinking_for_model(
+            self.model_id,
+            has_tools=bool(self._frozen_tools),
+            thinking_display=self.thinking_display,
+        )
 
         sys_payload: Any = self.system_blocks
         if cache_control is not None and sys_payload:
@@ -402,12 +529,14 @@ class FableSessionState:
         payload = build_claude5_payload(
             model=self.model_id,
             messages=self.messages,
-            max_tokens=max_tokens,
+            max_tokens=eff_max_tokens,
             output_schema=output_schema,
             effort=effort,
             thinking=thinking_cfg,
             system=sys_payload,
             tools=self.tools_list if self._frozen_tools else None,
+            speed=speed,
+            cache_control=cache_control,
         )
         ok, errs = validate_claude5_payload(payload)
         if not ok:
@@ -455,11 +584,21 @@ def extract_fable_response(body: Mapping[str, Any]) -> Dict[str, Any]:
                 if isinstance(t_txt, str) and t_txt.strip():
                     progress_updates.append(t_txt.strip())
 
+    if stop_reason == "refusal":
+        err_code: Optional[str] = "refusal"
+        is_ok = False
+    elif stop_reason == "max_tokens":
+        err_code = "max_tokens_truncated"
+        is_ok = False
+    else:
+        err_code = text_err
+        is_ok = text is not None
+
     usage = body.get("usage") if isinstance(body.get("usage"), Mapping) else {}
     return {
-        "ok": stop_reason != "refusal" and text is not None,
+        "ok": is_ok,
         "text": text,
-        "error_code": "refusal" if stop_reason == "refusal" else text_err,
+        "error_code": err_code,
         "stop_reason": stop_reason,
         "refusal_category": refusal_category,
         "progress_updates": progress_updates,
@@ -771,6 +910,40 @@ def _interpret_sim_result(res: Any) -> Tuple[bool, str, Dict[str, Any]]:
     return ok, diag, metrics
 
 
+def _extract_home_weather(state: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Read home_weather from state.home_weather or state.home_spaceport.weather, defaulting clearance to 'unknown'."""
+    if not isinstance(state, Mapping):
+        return {"clearance": "unknown"}
+    raw_hw = state.get("home_weather")
+    if isinstance(raw_hw, Mapping):
+        hw = dict(raw_hw)
+        if hw.get("clearance"):
+            hw["clearance"] = str(hw["clearance"]).lower()
+            return hw
+        if hw.get("weather"):
+            hw["clearance"] = str(hw["weather"]).lower()
+            return hw
+    elif isinstance(raw_hw, str) and raw_hw.strip():
+        return {"clearance": raw_hw.strip().lower()}
+
+    sp = state.get("home_spaceport")
+    if isinstance(sp, Mapping):
+        sp_w = sp.get("weather")
+        if isinstance(sp_w, Mapping):
+            hw = dict(sp_w)
+            clr = hw.get("clearance") or hw.get("weather") or "unknown"
+            hw["clearance"] = str(clr).lower()
+            return hw
+        if isinstance(sp_w, str) and sp_w.strip():
+            return {"clearance": sp_w.strip().lower()}
+
+    return {"clearance": "unknown"}
+
+
+def _extract_weather_clearance(state: Optional[Mapping[str, Any]]) -> str:
+    return str(_extract_home_weather(state).get("clearance", "unknown")).lower()
+
+
 class OutcomeGrader:
     """Stateless secondary rubric grader with bounded grade-and-revise loop.
 
@@ -800,8 +973,11 @@ class OutcomeGrader:
         source: str,
         *,
         mode: Literal["flight", "site"] = "flight",
-        vehicle_cfg: Optional[Mapping[str, Any]] = None,
-        scenario_cfg: Optional[Mapping[str, Any]] = None,
+        phase: Optional[str] = None,
+        phases: Optional[Sequence[str]] = None,
+        vehicle_cfg: Optional[Any] = None,
+        scenario_cfg: Optional[Any] = None,
+        sim_kwargs: Optional[Mapping[str, Any]] = None,
         seeds: Sequence[int] = (0, 1, 2),
         linter_fn: Optional[Callable[..., Any]] = None,
         sim_fn: Optional[Callable[..., Any]] = None,
@@ -836,24 +1012,44 @@ class OutcomeGrader:
             )
         )
 
-        # 2. Explicit actuator / no-autopilot check for flight mode
+        # 2. Explicit actuator / no-autopilot check for flight mode (supports all 5 FlightPhase)
         if mode == "flight":
+            phase_list_chk = list(phases) if phases else ([phase] if phase else ["ascent"])
             has_throttle = "throttle" in source
             has_pitch = "pitch_deg" in source
             has_seco_zero = bool(re.search(r"[\"']throttle[\"']\s*:\s*0(?:\.0)?\b|throttle\s*=\s*0(?:\.0)?\b", source))
-            act_ok = has_throttle and has_pitch and has_seco_zero
+            has_reentry_att = "aoa_cmd_deg" in source or "bank_deg" in source or has_pitch
+            has_dock_rcs = "thrust_x" in source and "thrust_y" in source
+
+            act_failures: List[str] = []
+            for ph in phase_list_chk:
+                if ph == "orbital_docking":
+                    if not has_dock_rcs:
+                        act_failures.append("orbital_docking requires explicit thrust_x and thrust_y")
+                elif ph == "atmospheric_reentry":
+                    if not (has_throttle and has_reentry_att):
+                        act_failures.append("atmospheric_reentry requires explicit throttle and aoa_cmd_deg/bank_deg")
+                elif ph in ("booster_landing", "powered_descent"):
+                    if not (has_throttle and has_pitch):
+                        act_failures.append(f"{ph} requires explicit throttle and retrograde pitch_deg")
+                else:
+                    if not (has_throttle and has_pitch and has_seco_zero):
+                        act_failures.append(
+                            f"Missing explicit actuator command (throttle={has_throttle}, pitch_deg={has_pitch}, seco_zero={has_seco_zero})"
+                        )
+            act_ok = len(act_failures) == 0
             verdicts.append(
                 CriterionVerdict(
                     name="explicit_seco_or_attitude",
                     met=act_ok,
                     evidence=(
-                        "Found explicit throttle, pitch_deg, and zero-throttle cutoff."
+                        f"Found explicit phase actuator commands for {phase_list_chk}."
                         if act_ok
-                        else f"Missing explicit actuator command (throttle={has_throttle}, pitch_deg={has_pitch}, seco_zero={has_seco_zero})."
+                        else "; ".join(act_failures[:2])
                     ),
                     remediation=""
                     if act_ok
-                    else "Return explicit 'throttle' (including explicit 0.0 SECO cutoff) and 'pitch_deg' keys from step(telem, mem).",
+                    else "Return explicit phase actuator keys (throttle+pitch_deg+0.0 SECO, aoa_cmd_deg/bank_deg, or thrust_x/thrust_y) from step(telem, mem).",
                     critical=True,
                 )
             )
@@ -876,46 +1072,94 @@ class OutcomeGrader:
         elif chosen_sim is not None:
             seed_list = list(seeds) if seeds else [0]
             passes = 0
+            total_runs = 0
             failures: List[str] = []
             sim_metrics: List[Dict[str, Any]] = []
-            for seed in seed_list:
-                try:
-                    sig = inspect.signature(chosen_sim)
-                    kwargs: Dict[str, Any] = {}
-                    if mode == "flight":
-                        if "vehicle_cfg" in sig.parameters and vehicle_cfg is not None:
-                            kwargs["vehicle_cfg"] = dict(vehicle_cfg) if isinstance(vehicle_cfg, Mapping) else vehicle_cfg
-                        if "dispersion_seed" in sig.parameters:
-                            kwargs["dispersion_seed"] = seed
-                        elif "seed" in sig.parameters:
-                            kwargs["seed"] = seed
-                        elif "weather_seed" in sig.parameters:
-                            kwargs["weather_seed"] = seed
-                    else:
-                        if "scenario_cfg" in sig.parameters and scenario_cfg is not None:
-                            kwargs["scenario_cfg"] = dict(scenario_cfg) if isinstance(scenario_cfg, Mapping) else scenario_cfg
-                        if "seed" in sig.parameters:
-                            kwargs["seed"] = seed
-                    s_res = chosen_sim(source, **kwargs)
-                    s_ok, s_diag, s_meta = _interpret_sim_result(s_res)
-                except Exception as exc:
-                    s_ok, s_diag, s_meta = False, f"sim_exception:{type(exc).__name__}:{exc}", {}
-                sim_metrics.append({"seed": seed, "ok": s_ok, "diagnostic": s_diag, **s_meta})
-                if s_ok:
-                    passes += 1
-                else:
-                    failures.append(f"seed={seed}:{s_diag}")
+            sig = inspect.signature(chosen_sim)
 
-            all_pass = passes == len(seed_list)
+            if mode == "flight":
+                target_phases: List[Optional[str]] = (
+                    list(phases) if phases else ([phase] if phase is not None else [None])
+                )
+                metrics["phases_tested"] = [p or "ascent" for p in target_phases]
+                for ph in target_phases:
+                    for seed in seed_list:
+                        total_runs += 1
+                        try:
+                            kwargs: Dict[str, Any] = {}
+                            if sim_kwargs:
+                                for k, v in sim_kwargs.items():
+                                    if k in sig.parameters:
+                                        kwargs[k] = v
+                            if "phase" in sig.parameters and ph is not None:
+                                kwargs["phase"] = ph
+                            if "vehicle_cfg" in sig.parameters:
+                                if vehicle_cfg is not None:
+                                    kwargs["vehicle_cfg"] = (
+                                        dict(vehicle_cfg) if isinstance(vehicle_cfg, Mapping) else vehicle_cfg
+                                    )
+                                elif ph is not None:
+                                    kwargs["vehicle_cfg"] = self._default_vehicle_for_phase(ph)
+                            if ph == "powered_descent" and "body_id" in sig.parameters and "body_id" not in kwargs:
+                                kwargs["body_id"] = "moon"
+                            if ph == "atmospheric_reentry" and "entry_fpa_deg" in sig.parameters and "entry_fpa_deg" not in kwargs:
+                                kwargs["entry_fpa_deg"] = -2.8
+                            if "dispersion_seed" in sig.parameters:
+                                kwargs["dispersion_seed"] = seed
+                            elif "seed" in sig.parameters:
+                                kwargs["seed"] = seed
+                            elif "weather_seed" in sig.parameters:
+                                kwargs["weather_seed"] = seed
+                            s_res = chosen_sim(source, **kwargs)
+                            s_ok, s_diag, s_meta = _interpret_sim_result(s_res)
+                        except Exception as exc:
+                            s_ok, s_diag, s_meta = False, f"sim_exception:{type(exc).__name__}:{exc}", {}
+                        sim_metrics.append({"phase": ph or "ascent", "seed": seed, "ok": s_ok, "diagnostic": s_diag, **s_meta})
+                        if s_ok:
+                            passes += 1
+                        else:
+                            failures.append(f"phase={ph or 'ascent'},seed={seed}:{s_diag}")
+            else:
+                if isinstance(scenario_cfg, Sequence) and not isinstance(scenario_cfg, (str, bytes)):
+                    scenario_list: List[Any] = list(scenario_cfg)
+                else:
+                    scenario_list = [scenario_cfg]
+                metrics["scenarios_tested"] = [
+                    str(sc) if sc is not None else "lunar_night" for sc in scenario_list
+                ]
+                for sc in scenario_list:
+                    for seed in seed_list:
+                        total_runs += 1
+                        try:
+                            kwargs = {}
+                            if sim_kwargs:
+                                for k, v in sim_kwargs.items():
+                                    if k in sig.parameters:
+                                        kwargs[k] = v
+                            if "scenario_cfg" in sig.parameters and sc is not None:
+                                kwargs["scenario_cfg"] = dict(sc) if isinstance(sc, Mapping) else sc
+                            if "seed" in sig.parameters:
+                                kwargs["seed"] = seed
+                            s_res = chosen_sim(source, **kwargs)
+                            s_ok, s_diag, s_meta = _interpret_sim_result(s_res)
+                        except Exception as exc:
+                            s_ok, s_diag, s_meta = False, f"sim_exception:{type(exc).__name__}:{exc}", {}
+                        sim_metrics.append({"scenario": sc or "lunar_night", "seed": seed, "ok": s_ok, "diagnostic": s_diag, **s_meta})
+                        if s_ok:
+                            passes += 1
+                        else:
+                            failures.append(f"scenario={sc or 'lunar_night'},seed={seed}:{s_diag}")
+
+            all_pass = total_runs > 0 and passes == total_runs
             metrics["sim_runs"] = sim_metrics
-            metrics["sim_pass_rate"] = passes / float(max(1, len(seed_list)))
+            metrics["sim_pass_rate"] = passes / float(max(1, total_runs))
             verdicts.append(
                 CriterionVerdict(
                     name="rk4_dispersion_pass" if mode == "flight" else "site_fdir_survival",
                     met=all_pass,
-                    evidence=f"Passed {passes}/{len(seed_list)} physics twin runs."
+                    evidence=f"Passed {passes}/{total_runs} physics twin runs."
                     if all_pass
-                    else f"Passed {passes}/{len(seed_list)} runs; failures: {'; '.join(failures[:3])}",
+                    else f"Passed {passes}/{total_runs} runs; failures: {'; '.join(failures[:3])}",
                     remediation=""
                     if all_pass
                     else f"Tune guidance/FDIR margins to pass all dispersion seeds ({failures[0]}).",
@@ -945,6 +1189,43 @@ class OutcomeGrader:
             feedback=feedback,
             metrics=metrics,
         )
+
+    @staticmethod
+    def _default_vehicle_for_phase(phase: str) -> Any:
+        try:
+            from . import rk4_twin
+
+            if phase == "powered_descent":
+                return rk4_twin.LUNAR_LANDER_CFG
+            if phase == "orbital_docking":
+                return rk4_twin.VACUUM_TUG_CFG
+            if phase == "atmospheric_reentry":
+                return rk4_twin.VehicleConfig(
+                    name="reentry_capsule_mk1",
+                    stages=(
+                        rk4_twin.StageConfig(
+                            name="Deorbit-S1",
+                            propellant="methalox",
+                            propellant_mass_t=4.0,
+                            engine_count=2,
+                            thrust_per_engine_kn=120.0,
+                            nozzle_expansion_ratio=40.0,
+                            reusable=True,
+                            vacuum_built=True,
+                        ),
+                    ),
+                    fairing_diameter_m=3.6,
+                    fairing_length_m=5.0,
+                    has_fairing=False,
+                    bus_dry_mass_t=2.5,
+                    heatshield_diameter_m=4.2,
+                    ablator_mass_t=1.2,
+                    lift_to_drag=0.35,
+                    has_chutes=True,
+                )
+            return rk4_twin.STARTER_LIFTER_MK1_CFG
+        except Exception:
+            return None
 
     def grade_action_batch(
         self,
@@ -1035,7 +1316,7 @@ class OutcomeGrader:
                 if not (0.0 <= az <= 360.0):
                     astro_errors.append(f"[{idx}:launch_transit] launch_azimuth_deg={az} out of [0, 360]")
                 elif min_az is not None and max_az is not None:
-                    if not (float(min_az) <= az <= float(max_az)):
+                    if not astro._azimuth_in_corridor(az, float(min_az), float(max_az)):
                         astro_errors.append(
                             f"[{idx}:launch_transit] launch_azimuth_deg={az} outside corridor [{min_az}, {max_az}]"
                         )
@@ -1058,12 +1339,7 @@ class OutcomeGrader:
 
         # 4. Weather and financial safety invariants
         safety_errors: List[str] = []
-        weather = (
-            state_snapshot.get("home_weather", {})
-            if isinstance(state_snapshot, Mapping) and isinstance(state_snapshot.get("home_weather"), Mapping)
-            else {}
-        )
-        clearance = str(weather.get("clearance", "clear")).lower()
+        clearance = _extract_weather_clearance(state_snapshot)
         cash_usd = (
             float(state_snapshot.get("cash_usd", state_snapshot.get("cash", 4_000_000.0)))
             if isinstance(state_snapshot, Mapping)
@@ -1202,8 +1478,11 @@ class OutcomeGrader:
         source: str,
         *,
         mode: Literal["flight", "site"] = "flight",
-        vehicle_cfg: Optional[Mapping[str, Any]] = None,
-        scenario_cfg: Optional[Mapping[str, Any]] = None,
+        phase: Optional[str] = None,
+        phases: Optional[Sequence[str]] = None,
+        vehicle_cfg: Optional[Any] = None,
+        scenario_cfg: Optional[Any] = None,
+        sim_kwargs: Optional[Mapping[str, Any]] = None,
         seeds: Sequence[int] = (0, 1, 2),
         linter_fn: Optional[Callable[..., Any]] = None,
         sim_fn: Optional[Callable[..., Any]] = None,
@@ -1211,11 +1490,15 @@ class OutcomeGrader:
     ) -> GradeVerdict:
         """Async wrapper combining deterministic VM/RK4 grading with optional stateless secondary LLM judge."""
         eff_rubric = rubric or (DEFAULT_FLIGHT_VM_RUBRIC if mode == "flight" else DEFAULT_SITE_VM_RUBRIC)
-        base = self.grade_vm_script(
+        base = await asyncio.to_thread(
+            self.grade_vm_script,
             source,
             mode=mode,
+            phase=phase,
+            phases=phases,
             vehicle_cfg=vehicle_cfg,
             scenario_cfg=scenario_cfg,
+            sim_kwargs=sim_kwargs,
             seeds=seeds,
             linter_fn=linter_fn,
             sim_fn=sim_fn,
@@ -1235,6 +1518,54 @@ class OutcomeGrader:
             criteria_results=tuple(verdicts),
             feedback=feedback,
             metrics=dict(base.metrics),
+        )
+
+    async def grade_flight_phases_async(
+        self,
+        source: str,
+        *,
+        phases: Sequence[str] = ALL_FLIGHT_PHASES_5,
+        seeds: Sequence[int] = (0,),
+        vehicle_cfg: Optional[Any] = None,
+        sim_kwargs: Optional[Mapping[str, Any]] = None,
+        linter_fn: Optional[Callable[..., Any]] = None,
+        sim_fn: Optional[Callable[..., Any]] = None,
+        rubric: Optional[OutcomeRubric] = None,
+    ) -> GradeVerdict:
+        """Grade a flight VM script across the specified FlightPhase values (defaults to all 5 phases)."""
+        return await self.grade_vm_script_async(
+            source,
+            mode="flight",
+            phases=phases,
+            vehicle_cfg=vehicle_cfg,
+            sim_kwargs=sim_kwargs,
+            seeds=seeds,
+            linter_fn=linter_fn,
+            sim_fn=sim_fn,
+            rubric=rubric,
+        )
+
+    async def grade_site_scenarios_async(
+        self,
+        source: str,
+        *,
+        scenarios: Sequence[str] = DEFAULT_SITE_SCENARIOS_7,
+        seeds: Sequence[int] = (0,),
+        sim_kwargs: Optional[Mapping[str, Any]] = None,
+        linter_fn: Optional[Callable[..., Any]] = None,
+        sim_fn: Optional[Callable[..., Any]] = None,
+        rubric: Optional[OutcomeRubric] = None,
+    ) -> GradeVerdict:
+        """Grade a site autonomy VM script across all 7 HITL site scenarios by default."""
+        return await self.grade_vm_script_async(
+            source,
+            mode="site",
+            scenario_cfg=tuple(scenarios),
+            sim_kwargs=sim_kwargs,
+            seeds=seeds,
+            linter_fn=linter_fn,
+            sim_fn=sim_fn,
+            rubric=rubric,
         )
 
     async def grade_action_batch_async(
@@ -1724,15 +2055,18 @@ def estimate_token_cost_usd(
     output_tokens: int = 0,
     cache_read_input_tokens: int = 0,
     cache_creation_input_tokens: int = 0,
+    speed: Optional[str] = None,
 ) -> float:
     """Compute list-rate cost in USD matching the Plan-Big-Execute-Small pricing formula."""
     prices = MODEL_PRICING_PER_MTOK.get(model_id, MODEL_PRICING_PER_MTOK[FABLE_52_MODEL])
-    return (
+    base_usd = (
         input_tokens * prices["input"]
         + cache_creation_input_tokens * prices["input"] * 1.25
         + cache_read_input_tokens * prices["cache_read"]
         + output_tokens * prices["output"]
     ) / 1e6
+    mult = 2.0 if str(speed or "").lower() == "fast" else 1.0
+    return base_usd * mult
 
 
 class StrategistCostLedger:
@@ -1755,6 +2089,7 @@ class StrategistCostLedger:
         output_tokens: int = 0,
         cache_read_input_tokens: int = 0,
         cache_creation_input_tokens: int = 0,
+        speed: Optional[str] = None,
     ) -> float:
         cost = estimate_token_cost_usd(
             model_id,
@@ -1762,6 +2097,7 @@ class StrategistCostLedger:
             output_tokens=output_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
+            speed=speed,
         )
         u = self.tiers.setdefault(tier, TierUsage())
         u.calls += 1
@@ -1804,7 +2140,15 @@ STRATEGIC_DIRECTIVE_SCHEMA: Dict[str, Any] = {
         "handoff_recap": {"type": "string"},
         "recommended_actions": {
             "type": "array",
-            "items": {"type": "object"},
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "params_json": {"type": "string"},
+                },
+                "required": ["kind", "params_json"],
+                "additionalProperties": False,
+            },
         },
         "vm_patches": {
             "type": "array",
@@ -1828,6 +2172,48 @@ STRATEGIC_DIRECTIVE_SCHEMA: Dict[str, Any] = {
     "required": ["summary", "handoff_recap", "recommended_actions"],
     "additionalProperties": False,
 }
+
+
+def _normalize_recommended_actions(raw_items: Any) -> List[Dict[str, Any]]:
+    """Normalize recommended_actions accepting both strict {kind, params_json} envelopes
+    and legacy direct action dicts (used by offline tests / mock planners).
+
+    Fails closed by raising ValueError('out_of_schema:...') on malformed params_json.
+    """
+    if raw_items is None:
+        return []
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        raise ValueError("out_of_schema:recommended_actions_must_be_list")
+
+    normalized: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"out_of_schema:action_{idx}_not_object")
+        raw_kind = item.get("kind")
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise ValueError(f"out_of_schema:action_{idx}_missing_kind")
+        kind = raw_kind.strip()
+
+        if "params_json" in item:
+            raw_params = item["params_json"]
+            if not isinstance(raw_params, str):
+                raise ValueError(f"out_of_schema:action_{idx}_params_json_not_string")
+            try:
+                decoded = json.loads(raw_params) if raw_params.strip() else {}
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ValueError(f"out_of_schema:action_{idx}_invalid_params_json:{exc}") from exc
+            if not isinstance(decoded, Mapping):
+                raise ValueError(f"out_of_schema:action_{idx}_params_json_not_object")
+            merged = dict(decoded)
+            if "kind" in merged and str(merged["kind"]).strip() != kind:
+                raise ValueError(f"out_of_schema:action_{idx}_kind_mismatch")
+            merged["kind"] = kind
+            normalized.append(merged)
+        else:
+            legacy = dict(item)
+            legacy["kind"] = kind
+            normalized.append(legacy)
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -1876,6 +2262,98 @@ class StrategicDirective:
         }
 
 
+def _compact_state_assemblies(raw_assemblies: Any, limit: int = 16) -> List[Dict[str, Any]]:
+    if not isinstance(raw_assemblies, Sequence) or isinstance(raw_assemblies, (str, bytes)):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_assemblies[:limit]:
+        if not isinstance(item, Mapping):
+            continue
+        compact: Dict[str, Any] = {}
+        for k in (
+            "assembly_id",
+            "id",
+            "name",
+            "node_id",
+            "location_node",
+            "destination_node",
+            "status",
+            "state",
+            "in_transit",
+            "mass_t",
+            "dry_mass_t",
+            "fuel_lox_t",
+            "fuel_lh2_t",
+            "fuel_lch4_t",
+            "health",
+        ):
+            if k in item and item[k] is not None:
+                compact[k] = item[k]
+        if isinstance(item.get("propellant"), Mapping):
+            compact["propellant"] = dict(item["propellant"])
+        if isinstance(item.get("modules"), Sequence) and not isinstance(item.get("modules"), (str, bytes)):
+            compact["modules"] = [
+                (m.get("id") or m.get("module_id") or m.get("kind")) if isinstance(m, Mapping) else str(m)
+                for m in item["modules"][:12]
+            ]
+        out.append(compact)
+    return out
+
+
+def _compact_inventories(raw_inv: Any, limit: int = 16) -> Any:
+    if isinstance(raw_inv, Mapping):
+        comp: Dict[str, Any] = {}
+        for node_or_comm, val in list(raw_inv.items())[:limit]:
+            if isinstance(val, Mapping):
+                sub = {str(k): v for k, v in val.items() if v not in (0, 0.0, None)}
+                if sub:
+                    comp[str(node_or_comm)] = sub
+            elif val not in (0, 0.0, None):
+                comp[str(node_or_comm)] = val
+        return comp
+    if isinstance(raw_inv, Sequence) and not isinstance(raw_inv, (str, bytes)):
+        return [dict(x) if isinstance(x, Mapping) else x for x in raw_inv[:limit]]
+    return {}
+
+
+def _compact_named_items(raw_items: Any, limit: int = 16) -> List[Any]:
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        return []
+    out: List[Any] = []
+    for item in raw_items[:limit]:
+        if isinstance(item, Mapping):
+            out.append(
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("source", "telemetry", "booster_telemetry", "raw_json")
+                }
+            )
+        else:
+            out.append(item)
+    return out
+
+
+def _compact_market_snapshot(snap: Any, max_entries: int = 8) -> Optional[Dict[str, Any]]:
+    if not isinstance(snap, Mapping):
+        return None
+    data = snap.get("data") if "data" in snap else snap.get("payload")
+    tick = snap.get("tick")
+    if isinstance(data, Mapping):
+        compact_data: Dict[str, Any] = {}
+        for k, v in data.items():
+            if isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+                compact_data[str(k)] = [
+                    dict(x) if isinstance(x, Mapping) else x for x in v[:max_entries]
+                ]
+            else:
+                compact_data[str(k)] = v
+        return {"tick": tick, "data": compact_data}
+    if isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
+        return {"tick": tick, "data": [dict(x) if isinstance(x, Mapping) else x for x in data[:max_entries]]}
+    return {"tick": tick, "data": data}
+
+
 def distill_store_telemetry(
     store: Any,
     *,
@@ -1890,7 +2368,13 @@ def distill_store_telemetry(
             "tick": 0,
             "cash_usd": 0.0,
             "cursor": {"stream_epoch": 0, "seq": 0},
-            "home_weather": {},
+            "home_weather": {"clearance": "unknown"},
+            "assemblies": [],
+            "inventories": {},
+            "kits": [],
+            "blueprints": [],
+            "market_snapshots": {},
+            "missions": [],
             "recent_flights": [],
             "recent_receipts": [],
             "recent_assays": [],
@@ -1902,12 +2386,18 @@ def distill_store_telemetry(
     if isinstance(store, Mapping):
         digest = copy.deepcopy(dict(store))
         digest["trigger_kind"] = trigger_kind
+        if "home_weather" not in digest:
+            digest["home_weather"] = _extract_home_weather(digest)
         if event_payload is not None:
             digest["event_payload"] = copy.deepcopy(dict(event_payload))
         return digest
 
     latest_state: Dict[str, Any] = {}
-    if hasattr(store, "get_latest_state") and callable(store.get_latest_state):
+    if hasattr(store, "get_merged_company_state") and callable(store.get_merged_company_state):
+        raw_st = store.get_merged_company_state()
+        if isinstance(raw_st, Mapping):
+            latest_state = dict(raw_st)
+    elif hasattr(store, "get_latest_state") and callable(store.get_latest_state):
         raw_st = store.get_latest_state()
         if isinstance(raw_st, Mapping):
             latest_state = dict(raw_st)
@@ -1961,7 +2451,7 @@ def distill_store_telemetry(
 
     recent_assays: List[Dict[str, Any]] = _safe_list("get_assay_discoveries", max_recent)
     recent_events: List[Dict[str, Any]] = _safe_list("get_events", max_recent)
-    home_weather: Dict[str, Any] = dict(latest_state.get("home_weather", {})) if isinstance(latest_state.get("home_weather"), Mapping) else {}
+    home_weather: Dict[str, Any] = _extract_home_weather(latest_state)
     tick = int(latest_state.get("tick", 0) or 0)
     cash_usd = float(latest_state.get("cash_usd", latest_state.get("cash", 0.0)) or 0.0)
 
@@ -1974,14 +2464,35 @@ def distill_store_telemetry(
         if pkt_tick > tick:
             tick = pkt_tick
         if kind == "telemetry_pulse":
-            if "cash" in data:
+            if "cash_usd" in data:
+                cash_usd = float(data["cash_usd"])
+            elif "cash" in data:
                 cash_usd = float(data["cash"])
             if isinstance(data.get("home_weather"), Mapping):
-                home_weather = dict(data["home_weather"])
+                hw = dict(data["home_weather"])
+                hw["clearance"] = str(hw.get("clearance") or hw.get("weather") or "unknown").lower()
+                home_weather = hw
         elif kind == "assay_discovery" and not seen_assays:
             recent_assays.append(dict(data))
         elif kind == "event" and not seen_events:
             recent_events.append(dict(data))
+
+    market_snapshots: Dict[str, Any] = {}
+    if hasattr(store, "get_latest_market_snapshot") and callable(store.get_latest_market_snapshot):
+        for m_kind in ("rfps", "macro", "orderbook"):
+            try:
+                raw_snap = store.get_latest_market_snapshot(m_kind)
+            except Exception:
+                raw_snap = None
+            comp_snap = _compact_market_snapshot(raw_snap, max_entries=max_recent)
+            if comp_snap is not None:
+                market_snapshots[m_kind] = comp_snap
+
+    missions_summary: List[Any] = []
+    if hasattr(store, "list_missions") and callable(store.list_missions):
+        missions_summary = _safe_list("list_missions", max_recent * 2)
+    elif isinstance(latest_state.get("missions"), Sequence) and not isinstance(latest_state.get("missions"), (str, bytes)):
+        missions_summary = _compact_named_items(latest_state.get("missions"), limit=max_recent * 2)
 
     summary_stats: Dict[str, Any] = {}
     if hasattr(store, "summary_stats") and callable(store.summary_stats):
@@ -1997,6 +2508,12 @@ def distill_store_telemetry(
         "home_spaceport_id": latest_state.get("home_spaceport_id"),
         "home_spaceport": latest_state.get("home_spaceport"),
         "home_weather": home_weather,
+        "assemblies": _compact_state_assemblies(latest_state.get("assemblies")),
+        "inventories": _compact_inventories(latest_state.get("inventories")),
+        "kits": _compact_named_items(latest_state.get("kits")),
+        "blueprints": _compact_named_items(latest_state.get("blueprints")),
+        "market_snapshots": market_snapshots,
+        "missions": missions_summary,
         "cursor": cursor_val,
         "store_stats": summary_stats,
         "recent_flights": compact_flights[:max_recent],
@@ -2011,15 +2528,17 @@ class FableStrategist:
     """Asynchronous Claude Fable 5.2 strategist implementing Plan-Big-Execute-Small.
 
     Key operational properties:
-    - Runs ``claude-fable-5-2`` asynchronously on a 15-60 s cadence or immediately on
-      ``crash`` / ``rfp`` / ``assay`` triggers against distilled local SQLite telemetry.
+    - Runs ``claude-fable-5-2`` (or configured ``STRATEGIST_MODEL``) asynchronously on a
+      15-60 s cadence or immediately on ``crash`` / ``rfp`` / ``assay`` triggers against
+      distilled local SQLite telemetry.
     - Never blocks the deterministic 1 s control loop (uses background ``asyncio.Task``
-      and non-blocking ``poll_latest_directive()``).
-    - Enforces Fable 5.2 immutable prefix per session via ``FableSessionState`` and
-      rotates sessions every <= 3 continuation cycles via ``SessionContextManager``
-      seeded from ``VerifiedArchive.top_k(3)``.
+      and non-blocking ``poll_latest_directive()``), with a 1-slot priority trigger queue.
+    - Enforces Fable 5.2 immutable prefix per session via ``FableSessionState``, using
+      long-context ``context_management`` + compaction when enabled (or rotating sessions
+      every <= 3 cycles when compaction is disabled).
     - Grades every proposed action batch and VM patch through stateless ``OutcomeGrader``
-      (and optional ``DurableProxyClient.check_commitments``) before marking verified.
+      (via ``grade_and_revise_async``) and optional ``DurableProxyClient.check_commitments``
+      before marking verified.
     - Defaults to disabled unless both ``ANTHROPIC_API_KEY`` and ``FABLE_ENABLED=true``
       are configured (or offline mock ``transport`` / ``planner_fn`` is injected).
     """
@@ -2027,8 +2546,8 @@ class FableStrategist:
     def __init__(
         self,
         *,
-        model_id: str = FABLE_52_MODEL,
-        fallback_model_id: str = SONNET_55_MODEL,
+        model_id: Optional[str] = None,
+        fallback_model_id: Optional[str] = None,
         worker_model_id: str = SONNET_55_MODEL,
         api_key: Optional[str] = None,
         base_url: str = "https://api.anthropic.com",
@@ -2036,9 +2555,20 @@ class FableStrategist:
         timeout_s: float = 45.0,
         max_session_cost_usd: float = 25.0,
         max_continuation_cycles: int = 3,
+        max_tokens: Optional[int] = None,
         system_prompt: str = FABLE_52_SYSTEM_PROMPT,
         tools: Optional[Sequence[Mapping[str, Any]]] = None,
-        thinking_display: Literal["omitted", "updates", "summarized"] = "updates",
+        thinking_display: Optional[ThinkingDisplayMode] = None,
+        speed: Optional[FableSpeedMode] = None,
+        compaction_enabled: Optional[bool] = None,
+        advisor_tool_enabled: Optional[bool] = None,
+        advisor_tool_model: str = FABLE_52_MODEL,
+        fast_advisor_provider: Optional[FastAdvisorProvider] = None,
+        fast_transport: Optional[httpx.AsyncBaseTransport] = None,
+        auto_failover: bool = True,
+        max_grade_revisions: int = 2,
+        circuit_cooldown_s: float = DEFAULT_CIRCUIT_COOLDOWN_S,
+        event_cooldowns_s: Optional[Mapping[str, float]] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         planner_fn: Optional[Callable[[Dict[str, Any], FableEffort], Awaitable[Dict[str, Any]]]] = None,
         grader: Optional[OutcomeGrader] = None,
@@ -2048,17 +2578,43 @@ class FableStrategist:
         enabled: Optional[bool] = None,
         match_id: str = "spacerace-live",
     ) -> None:
-        self.model_id = str(model_id)
-        self.fallback_model_id = str(fallback_model_id)
+        self.model_id = str(model_id) if model_id is not None else get_strategist_model()
+        self.fallback_model_id = (
+            str(fallback_model_id) if fallback_model_id is not None else get_strategist_fallback_model()
+        )
         self.worker_model_id = str(worker_model_id)
         self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
         self.base_url = base_url.rstrip("/")
         self.interval_s = max(MIN_STRATEGIST_INTERVAL_S, min(MAX_STRATEGIST_INTERVAL_S, float(interval_s)))
         self.timeout_s = max(1.0, float(timeout_s))
+        raw_max_tok = get_fable_max_tokens() if max_tokens is None else int(max_tokens)
+        self.max_tokens = max(MIN_FABLE_MAX_TOKENS, min(MAX_FABLE_MAX_TOKENS, raw_max_tok))
+        self.fallback_max_tokens = max(4096, self.max_tokens // 2)
         self.system_prompt = str(system_prompt)
         self.tools = tuple(copy.deepcopy(dict(t)) for t in (tools or ()))
-        self.thinking_display = thinking_display
+        self.thinking_display: ThinkingDisplayMode = (
+            thinking_display if thinking_display is not None else get_fable_thinking_display()
+        )
+        self.speed_mode: FableSpeedMode = speed if speed is not None else get_fable_speed()
+        self.compaction_enabled: bool = (
+            bool(compaction_enabled) if compaction_enabled is not None else is_fable_compaction_enabled()
+        )
+        self.advisor_tool_enabled: bool = (
+            bool(advisor_tool_enabled) if advisor_tool_enabled is not None else is_fable_advisor_tool_enabled()
+        )
+        self.advisor_tool_model = str(advisor_tool_model)
+        self.fast_advisor_provider: FastAdvisorProvider = (
+            fast_advisor_provider if fast_advisor_provider is not None else get_fast_advisor_provider()
+        )
+        self.auto_failover = bool(auto_failover)
+        self.max_grade_revisions = max(1, min(5, int(max_grade_revisions)))
+        self.circuit_cooldown_s = max(1.0, float(circuit_cooldown_s))
+        self._event_cooldowns_s: Dict[str, float] = dict(DEFAULT_EVENT_COOLDOWNS_S)
+        if event_cooldowns_s:
+            for k, v in event_cooldowns_s.items():
+                self._event_cooldowns_s[str(k)] = max(0.0, float(v))
         self.transport = transport
+        self.fast_transport = fast_transport
         self.planner_fn = planner_fn
         self.grader = grader if grader is not None else OutcomeGrader()
         self.durable_client = durable_client
@@ -2076,34 +2632,57 @@ class FableStrategist:
         self._explicit_enabled = enabled
         self.match_id = str(match_id)
 
-        # Reusable Claude5Client instances from swarm_rocket.advisor (primary + fallback worker)
-        self.primary_client = Claude5Client(
-            model_id=self.model_id,
-            base_url=self.base_url,
-            api_key=self.api_key,
-            effort="high",
-            mode="plan",
-            transport=self.transport,
-            tools=list(self.tools) if self.tools else None,
-        )
-        self.worker_client = Claude5Client(
-            model_id=self.worker_model_id,
-            base_url=self.base_url,
-            api_key=self.api_key,
-            effort="low",
-            mode="plan",
-            transport=self.transport,
-        )
+        eff_tools: List[Dict[str, Any]] = [copy.deepcopy(t) for t in self.tools]
+        if self.advisor_tool_enabled and not any(t.get("type") == "advisor_20260301" for t in eff_tools):
+            from anthropic.types.beta import BetaAdvisorTool20260301Param
+
+            eff_tools.append(
+                dict(
+                    BetaAdvisorTool20260301Param(
+                        type="advisor_20260301",
+                        name="advisor",
+                        model=self.advisor_tool_model,
+                    )
+                )
+            )
+        self._effective_tools: Tuple[Dict[str, Any], ...] = tuple(eff_tools)
+
+        # Opt-in multi-provider fast-lane advisor (OFF by default when FAST_ADVISOR_PROVIDER=none)
+        self.fast_advisor: Optional[Any] = None
+        eff_fast_transport = self.fast_transport if self.fast_transport is not None else self.transport
+        if self.fast_advisor_provider == "jev":
+            self.fast_advisor = TypeSafeJevClient(
+                transport=eff_fast_transport,
+                reversible_min_prob=0.65,
+            )
+        elif self.fast_advisor_provider == "foundry":
+            self.fast_advisor = FoundryDecisionClient(transport=eff_fast_transport)
+        elif self.fast_advisor_provider == "haiku":
+            self.fast_advisor = Claude5Client(
+                model_id=HAIKU_55_MODEL,
+                base_url=self.base_url,
+                api_key=self.api_key,
+                mode="choice",
+                transport=eff_fast_transport,
+                thinking={"type": "disabled"},
+            )
 
         self._session: Optional[FableSessionState] = None
         self._sdk_client: Optional[anthropic.AsyncAnthropic] = None
         self._sdk_loop: Optional[asyncio.AbstractEventLoop] = None
         self._active_task: Optional[asyncio.Task[StrategicDirective]] = None
+        self._pending_trigger: Optional[Dict[str, Any]] = None
         self._completed: List[StrategicDirective] = []
         self._latest_directive: Optional[StrategicDirective] = None
         self._last_trigger_ts: float = 0.0
+        self._last_trigger_ts_by_kind: Dict[str, float] = {}
+        self._last_rfp_ids: Optional[frozenset[str]] = None
+        self._last_now_s: Optional[float] = None
         self._run_seq: int = 0
         self._consecutive_failures: int = 0
+        self._consecutive_api_errors: int = 0
+        self._consecutive_5xx_errors: int = 0
+        self._circuit_open_until_ts: float = 0.0
         self._refusal_count: int = 0
 
     def is_enabled(self) -> bool:
@@ -2142,6 +2721,7 @@ class FableStrategist:
         return self._sdk_client
 
     async def aclose(self) -> None:
+        self._pending_trigger = None
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
             try:
@@ -2152,8 +2732,8 @@ class FableStrategist:
             await self._sdk_client.close()
             self._sdk_client = None
             self._sdk_loop = None
-        await self.primary_client.aclose()
-        await self.worker_client.aclose()
+        if self.fast_advisor is not None and hasattr(self.fast_advisor, "aclose"):
+            await self.fast_advisor.aclose()
         if self.durable_client is not None:
             await self.durable_client.aclose()
 
@@ -2163,17 +2743,98 @@ class FableStrategist:
             self._session = FableSessionState(
                 session_id=f"fable-sess-{self._run_seq + 1}",
                 system_prompt=self.system_prompt,
-                tools=self.tools,
+                tools=self._effective_tools,
                 model_id=self.model_id,
                 thinking_display=self.thinking_display,
             )
         self._session.inject_instruction(instruction)
+
+    def _effective_speed_for_trigger(self, trigger_kind: TriggerKind) -> FableSpeedMode:
+        if self.speed_mode == "fast" and trigger_kind in ("crash", "rfp"):
+            return "fast"
+        return "standard"
+
+    def _extract_rfp_ids(self, event_payload: Optional[Mapping[str, Any]]) -> Optional[frozenset[str]]:
+        if not isinstance(event_payload, Mapping):
+            return None
+        raw = event_payload.get("rfp_ids")
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            ids = frozenset(str(x) for x in raw if x is not None and str(x))
+            return ids if ids else None
+        if event_payload.get("rfp_id"):
+            return frozenset({str(event_payload["rfp_id"])})
+        return None
+
+    def _check_cooldown_only(
+        self,
+        *,
+        now_s: Optional[float],
+        event_kind: TriggerKind,
+        event_payload: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[bool, str]:
+        now = time.monotonic() if now_s is None else float(now_s)
+        if event_kind == "periodic":
+            last_ts = self._last_trigger_ts_by_kind.get("periodic")
+            if last_ts is not None and (now - last_ts) < self.interval_s:
+                return False, "cooldown"
+            return True, "periodic_interval"
+
+        if event_kind == "rfp":
+            rfp_ids = self._extract_rfp_ids(event_payload)
+            if rfp_ids is not None and rfp_ids != self._last_rfp_ids:
+                return True, f"event_trigger:{event_kind}"
+
+        cd = self._event_cooldowns_s.get(event_kind, 0.0)
+        last_ts = self._last_trigger_ts_by_kind.get(event_kind)
+        if last_ts is not None and cd > 0.0 and (now - last_ts) < cd:
+            return False, "cooldown"
+        return True, f"event_trigger:{event_kind}"
+
+    def _record_api_outcome(
+        self,
+        error_code: Optional[str],
+        *,
+        now_s: Optional[float] = None,
+    ) -> None:
+        if error_code is None:
+            self._consecutive_api_errors = 0
+            self._consecutive_5xx_errors = 0
+            self._circuit_open_until_ts = 0.0
+            return
+
+        if error_code in ("http_400", "http_401"):
+            self.kill_switch.tripped = True
+            self.kill_switch.trip_reason = f"fatal_api_error:{error_code}"
+
+        is_5xx = error_code in ("http_500", "http_529") or (
+            error_code.startswith("http_5") and len(error_code) == 8 and error_code[5:].isdigit()
+        )
+        if is_5xx:
+            self._consecutive_5xx_errors += 1
+            if self._consecutive_5xx_errors >= 3 and not self.kill_switch.tripped:
+                self.kill_switch.tripped = True
+                self.kill_switch.trip_reason = f"consecutive_server_errors:{error_code}"
+        else:
+            self._consecutive_5xx_errors = 0
+
+        is_api_err = (
+            error_code in ("http_400", "http_401", "http_403", "http_429", "timeout")
+            or error_code.startswith("http_5")
+            or error_code.startswith("transport_error")
+        )
+        if is_api_err:
+            self._consecutive_api_errors += 1
+            if self._consecutive_api_errors >= 3:
+                base_now = self._last_now_s if self._last_now_s is not None else time.monotonic()
+                now = float(now_s) if now_s is not None else base_now
+                self._circuit_open_until_ts = now + self.circuit_cooldown_s
 
     def should_trigger(
         self,
         *,
         now_s: Optional[float] = None,
         event_kind: Optional[TriggerKind] = None,
+        event_payload: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[bool, str]:
         """Check whether a new asynchronous Fable 5.2 run should be launched now."""
         if not self.is_enabled():
@@ -2182,25 +2843,51 @@ class FableStrategist:
             return False, f"kill_switch:{self.kill_switch.trip_reason}"
         if self.cost_ledger.budget_exhausted:
             return False, "session_budget_exhausted"
+
+        now = time.monotonic() if now_s is None else float(now_s)
+        if self._circuit_open_until_ts > 0.0:
+            if now < self._circuit_open_until_ts:
+                return False, "circuit_open"
+            self._circuit_open_until_ts = 0.0
+            self._consecutive_api_errors = 0
+
         if self._active_task is not None and not self._active_task.done():
             return False, "in_flight"
 
-        if event_kind in ("crash", "rfp", "assay", "manual"):
-            return True, f"event_trigger:{event_kind}"
+        eff_kind: TriggerKind = event_kind or "periodic"
+        return self._check_cooldown_only(
+            now_s=now,
+            event_kind=eff_kind,
+            event_payload=event_payload,
+        )
 
-        now = time.monotonic() if now_s is None else float(now_s)
-        if self._last_trigger_ts == 0.0 or (now - self._last_trigger_ts) >= self.interval_s:
-            return True, "periodic_interval"
-        return False, "cooldown"
+    def _build_context_management(self, thinking_cfg: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not self.compaction_enabled:
+            return None
+        edits: List[Dict[str, Any]] = []
+        if not isinstance(thinking_cfg, Mapping) or thinking_cfg.get("type") != "disabled":
+            edits.append(
+                {
+                    "type": "clear_thinking_20251015",
+                    "keep": {"type": "thinking_turns", "value": 2},
+                }
+            )
+        edits.append({"type": "clear_tool_uses_20250919"})
+        edits.append({"type": "compact_20260112"})
+        return {"edits": edits}
 
     async def _call_messages_api(
         self,
         payload: Dict[str, Any],
         *,
         tier: Literal["orchestrator", "worker", "grader"] = "orchestrator",
+        trigger_kind: TriggerKind = "periodic",
+        speed: Optional[str] = None,
+        record_errors: bool = True,
     ) -> Tuple[Dict[str, Any], float]:
         t0 = time.perf_counter()
         client = self._get_anthropic_client()
+        eff_speed = speed or payload.get("speed")
         create_kwargs: Dict[str, Any] = {
             "model": payload["model"],
             "max_tokens": payload["max_tokens"],
@@ -2211,31 +2898,84 @@ class FableStrategist:
         for opt_key in ("output_config", "system", "tools", "tool_choice", "cache_control"):
             if opt_key in payload:
                 create_kwargs[opt_key] = payload[opt_key]
+        if eff_speed == "fast":
+            create_kwargs["speed"] = "fast"
+
+        ctx_mgmt = payload.get("context_management")
+        if ctx_mgmt is None:
+            ctx_mgmt = self._build_context_management(payload.get("thinking"))
+        if ctx_mgmt is not None:
+            create_kwargs["context_management"] = ctx_mgmt
+
+        # Merge ALL active beta flags into a single betas=[...] kwarg; NEVER pass extra_headers["anthropic-beta"].
+        active_betas: List[str] = []
         if isinstance(payload.get("thinking"), Mapping) and payload["thinking"].get("display") == "updates":
-            create_kwargs["extra_headers"] = {"anthropic-beta": "thinking-display-updates-2026-08-18"}
+            active_betas.append("thinking-display-updates-2026-08-18")
+        if isinstance(ctx_mgmt, Mapping):
+            edits = ctx_mgmt.get("edits")
+            if isinstance(edits, Sequence) and any(
+                isinstance(e, Mapping) and e.get("type") == "compact_20260112" for e in edits
+            ):
+                if "compact-2026-01-12" not in active_betas:
+                    active_betas.append("compact-2026-01-12")
+            if "context-management-2025-06-27" not in active_betas:
+                active_betas.append("context-management-2025-06-27")
+        tools_list = payload.get("tools")
+        has_advisor_tool = self.advisor_tool_enabled or (
+            isinstance(tools_list, Sequence)
+            and any(isinstance(t, Mapping) and t.get("type") == "advisor_20260301" for t in tools_list)
+        )
+        if has_advisor_tool and "advisor-tool-2026-03-01" not in active_betas:
+            active_betas.append("advisor-tool-2026-03-01")
+        if eff_speed == "fast" and "fast-mode-2026-02-01" not in active_betas:
+            active_betas.append("fast-mode-2026-02-01")
+        if active_betas:
+            create_kwargs["betas"] = active_betas
 
         try:
-            raw_resp = await client.messages.with_raw_response.create(**create_kwargs)
+            raw_resp = await client.beta.messages.with_raw_response.create(**create_kwargs)
             body = await raw_resp.json()
-        except anthropic.APITimeoutError:
+        except (anthropic.APITimeoutError, httpx.TimeoutException, httpx2.TimeoutException, asyncio.TimeoutError):
             elapsed = (time.perf_counter() - t0) * 1000.0
             self.kill_switch.record(latency_ms=elapsed, deadline_ms=self.timeout_s * 1000.0, is_timeout_or_429=True)
+            if record_errors:
+                self._record_api_outcome("timeout")
             return {"ok": False, "error_code": "timeout"}, elapsed
         except anthropic.RateLimitError:
             elapsed = (time.perf_counter() - t0) * 1000.0
             self.kill_switch.record(latency_ms=elapsed, deadline_ms=self.timeout_s * 1000.0, is_timeout_or_429=True)
+            if record_errors:
+                self._record_api_outcome("http_429")
             return {"ok": False, "error_code": "http_429"}, elapsed
         except anthropic.APIStatusError as exc:
             elapsed = (time.perf_counter() - t0) * 1000.0
+            err_code = f"http_{exc.status_code}"
             self.kill_switch.record(
                 latency_ms=elapsed,
                 deadline_ms=self.timeout_s * 1000.0,
                 is_timeout_or_429=(exc.status_code == 429),
             )
-            return {"ok": False, "error_code": f"http_{exc.status_code}"}, elapsed
+            if record_errors:
+                self._record_api_outcome(err_code)
+            return {"ok": False, "error_code": err_code}, elapsed
+        except anthropic.APIConnectionError as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            cause = getattr(exc, "__cause__", None)
+            if isinstance(cause, (httpx.TimeoutException, httpx2.TimeoutException, asyncio.TimeoutError)):
+                self.kill_switch.record(latency_ms=elapsed, deadline_ms=self.timeout_s * 1000.0, is_timeout_or_429=True)
+                if record_errors:
+                    self._record_api_outcome("timeout")
+                return {"ok": False, "error_code": "timeout"}, elapsed
+            err_code = f"transport_error:{type(exc).__name__}"
+            if record_errors:
+                self._record_api_outcome(err_code)
+            return {"ok": False, "error_code": err_code}, elapsed
         except Exception as exc:
             elapsed = (time.perf_counter() - t0) * 1000.0
-            return {"ok": False, "error_code": f"transport_error:{type(exc).__name__}"}, elapsed
+            err_code = f"transport_error:{type(exc).__name__}"
+            if record_errors:
+                self._record_api_outcome(err_code)
+            return {"ok": False, "error_code": err_code}, elapsed
 
         elapsed = (time.perf_counter() - t0) * 1000.0
         parsed = extract_fable_response(body)
@@ -2246,6 +2986,7 @@ class FableStrategist:
             output_tokens=parsed["output_tokens"],
             cache_read_input_tokens=parsed["cache_read_input_tokens"],
             cache_creation_input_tokens=parsed["cache_creation_input_tokens"],
+            speed=eff_speed,
         )
         self.kill_switch.record(
             latency_ms=elapsed,
@@ -2253,7 +2994,29 @@ class FableStrategist:
             is_timeout_or_429=False,
             model_correct=parsed["ok"],
         )
+        if record_errors and parsed["ok"]:
+            self._record_api_outcome(None)
         return parsed, elapsed
+
+    async def triage_fast_choice(
+        self,
+        obs: Observation,
+        *,
+        timeout_ms: int = 800,
+    ) -> Optional[Dict[str, Any]]:
+        """Invoke opt-in FAST_ADVISOR_PROVIDER (jev/foundry/haiku) for rapid discrete System-1 triage."""
+        if self.fast_advisor is None:
+            return None
+        res = await self.fast_advisor.advise(obs, timeout_ms)
+        if res.input_tokens or res.output_tokens or res.ok:
+            self.cost_ledger.record(
+                "worker",
+                res.resolved_model_id or getattr(self.fast_advisor, "model_id", HAIKU_55_MODEL),
+                input_tokens=int(res.input_tokens or 0),
+                output_tokens=int(res.output_tokens or 0),
+                cache_read_input_tokens=int(res.cached_input_tokens or 0),
+            )
+        return res.to_dict()
 
     def _objective_for_trigger(self, trigger_kind: TriggerKind) -> str:
         mapping = {
@@ -2283,15 +3046,238 @@ class FableStrategist:
 
     def _ensure_session(self) -> Tuple[FableSessionState, List[Dict[str, Any]]]:
         ctx = self.session_ctx.begin_cycle("fable_strategist", match_id=self.match_id)
-        if ctx["reset"] or self._session is None:
+        if self._session is None or (not self.compaction_enabled and ctx["reset"]):
             self._session = FableSessionState(
                 session_id=f"fable-s{ctx['reset_count']}-{self._run_seq + 1}",
                 system_prompt=self.system_prompt,
-                tools=self.tools,
+                tools=self._effective_tools,
                 model_id=self.model_id,
                 thinking_display=self.thinking_display,
             )
         return self._session, list(ctx.get("top_k_context", []))
+
+    def _build_fallback_payload(
+        self,
+        *,
+        user_turn_data: Mapping[str, Any],
+        system_blocks: Sequence[Mapping[str, Any]],
+        tools_list: Sequence[Mapping[str, Any]],
+        max_tokens: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        fb_tools = list(tools_list) if tools_list else None
+        fb_thinking = _select_thinking_for_model(
+            self.fallback_model_id,
+            has_tools=bool(fb_tools),
+            thinking_display=self.thinking_display,
+        )
+        return build_claude5_payload(
+            model=self.fallback_model_id,
+            messages=[{"role": "user", "content": json.dumps(user_turn_data, sort_keys=True)}],
+            max_tokens=max_tokens if max_tokens is not None else self.fallback_max_tokens,
+            output_schema=STRATEGIC_DIRECTIVE_SCHEMA,
+            effort="medium",
+            thinking=fb_thinking,
+            system=list(system_blocks),
+            tools=fb_tools,
+            cache_control={"type": "ephemeral"},
+        )
+
+    async def _invoke_planner_turn(
+        self,
+        *,
+        session: FableSessionState,
+        user_turn_data: Dict[str, Any],
+        effort: FableEffort,
+        trigger_kind: TriggerKind,
+        now_s: Optional[float],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], str, List[str], Optional[str], float]:
+        """Run one planner/LLM turn (with max_tokens retry and 429/5xx/timeout/refusal failover)."""
+        provider_ms = 0.0
+        resolved_model = self.model_id
+        progress_updates: List[str] = []
+        refusal_category: Optional[str] = None
+        parsed_json: Optional[Dict[str, Any]] = None
+        error_code: Optional[str] = None
+
+        if self.planner_fn is not None:
+            t0 = time.perf_counter()
+            try:
+                raw_out = await self.planner_fn(user_turn_data, effort)
+                provider_ms = (time.perf_counter() - t0) * 1000.0
+                if isinstance(raw_out, Mapping):
+                    parsed_json = dict(raw_out)
+                    session.append_assistant_turn(json.dumps(parsed_json, sort_keys=True))
+                else:
+                    error_code = "out_of_schema"
+            except Exception as exc:
+                provider_ms = (time.perf_counter() - t0) * 1000.0
+                error_code = f"planner_error:{type(exc).__name__}"
+            return parsed_json, error_code, resolved_model, progress_updates, refusal_category, provider_ms
+
+        eff_speed = self._effective_speed_for_trigger(trigger_kind)
+        payload = session.build_payload(
+            effort=effort,
+            max_tokens=self.max_tokens,
+            output_schema=STRATEGIC_DIRECTIVE_SCHEMA,
+            cache_control={"type": "ephemeral"},
+            speed="fast" if eff_speed == "fast" else None,
+        )
+        resp, provider_ms = await self._call_messages_api(
+            payload,
+            tier="orchestrator",
+            trigger_kind=trigger_kind,
+            speed=eff_speed,
+            record_errors=False,
+        )
+        resolved_model = str(resp.get("resolved_model_id", self.model_id))
+        progress_updates = list(resp.get("progress_updates", []))
+
+        # Handle max_tokens truncation: roll back unanswered turn, record error_code, and retry once
+        if resp.get("stop_reason") == "max_tokens" or resp.get("error_code") == "max_tokens_truncated":
+            session.rollback_unanswered_user_turn()
+            error_code = "max_tokens_truncated"
+            if not self.cost_ledger.budget_exhausted:
+                if self.max_tokens < 16384:
+                    retry_budget = min(16384, max(4096, self.max_tokens * 2))
+                    session.append_user_turn(user_turn_data)
+                    retry_payload = session.build_payload(
+                        effort=effort,
+                        max_tokens=retry_budget,
+                        output_schema=STRATEGIC_DIRECTIVE_SCHEMA,
+                        cache_control={"type": "ephemeral"},
+                        speed="fast" if eff_speed == "fast" else None,
+                    )
+                    retry_resp, retry_ms = await self._call_messages_api(
+                        retry_payload,
+                        tier="orchestrator",
+                        trigger_kind=trigger_kind,
+                        speed=eff_speed,
+                        record_errors=False,
+                    )
+                    provider_ms += retry_ms
+                    if retry_resp.get("ok") and retry_resp.get("text"):
+                        resp = retry_resp
+                        resolved_model = str(retry_resp.get("resolved_model_id", self.model_id))
+                        progress_updates = list(retry_resp.get("progress_updates", []))
+                        error_code = None
+                    else:
+                        session.rollback_unanswered_user_turn()
+                        if retry_resp.get("stop_reason") == "max_tokens":
+                            error_code = "max_tokens_truncated"
+                        else:
+                            error_code = str(retry_resp.get("error_code") or "max_tokens_truncated")
+                elif self.auto_failover and self.fallback_model_id and self.fallback_model_id != self.model_id:
+                    self._session = None
+                    fb_payload = self._build_fallback_payload(
+                        user_turn_data=user_turn_data,
+                        system_blocks=session.system_blocks,
+                        tools_list=session.tools_list,
+                        max_tokens=max(4096, self.fallback_max_tokens),
+                    )
+                    fb_resp, fb_ms = await self._call_messages_api(
+                        fb_payload,
+                        tier="worker",
+                        trigger_kind=trigger_kind,
+                        speed="standard",
+                        record_errors=False,
+                    )
+                    provider_ms += fb_ms
+                    if fb_resp.get("ok") and fb_resp.get("text"):
+                        resp = fb_resp
+                        resolved_model = str(fb_resp.get("resolved_model_id", self.fallback_model_id))
+                        progress_updates = list(fb_resp.get("progress_updates", []))
+                        error_code = None
+
+        # Handle refusal / 429 / 5xx / timeout failover to fallback_model_id (STRATEGIST_FALLBACK_MODEL)
+        raw_err = str(resp.get("error_code") or "")
+        is_failover_err = (
+            raw_err in ("refusal", "http_429", "timeout")
+            or raw_err.startswith("http_5")
+        )
+        if error_code is None and is_failover_err:
+            if raw_err == "refusal":
+                self._refusal_count += 1
+                refusal_category = resp.get("refusal_category")
+            if (
+                self.auto_failover
+                and self.fallback_model_id
+                and self.fallback_model_id != self.model_id
+                and not self.cost_ledger.budget_exhausted
+            ):
+                session.rollback_unanswered_user_turn()
+                self._session = None
+                fb_payload = self._build_fallback_payload(
+                    user_turn_data=user_turn_data,
+                    system_blocks=session.system_blocks,
+                    tools_list=session.tools_list,
+                )
+                fb_resp, fb_ms = await self._call_messages_api(
+                    fb_payload,
+                    tier="worker",
+                    trigger_kind=trigger_kind,
+                    speed="standard",
+                    record_errors=False,
+                )
+                provider_ms += fb_ms
+                if fb_resp.get("ok") and fb_resp.get("text"):
+                    resp = fb_resp
+                    resolved_model = str(fb_resp.get("resolved_model_id", self.fallback_model_id))
+                    if fb_resp.get("progress_updates"):
+                        progress_updates = list(fb_resp.get("progress_updates", []))
+                else:
+                    if raw_err == "refusal":
+                        error_code = f"refusal:{refusal_category}"
+                    else:
+                        error_code = str(fb_resp.get("error_code") or raw_err or "provider_error")
+
+        if error_code is None:
+            if not resp.get("ok") or not resp.get("text"):
+                session.rollback_unanswered_user_turn()
+                error_code = str(resp.get("error_code") or "provider_error")
+            else:
+                self._record_api_outcome(None, now_s=now_s)
+                if self._session is session:
+                    raw_blocks = resp.get("raw_content") or [{"type": "text", "text": resp["text"]}]
+                    session.append_assistant_turn(raw_blocks)
+                try:
+                    cand = json.loads(resp["text"])
+                    if isinstance(cand, Mapping):
+                        parsed_json = dict(cand)
+                    else:
+                        error_code = "out_of_schema"
+                except json.JSONDecodeError:
+                    error_code = "out_of_schema"
+
+        if error_code is not None:
+            api_err_code = resp.get("error_code") if error_code.startswith("refusal:") else error_code
+            self._record_api_outcome(api_err_code, now_s=now_s)
+
+        return parsed_json, error_code, resolved_model, progress_updates, refusal_category, provider_ms
+
+    async def _grade_vm_patch(self, patch: Mapping[str, Any]) -> GradeVerdict:
+        p_mode: Literal["flight", "site"] = "site" if patch.get("mode") == "site" else "flight"
+        source = str(patch.get("source", ""))
+        if p_mode == "site":
+            return await self.grader.grade_vm_script_async(
+                source,
+                mode="site",
+                scenario_cfg=DEFAULT_SITE_SCENARIOS_7,
+                seeds=(0,),
+            )
+        raw_phase = str(patch.get("phase") or "").strip().lower()
+        if raw_phase == "all":
+            return await self.grader.grade_flight_phases_async(
+                source,
+                phases=ALL_FLIGHT_PHASES_5,
+                seeds=(0,),
+            )
+        eff_phase = raw_phase if raw_phase in ALL_FLIGHT_PHASES_5 else "ascent"
+        return await self.grader.grade_vm_script_async(
+            source,
+            mode="flight",
+            phase=eff_phase,
+            seeds=(0,),
+        )
 
     async def run_once(
         self,
@@ -2305,7 +3291,14 @@ class FableStrategist:
         """Execute one complete Plan-Big-Execute-Small strategic cycle with stateless OutcomeGrader verification."""
         self._run_seq += 1
         directive_id = f"dir-{self._run_seq:04d}-{trigger_kind}"
-        self._last_trigger_ts = time.monotonic() if now_s is None else float(now_s)
+        eff_now = time.monotonic() if now_s is None else float(now_s)
+        self._last_now_s = float(now_s) if now_s is not None else None
+        self._last_trigger_ts = eff_now
+        self._last_trigger_ts_by_kind[trigger_kind] = eff_now
+        if trigger_kind == "rfp":
+            rfp_ids = self._extract_rfp_ids(event_payload)
+            if rfp_ids is not None:
+                self._last_rfp_ids = rfp_ids
 
         # Execute Small: distill compact telemetry from local SQLite store ($0 DSN)
         digest = distill_store_telemetry(store, trigger_kind=trigger_kind, event_payload=event_payload)
@@ -2329,87 +3322,53 @@ class FableStrategist:
                 error_code="fable_disabled",
             )
 
+        fast_hint: Optional[Dict[str, Any]] = None
+        if self.fast_advisor is not None:
+            raw_opts = None
+            if isinstance(event_payload, Mapping) and isinstance(event_payload.get("legal_options"), Sequence):
+                raw_opts = event_payload.get("legal_options")
+            elif isinstance(digest.get("legal_options"), Sequence):
+                raw_opts = digest.get("legal_options")
+            if raw_opts and not isinstance(raw_opts, (str, bytes)):
+                try:
+                    triage_obs = Observation(
+                        fixture_id=self.match_id,
+                        revision=tick,
+                        remaining_time_s=30.0,
+                        phase=trigger_kind,
+                        state=dict(digest),
+                        legal_options=[str(o) for o in raw_opts],
+                        deadline_ms=800,
+                    )
+                    fast_hint = await self.triage_fast_choice(triage_obs, timeout_ms=800)
+                except Exception:
+                    fast_hint = None
+
         session, top_k_ctx = self._ensure_session()
+        extra_turn_instructions: Optional[List[str]] = None
+        if fast_hint is not None and fast_hint.get("ok"):
+            extra_turn_instructions = [
+                f"Fast-lane advisor hint ({fast_hint.get('source')}): choice={fast_hint.get('choice')} conf={fast_hint.get('confidence')}"
+            ]
         user_turn_data = build_fable_user_turn(
             digest,
             trigger_kind=trigger_kind,
             objective=self._objective_for_trigger(trigger_kind),
             verified_top_k=top_k_ctx,
+            additional_instructions=extra_turn_instructions,
         )
         session.append_user_turn(user_turn_data)
 
-        # Plan Big: invoke custom planner_fn or Claude Fable 5.2 via API 2026-10-21
-        provider_ms = 0.0
-        resolved_model = self.model_id
-        progress_updates: List[str] = []
-        refusal_category: Optional[str] = None
-        parsed_json: Optional[Dict[str, Any]] = None
-        error_code: Optional[str] = None
-
-        if self.planner_fn is not None:
-            t0 = time.perf_counter()
-            try:
-                raw_out = await self.planner_fn(user_turn_data, effort)
-                provider_ms = (time.perf_counter() - t0) * 1000.0
-                if isinstance(raw_out, Mapping):
-                    parsed_json = dict(raw_out)
-                    session.append_assistant_turn(json.dumps(parsed_json, sort_keys=True))
-                else:
-                    error_code = "out_of_schema"
-            except Exception as exc:
-                provider_ms = (time.perf_counter() - t0) * 1000.0
-                error_code = f"planner_error:{type(exc).__name__}"
-        else:
-            payload = session.build_payload(
+        # Plan Big: invoke custom planner_fn or Claude Fable 5.2 via Beta Messages API
+        parsed_json, error_code, resolved_model, progress_updates, refusal_category, provider_ms = (
+            await self._invoke_planner_turn(
+                session=session,
+                user_turn_data=user_turn_data,
                 effort=effort,
-                max_tokens=2048,
-                output_schema=STRATEGIC_DIRECTIVE_SCHEMA,
-                cache_control={"type": "ephemeral"},
+                trigger_kind=trigger_kind,
+                now_s=now_s,
             )
-            resp, provider_ms = await self._call_messages_api(payload, tier="orchestrator")
-            resolved_model = str(resp.get("resolved_model_id", self.model_id))
-            progress_updates = list(resp.get("progress_updates", []))
-
-            # Handle Fable 5.2 safeguard refusal cleanly by retrying on fallback_model_id
-            if resp.get("error_code") == "refusal":
-                self._refusal_count += 1
-                refusal_category = resp.get("refusal_category")
-                # Start a clean Fable session next turn so no unanswered turn lingers
-                session.rollback_unanswered_user_turn()
-                self._session = None
-                fb_payload = build_claude5_payload(
-                    model=self.fallback_model_id,
-                    messages=[{"role": "user", "content": json.dumps(user_turn_data, sort_keys=True)}],
-                    max_tokens=1536,
-                    output_schema=STRATEGIC_DIRECTIVE_SCHEMA,
-                    effort="medium",
-                    system=session.system_blocks,
-                )
-                fb_resp, fb_ms = await self._call_messages_api(fb_payload, tier="worker")
-                provider_ms += fb_ms
-                if fb_resp.get("ok") and fb_resp.get("text"):
-                    resp = fb_resp
-                    resolved_model = str(fb_resp.get("resolved_model_id", self.fallback_model_id))
-                else:
-                    error_code = f"refusal:{refusal_category}"
-
-            if error_code is None:
-                if not resp.get("ok") or not resp.get("text"):
-                    session.rollback_unanswered_user_turn()
-                    error_code = str(resp.get("error_code") or "provider_error")
-                else:
-                    # Preserve full assistant blocks append-only when the active Fable session succeeded
-                    if self._session is session:
-                        raw_blocks = resp.get("raw_content") or [{"type": "text", "text": resp["text"]}]
-                        session.append_assistant_turn(raw_blocks)
-                    try:
-                        cand = json.loads(resp["text"])
-                        if isinstance(cand, Mapping):
-                            parsed_json = dict(cand)
-                        else:
-                            error_code = "out_of_schema"
-                    except json.JSONDecodeError:
-                        error_code = "out_of_schema"
+        )
 
         if error_code is not None or parsed_json is None:
             self._consecutive_failures += 1
@@ -2431,26 +3390,128 @@ class FableStrategist:
             self._completed.append(directive)
             return directive
 
-        rec_actions = [dict(a) for a in parsed_json.get("recommended_actions", []) if isinstance(a, Mapping)]
+        # Normalize recommended_actions (supporting both strict {kind, params_json} and legacy direct dicts)
+        try:
+            rec_actions = _normalize_recommended_actions(parsed_json.get("recommended_actions", []))
+        except ValueError:
+            self._consecutive_failures += 1
+            directive = StrategicDirective(
+                directive_id=directive_id,
+                trigger_kind=trigger_kind,
+                tick=tick,
+                effort=effort,
+                model_id=resolved_model,
+                summary="Strategic cycle rejected (out_of_schema: invalid recommended_actions envelope).",
+                handoff_recap="No unsafe actions emitted; fast deterministic loop continues.",
+                verified=False,
+                progress_updates=tuple(progress_updates),
+                refusal_category=refusal_category,
+                error_code="out_of_schema",
+                provider_ms=provider_ms,
+            )
+            self._latest_directive = directive
+            self._completed.append(directive)
+            return directive
+
         vm_patches = [dict(p) for p in parsed_json.get("vm_patches", []) if isinstance(p, Mapping)]
         priority_missions = [str(m) for m in parsed_json.get("priority_missions", [])]
         summary = str(parsed_json.get("summary", "Strategic review completed."))
         handoff = str(parsed_json.get("handoff_recap", summary))
 
-        # Stateless OutcomeGrader verification before any directive is marked verified
+        # Stateless OutcomeGrader verification via bounded grade_and_revise_async loop
         grade_verdict: Optional[GradeVerdict] = None
         verified = True
-        if rec_actions:
-            grade_verdict = self.grader.grade_action_batch(rec_actions, state_snapshot=digest)
-            verified = grade_verdict.passed
 
-        for patch in vm_patches:
-            p_mode: Literal["flight", "site"] = "site" if patch.get("mode") == "site" else "flight"
-            p_verdict = self.grader.grade_vm_script(str(patch.get("source", "")), mode=p_mode)
-            if not p_verdict.passed:
-                verified = False
-                if grade_verdict is None or grade_verdict.passed:
-                    grade_verdict = p_verdict
+        async def _grade_candidate(cand_state: Dict[str, Any]) -> GradeVerdict:
+            c_actions: List[Dict[str, Any]] = cand_state["actions"]
+            c_patches: List[Dict[str, Any]] = cand_state["patches"]
+            combined_criteria: List[CriterionVerdict] = []
+            last_v: Optional[GradeVerdict] = None
+            if c_actions:
+                av = await self.grader.grade_action_batch_async(c_actions, state_snapshot=digest)
+                combined_criteria.extend(av.criteria_results)
+                last_v = av
+            for patch in c_patches:
+                pv = await self._grade_vm_patch(patch)
+                combined_criteria.extend(pv.criteria_results)
+                if last_v is None or not pv.passed:
+                    last_v = pv
+            if last_v is None:
+                return GradeVerdict(
+                    status="satisfied",
+                    passed=True,
+                    rubric_name="empty_directive",
+                    scoreboard="Criteria 0/0 passed.",
+                    criteria_results=(),
+                    feedback="Criteria 0/0 passed.",
+                )
+            all_passed = all(c.met for c in combined_criteria if c.critical)
+            sb, fb = _format_rubric_feedback(combined_criteria)
+            return GradeVerdict(
+                status="satisfied" if all_passed else "needs_revision",
+                passed=all_passed,
+                rubric_name=last_v.rubric_name,
+                scoreboard=sb,
+                criteria_results=tuple(combined_criteria),
+                feedback=fb,
+                metrics=dict(last_v.metrics),
+            )
+
+        async def _revise_candidate(
+            cand_state: Dict[str, Any],
+            verdict: GradeVerdict,
+            iteration: int,
+        ) -> Dict[str, Any]:
+            nonlocal provider_ms, resolved_model, summary, handoff, priority_missions
+            if self.cost_ledger.budget_exhausted:
+                return cand_state
+            rev_session = self._session if self._session is not None else session
+            rev_turn = build_fable_user_turn(
+                digest,
+                trigger_kind=trigger_kind,
+                objective=self._objective_for_trigger(trigger_kind),
+                verified_top_k=top_k_ctx,
+                additional_instructions=[
+                    f"OutcomeGrader rejected revision {iteration + 1}: {verdict.feedback}",
+                    "Fix every failed criterion and return a strictly valid JSON directive.",
+                ],
+            )
+            rev_session.append_user_turn(rev_turn)
+            rev_parsed, rev_err, rev_model, rev_prog, _, rev_ms = await self._invoke_planner_turn(
+                session=rev_session,
+                user_turn_data=rev_turn,
+                effort=effort,
+                trigger_kind=trigger_kind,
+                now_s=now_s,
+            )
+            provider_ms += rev_ms
+            if rev_prog:
+                progress_updates.extend(rev_prog)
+            if rev_err is not None or rev_parsed is None:
+                return cand_state
+            try:
+                new_actions = _normalize_recommended_actions(rev_parsed.get("recommended_actions", []))
+            except ValueError:
+                return cand_state
+            new_patches = [dict(p) for p in rev_parsed.get("vm_patches", []) if isinstance(p, Mapping)]
+            resolved_model = rev_model
+            summary = str(rev_parsed.get("summary", summary))
+            handoff = str(rev_parsed.get("handoff_recap", handoff))
+            if "priority_missions" in rev_parsed:
+                priority_missions = [str(m) for m in rev_parsed.get("priority_missions", [])]
+            return {"actions": new_actions, "patches": new_patches}
+
+        if rec_actions or vm_patches:
+            loop_res = await self.grader.grade_and_revise_async(
+                {"actions": rec_actions, "patches": vm_patches},
+                grade_fn=_grade_candidate,
+                revise_fn=_revise_candidate,
+                max_iterations=self.max_grade_revisions,
+            )
+            rec_actions = loop_res.artifact["actions"]
+            vm_patches = loop_res.artifact["patches"]
+            grade_verdict = loop_res.final_verdict
+            verified = loop_res.satisfied
 
         # Optional Durable Intelligence commitment check
         durable_check: Optional[Dict[str, Any]] = None
@@ -2469,7 +3530,7 @@ class FableStrategist:
                 [str(a.get("kind", "")) for a in rec_actions],
                 timeout_ms=250,
             )
-            if durable_check.get("error_code") not in (None, "durable_api_disabled") and not durable_check.get("ok", False):
+            if durable_check.get("error_code") != "durable_api_disabled" and not bool(durable_check.get("ok", False)):
                 verified = False
 
         if verified:
@@ -2519,6 +3580,28 @@ class FableStrategist:
         self._completed.append(directive)
         return directive
 
+    def _drain_pending_trigger(self) -> Optional[asyncio.Task[StrategicDirective]]:
+        if self._pending_trigger is None:
+            return None
+        if self._active_task is not None and not self._active_task.done():
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        pending = self._pending_trigger
+        self._pending_trigger = None
+        return self.submit_async(
+            pending["store"],
+            trigger_kind=pending["trigger_kind"],
+            event_payload=pending["event_payload"],
+            complexity=pending["complexity"],
+            now_s=pending["now_s"],
+        )
+
+    def _on_active_task_done(self, _task: asyncio.Task[StrategicDirective]) -> None:
+        self._drain_pending_trigger()
+
     def submit_async(
         self,
         store: Any,
@@ -2529,20 +3612,54 @@ class FableStrategist:
         now_s: Optional[float] = None,
     ) -> Optional[asyncio.Task[StrategicDirective]]:
         """Launch non-blocking background asyncio.Task (0 ms blocking on 1 s control loop)."""
-        ok, _ = self.should_trigger(now_s=now_s, event_kind=trigger_kind)
+        if self._active_task is not None and self._active_task.done() and self._pending_trigger is not None:
+            self._drain_pending_trigger()
+
+        ok, reason = self.should_trigger(
+            now_s=now_s,
+            event_kind=trigger_kind,
+            event_payload=event_payload,
+        )
         if not ok:
+            if reason == "in_flight" and trigger_kind in ("crash", "rfp", "assay", "manual"):
+                cd_ok, _ = self._check_cooldown_only(
+                    now_s=now_s,
+                    event_kind=trigger_kind,
+                    event_payload=event_payload,
+                )
+                if cd_ok:
+                    prio = TRIGGER_PRIORITY.get(trigger_kind, 0)
+                    queued_prio = int(self._pending_trigger["priority"]) if self._pending_trigger is not None else -1
+                    if prio >= queued_prio:
+                        self._pending_trigger = {
+                            "store": store,
+                            "trigger_kind": trigger_kind,
+                            "event_payload": copy.deepcopy(dict(event_payload)) if event_payload is not None else None,
+                            "complexity": complexity,
+                            "now_s": now_s,
+                            "priority": prio,
+                        }
             return None
-        self._last_trigger_ts = time.monotonic() if now_s is None else float(now_s)
+
+        eff_now = time.monotonic() if now_s is None else float(now_s)
+        self._last_trigger_ts = eff_now
+        self._last_trigger_ts_by_kind[trigger_kind] = eff_now
+        if trigger_kind == "rfp":
+            rfp_ids = self._extract_rfp_ids(event_payload)
+            if rfp_ids is not None:
+                self._last_rfp_ids = rfp_ids
+
         task = asyncio.create_task(
             self.run_once(
                 store,
                 trigger_kind=trigger_kind,
                 event_payload=event_payload,
                 complexity=complexity,
-                now_s=self._last_trigger_ts,
+                now_s=now_s,
             )
         )
         self._active_task = task
+        task.add_done_callback(self._on_active_task_done)
         return task
 
     def maybe_trigger(
@@ -2559,6 +3676,7 @@ class FableStrategist:
 
     def poll_latest_directive(self) -> Optional[StrategicDirective]:
         """Non-blocking retrieval of the next completed StrategicDirective (if any)."""
+        self._drain_pending_trigger()
         if self._completed:
             return self._completed.pop(0)
         return None
@@ -2574,10 +3692,18 @@ class FableStrategist:
             "enabled": self.is_enabled(),
             "model_id": self.model_id,
             "fallback_model_id": self.fallback_model_id,
+            "fast_advisor_provider": self.fast_advisor_provider,
+            "speed_mode": self.speed_mode,
+            "max_tokens": self.max_tokens,
+            "compaction_enabled": self.compaction_enabled,
+            "advisor_tool_enabled": self.advisor_tool_enabled,
             "interval_s": self.interval_s,
             "in_flight": bool(self._active_task is not None and not self._active_task.done()),
+            "pending_trigger": self._pending_trigger["trigger_kind"] if self._pending_trigger else None,
             "runs_total": self._run_seq,
             "consecutive_failures": self._consecutive_failures,
+            "consecutive_api_errors": self._consecutive_api_errors,
+            "circuit_open": bool(self._circuit_open_until_ts > (self._last_now_s if self._last_now_s is not None else time.monotonic())),
             "refusal_count": self._refusal_count,
             "session_id": self._session.session_id if self._session else None,
             "session_prefix_hash": self._session.prefix_hash[:16] if self._session else None,
@@ -2602,28 +3728,40 @@ class FableStrategist:
 
 
 __all__ = [
+    "ALL_FLIGHT_PHASES_5",
     "DEFAULT_ACTION_BATCH_RUBRIC",
+    "DEFAULT_CIRCUIT_COOLDOWN_S",
+    "DEFAULT_EVENT_COOLDOWNS_S",
+    "DEFAULT_FABLE_MAX_TOKENS",
     "DEFAULT_FLIGHT_VM_RUBRIC",
     "DEFAULT_MAX_TASKS_PER_RUN",
+    "DEFAULT_SITE_SCENARIOS_7",
     "DEFAULT_SITE_VM_RUBRIC",
     "DEFAULT_STRATEGIST_INTERVAL_S",
     "DEFAULT_WORKFLOW_CONCURRENCY",
     "FABLE_52_MODEL",
     "FABLE_52_SYSTEM_PROMPT",
     "FABLE_EFFORT_LEVELS",
+    "FOUNDRY_DECISION_MODEL",
     "HAIKU_55_MODEL",
+    "JEV_MODEL",
+    "MAX_FABLE_MAX_TOKENS",
     "MAX_STRATEGIST_INTERVAL_S",
     "MAX_WORKFLOW_CONCURRENCY",
+    "MIN_FABLE_MAX_TOKENS",
     "MIN_STRATEGIST_INTERVAL_S",
     "MODEL_PRICING_PER_MTOK",
     "SONNET_55_MODEL",
     "STRATEGIC_DIRECTIVE_SCHEMA",
+    "TRIGGER_PRIORITY",
     "CriterionVerdict",
     "DynamicWorkflowRunner",
     "FableEffort",
     "FablePrefixMutationError",
     "FableSessionState",
+    "FableSpeedMode",
     "FableStrategist",
+    "FastAdvisorProvider",
     "GradeVerdict",
     "OutcomeGrader",
     "OutcomeLoopResult",
@@ -2631,16 +3769,26 @@ __all__ = [
     "RubricCriterion",
     "StrategicDirective",
     "StrategistCostLedger",
+    "ThinkingDisplayMode",
     "TierUsage",
     "TriggerKind",
     "WorkflowItemResult",
     "WorkflowProgressEvent",
     "WorkflowRunResult",
+    "_normalize_recommended_actions",
     "build_fable_system_prompt",
     "build_fable_user_turn",
     "calibrate_effort",
     "distill_store_telemetry",
     "estimate_token_cost_usd",
     "extract_fable_response",
+    "get_fable_max_tokens",
+    "get_fable_speed",
+    "get_fable_thinking_display",
+    "get_fast_advisor_provider",
+    "get_strategist_fallback_model",
+    "get_strategist_model",
+    "is_fable_advisor_tool_enabled",
+    "is_fable_compaction_enabled",
     "is_fable_enabled",
 ]

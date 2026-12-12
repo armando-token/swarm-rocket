@@ -15,9 +15,17 @@ ALLOW_UNAUTHENTICATED=false
 INCLUDE_SDK_HELPERS=false
 
 CURL_CFG_FILE=""
+COOKIE_JAR_FILE=""
+GATE_BODY_FILE=""
 cleanup() {
     if [[ -n "$CURL_CFG_FILE" && -f "$CURL_CFG_FILE" ]]; then
         rm -f -- "$CURL_CFG_FILE"
+    fi
+    if [[ -n "$COOKIE_JAR_FILE" && -f "$COOKIE_JAR_FILE" ]]; then
+        rm -f -- "$COOKIE_JAR_FILE"
+    fi
+    if [[ -n "$GATE_BODY_FILE" && -f "$GATE_BODY_FILE" ]]; then
+        rm -f -- "$GATE_BODY_FILE"
     fi
 }
 trap cleanup EXIT
@@ -41,6 +49,7 @@ Options:
 Environment Variables:
   SPACERACE_API_URL         Match server URL dropped in Discord at kickoff
   SPACERACE_API_TOKEN       Team bearer token (sr-...), passed via mode-600 curl config (never echoed)
+  SPACERACE_GATE_PASSWORD   Optional preview/tournament site gate password (unlocked via /v1/gate/unlock)
 EOF
 }
 
@@ -98,6 +107,7 @@ fi
 BASE_URL="${BASE_URL%/}"
 
 TOKEN="${SPACERACE_API_TOKEN:-}"
+GATE_PASSWORD="${SPACERACE_GATE_PASSWORD:-}"
 
 # Ordered mapping of endpoint path -> relative filename -> mode (required|optional) -> format (text|json)
 ARTIFACTS=(
@@ -110,6 +120,8 @@ ARTIFACTS=(
     "/v1/openapi.json|openapi.json|required|json"
     "/v1/schema|schema.json|required|json"
     "/v1/catalog|catalog.json|required|json"
+    "/v1/event|event.json|optional|json"
+    "/v1/market/macro|market_macro.json|optional|json"
 )
 
 if $INCLUDE_SDK_HELPERS; then
@@ -125,10 +137,15 @@ if $DRY_RUN; then
     if [[ -n "$TOKEN" ]]; then
         auth_mode="Authorization: Bearer <REDACTED> (via mode-600 curl config)"
     fi
+    gate_mode="disabled"
+    if [[ -n "$GATE_PASSWORD" ]]; then
+        gate_mode="enabled (<REDACTED> via POST /v1/gate/unlock)"
+    fi
     log "DRY-RUN mode enabled (no network calls or filesystem writes)."
     log "Base URL:   ${BASE_URL}"
     log "Output dir: ${OUT_DIR}"
     log "Auth mode:  ${auth_mode}"
+    log "Gate mode:  ${gate_mode}"
     for entry in "${ARTIFACTS[@]}"; do
         IFS='|' read -r rel_path out_rel req_kind fmt <<< "$entry"
         printf '  GET %s%s -> %s/%s (%s, %s)\n' "$BASE_URL" "$rel_path" "$OUT_DIR" "$out_rel" "$req_kind" "$fmt"
@@ -146,6 +163,46 @@ if [[ -z "$TOKEN" && "$ALLOW_UNAUTHENTICATED" != "true" ]]; then
     fail "SPACERACE_API_TOKEN is unset. Export SPACERACE_API_TOKEN or pass --allow-unauthenticated."
 fi
 
+# Optional site password gate unlock (POST /v1/gate/unlock -> sr_gate cookie jar)
+if [[ -n "$GATE_PASSWORD" ]]; then
+    COOKIE_JAR_FILE="$(mktemp "${TMPDIR:-/tmp}/spacerace_cookies.XXXXXX")"
+    chmod 600 "$COOKIE_JAR_FILE"
+    GATE_BODY_FILE="$(mktemp "${TMPDIR:-/tmp}/spacerace_gate.XXXXXX")"
+    chmod 600 "$GATE_BODY_FILE"
+    if command -v python3 >/dev/null 2>&1; then
+        SPACERACE_GATE_PASSWORD="$GATE_PASSWORD" python3 -c \
+            'import json, os, sys; sys.stdout.write(json.dumps({"password": os.environ["SPACERACE_GATE_PASSWORD"]}))' \
+            > "$GATE_BODY_FILE"
+    else
+        escaped_pw="${GATE_PASSWORD//\\/\\\\}"
+        escaped_pw="${escaped_pw//\"/\\\"}"
+        escaped_pw="${escaped_pw//$'\n'/\\n}"
+        escaped_pw="${escaped_pw//$'\r'/\\r}"
+        escaped_pw="${escaped_pw//$'\t'/\\t}"
+        printf '{"password":"%s"}' "$escaped_pw" > "$GATE_BODY_FILE"
+        unset escaped_pw
+    fi
+    gate_http_code="$(
+        curl --silent --show-error --location --connect-timeout 10 --max-time 30 \
+            --cookie-jar "$COOKIE_JAR_FILE" \
+            -H "Content-Type: application/json" \
+            -H "X-Spacerace-Source: custom" \
+            --data-binary "@${GATE_BODY_FILE}" \
+            --write-out '%{http_code}' \
+            --output /dev/null \
+            -- "${BASE_URL}/v1/gate/unlock" || echo "000"
+    )"
+    rm -f -- "$GATE_BODY_FILE"
+    GATE_BODY_FILE=""
+    if [[ "$gate_http_code" =~ ^2[0-9][0-9]$ ]]; then
+        log "Site gate unlocked via /v1/gate/unlock."
+    elif [[ "$gate_http_code" == "404" ]]; then
+        log "Site gate endpoint /v1/gate/unlock returned 404; continuing without gate cookie."
+    else
+        fail "Site gate unlock failed (HTTP ${gate_http_code}). Verify SPACERACE_GATE_PASSWORD."
+    fi
+fi
+
 # Write Authorization header into a private temp curl config so the token never appears in argv/ps/logs
 CURL_CFG_FILE="$(mktemp "${TMPDIR:-/tmp}/spacerace_curl.XXXXXX")"
 chmod 600 "$CURL_CFG_FILE"
@@ -159,6 +216,13 @@ chmod 600 "$CURL_CFG_FILE"
     echo 'max-time = 30'
     echo 'retry = 2'
     echo 'header = "X-Spacerace-Source: custom"'
+    if [[ -n "$COOKIE_JAR_FILE" ]]; then
+        escaped_jar="${COOKIE_JAR_FILE//\\/\\\\}"
+        escaped_jar="${escaped_jar//\"/\\\"}"
+        printf 'cookie = "%s"\n' "$escaped_jar"
+        printf 'cookie-jar = "%s"\n' "$escaped_jar"
+        unset escaped_jar
+    fi
     if [[ -n "$TOKEN" ]]; then
         # Escape backslashes and double quotes for curl config syntax without echoing token
         escaped_token="${TOKEN//\\/\\\\}"

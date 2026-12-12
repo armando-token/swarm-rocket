@@ -271,7 +271,7 @@ def test_fable_strategist_async_non_blocking_mock_transport_and_cost_ledger() ->
         # Check Fable 5.2 wire headers & prefix immutability across both turns
         assert len(captured_requests) == 2
         assert captured_headers[0].get("anthropic-version") == "2026-10-21"
-        assert captured_headers[0].get("anthropic-beta") == "thinking-display-updates-2026-08-18"
+        assert "thinking-display-updates-2026-08-18" in (captured_headers[0].get("anthropic-beta") or "")
         assert captured_requests[0]["system"] == captured_requests[1]["system"]
         assert len(captured_requests[1]["messages"]) == 3  # append-only!
 
@@ -794,12 +794,34 @@ def test_mission_state_machine_advances_only_on_verified_packets_and_survives_re
     assert len(ta) == 1 and ta[0].to_state == "ARRIVED"
 
     sm2.create_mission("m-fault", assembly_id="asm_fault_3", destination_node="leo_return")
-    tf = sm2.apply_verified_packet(
+    # V3 P0 #2: thermal_runaway is a non-terminal alert (does NOT mark mission FAILED)
+    ta_alert = sm2.apply_verified_packet(
         {
             "seq": 14,
             "tick": 16,
             "kind": "event",
             "data": {"category": "thermal_runaway", "message": "Assembly asm_fault_3 exceeded 395 K"},
+        }
+    )
+    assert ta_alert == []
+    m_fault = sm2.get_mission("m-fault")
+    assert m_fault is not None and m_fault.state == "PLANNED"
+    assert (m_fault.metadata.get("last_alert") or {}).get("category") == "thermal_runaway"
+
+    # Whole-word "rudder" must NOT trigger false RUD failure, whereas explicit RUD does
+    assert (
+        sm2.apply_verified_packet(
+            {"seq": 15, "tick": 17, "kind": "event", "data": {"category": "info", "message": "Assembly asm_fault_3 rudder check nominal"}}
+        )
+        == []
+    )
+    assert sm2.get_mission("m-fault").state == "PLANNED"  # type: ignore[union-attr]
+    tf = sm2.apply_verified_packet(
+        {
+            "seq": 16,
+            "tick": 18,
+            "kind": "event",
+            "data": {"category": "rud", "message": "Assembly asm_fault_3 suffered catastrophic RUD"},
         }
     )
     assert len(tf) == 1 and tf[0].to_state == "FAILED"
@@ -937,30 +959,61 @@ def test_spacerace_daemon_end_to_end_control_loop_and_http_status(tmp_path: Any)
         )
         assert daemon.state_machine.get_mission("m-leo-1").state == "FUELED"  # type: ignore[union-attr]
 
-        # Tick 3: FUELED -> runs local vm_linter + rk4_twin then uploads & binds VM
+        # Tick 3: FUELED -> runs local vm_linter + rk4_twin in background thread, then uploads VM first
         await daemon.tick_once()
         assert daemon.metrics["vm_verifications_passed"] >= 1
         assert len(submitted_batches) == 2
-        assert [a["kind"] for a in submitted_batches[1]["actions"]] == [
-            "upload_flight_software",
-            "bind_flight_software",
-        ]
+        assert any(a["kind"] == "upload_flight_software" for a in submitted_batches[1]["actions"])
 
-        # Verified upload receipt arrives -> VM_UPLOADED
+        # Upload receipt captures created_id (gnc-test-01) WITHOUT advancing state yet
         daemon.on_stream_packet(
-            {"seq": 3, "tick": 13, "kind": "action_receipt", "data": {"ok": True, "summary": "Bound software ascent_v1 to asm_starter_lifter_1"}}
+            {
+                "seq": 3,
+                "tick": 13,
+                "kind": "action_receipt",
+                "data": {
+                    "ok": True,
+                    "action_kind": "upload_flight_software",
+                    "assembly_id": "asm_starter_lifter_1",
+                    "created_id": "gnc-test-01",
+                    "summary": "Uploaded flight software ascent_v1 as gnc-test-01",
+                },
+            }
+        )
+        assert daemon.state_machine.get_mission("m-leo-1").state == "FUELED"  # type: ignore[union-attr]
+
+        # Tick 3b: binds captured created_id -> wait for bind receipt -> VM_UPLOADED
+        await daemon.tick_once()
+        assert len(submitted_batches) == 3
+        bind_acts = [a for a in submitted_batches[2]["actions"] if a["kind"] == "bind_flight_software"]
+        assert len(bind_acts) == 1 and bind_acts[0]["program_id"] == "gnc-test-01"
+
+        daemon.on_stream_packet(
+            {
+                "seq": 4,
+                "tick": 13,
+                "kind": "action_receipt",
+                "data": {
+                    "ok": True,
+                    "action_kind": "bind_flight_software",
+                    "assembly_id": "asm_starter_lifter_1",
+                    "bound_program_id": "gnc-test-01",
+                    "summary": "Bound software gnc-test-01 to asm_starter_lifter_1",
+                },
+            }
         )
         assert daemon.state_machine.get_mission("m-leo-1").state == "VM_UPLOADED"  # type: ignore[union-attr]
 
         # Tick 4: home_weather is "scrub" -> holds safely in AWAITING_WEATHER (0 launch submitted!)
+        batches_before_weather_hold = len(submitted_batches)
         await daemon.tick_once()
-        assert len(submitted_batches) == 2
+        assert len(submitted_batches) == batches_before_weather_hold
         assert daemon.state_machine.get_mission("m-leo-1").state == "AWAITING_WEATHER"  # type: ignore[union-attr]
 
         # Weather clears -> Tick 5 launches with exact computed launch_azimuth_deg inside [35, 120]
         daemon.store.record_packet(
             {
-                "seq": 4,
+                "seq": 5,
                 "tick": 14,
                 "kind": "telemetry_pulse",
                 "data": {"tick": 14, "cash": 3_800_000.0, "home_weather": {"clearance": "clear"}},
@@ -968,15 +1021,15 @@ def test_spacerace_daemon_end_to_end_control_loop_and_http_status(tmp_path: Any)
             stream_epoch=0,
         )
         await daemon.tick_once()
-        assert len(submitted_batches) == 3
-        launch_act = submitted_batches[2]["actions"][0]
+        assert len(submitted_batches) == batches_before_weather_hold + 1
+        launch_act = submitted_batches[-1]["actions"][0]
         assert launch_act["kind"] == "launch_transit"
         assert 35.0 <= launch_act["launch_azimuth_deg"] <= 120.0
 
         # Trigger FableStrategist via crash playback packet -> completes async -> applied on next tick
         daemon.on_stream_packet(
             {
-                "seq": 5,
+                "seq": 6,
                 "tick": 15,
                 "kind": "flight_playback",
                 "data": {"id": "flt-99", "assembly_id": "asm_other", "outcome": "max_q_exceeded", "diagnostic": "RUD"},
@@ -1106,7 +1159,8 @@ def test_multi_mission_receipt_isolation_and_fable_429_rollback(tmp_path: Any) -
         call_n += 1
         body = json.loads(request.content.decode("utf-8"))
         seen_roles.append([m["role"] for m in body["messages"]])
-        if call_n == 1:
+        # Return 429 for both primary Fable 5.2 attempt and Sonnet 5.5 failover on first turn
+        if call_n <= 2:
             return httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "slow down"}})
         return httpx.Response(
             200,
@@ -1138,8 +1192,8 @@ def test_multi_mission_receipt_isolation_and_fable_429_rollback(tmp_path: Any) -
         assert not r1.verified and r1.error_code == "http_429"
         r2 = await st.run_once({"tick": 2, "cash_usd": 4_000_000.0}, trigger_kind="manual")
         assert r2.verified
-        # Second call MUST have ["user"], NOT ["user", "user"]!
-        assert seen_roles == [["user"], ["user"]]
+        # Subsequent call after 429 rollback on both Fable 5.2 and Sonnet 5.5 keeps clean ["user"] turn history!
+        assert seen_roles == [["user"], ["user"], ["user"]]
         await st.aclose()
 
     asyncio.run(_run())
@@ -1209,3 +1263,160 @@ def test_daemon_earth_orbital_shells_and_default_inclinations(tmp_path: Any) -> 
     assert t_params["dv_total_kms"] > 0.0
 
     asyncio.run(daemon.aclose())
+
+
+# ---------------------------------------------------------------------------
+# 8. V3 Hardening Tests (Outcomes, Write-Ahead, Backup/Restore, Health, Rollback)
+# ---------------------------------------------------------------------------
+def test_v3_mission_state_machine_outcomes_receipts_and_write_ahead(tmp_path: Any) -> None:
+    from swarm_rocket.spacerace.actions import make_idempotency_key, validate_action_batch
+    from swarm_rocket.spacerace.daemon import MissionStateMachine
+
+    sm = MissionStateMachine(tmp_path / "v3_sm.sqlite")
+
+    # 1. spot_trade receipt must NOT mark FUELED; only refuel_assembly does
+    sm.create_mission("m-v3-fuel", assembly_id="asm_1", destination_node="moon_orbit")
+    assert sm.apply_verified_packet(
+        {"seq": 1, "tick": 1, "kind": "action_receipt", "data": {"ok": True, "action_kind": "spot_trade", "assembly_id": "asm_1", "summary": "Bought lox"}}
+    ) == []
+    assert sm.get_mission("m-v3-fuel").state == "PLANNED"  # type: ignore[union-attr]
+    tr_fuel = sm.apply_verified_packet(
+        {"seq": 2, "tick": 2, "kind": "action_receipt", "data": {"ok": True, "action_kind": "refuel_assembly", "assembly_id": "asm_1", "summary": "Refueled asm_1"}}
+    )
+    assert len(tr_fuel) == 1 and tr_fuel[0].to_state == "FUELED"
+
+    # 2. command_queued / queued_for_pass_tick transitions to QUEUED_COMMS cleanly
+    tr_q = sm.apply_verified_packet(
+        {"seq": 3, "tick": 3, "kind": "command_queued", "data": {"assembly_id": "asm_1", "command_id": "cmd-9", "queued_for_pass_tick": 8}}
+    )
+    assert len(tr_q) == 1 and tr_q[0].to_state == "QUEUED_COMMS"
+    tr_bind = sm.apply_verified_packet(
+        {"seq": 4, "tick": 8, "kind": "action_receipt", "data": {"ok": True, "action_kind": "bind_flight_software", "assembly_id": "asm_1", "bound_program_id": "gnc-1", "summary": "Bound gnc-1"}}
+    )
+    assert len(tr_bind) == 1 and tr_bind[0].to_state == "VM_UPLOADED"
+
+    # 3. Launch ok=False triggers backoff retry instead of immediate FAILED
+    acts = validate_action_batch([{"kind": "launch_transit", "assembly_id": "asm_1", "destination_node": "moon_orbit", "tof_hours": 84.0}])
+    sm.begin_step_dispatch("m-v3-fuel", "launch", make_idempotency_key("m-v3-fuel", "launch", 9, actions=acts), acts, tick=9)
+    assert sm.apply_verified_packet(
+        {"seq": 5, "tick": 9, "kind": "action_receipt", "data": {"ok": False, "action_kind": "launch_transit", "assembly_id": "asm_1", "summary": "Pad busy"}}
+    ) == []
+    rec_retry = sm.get_mission("m-v3-fuel")
+    assert rec_retry is not None and rec_retry.state == "VM_UPLOADED" and rec_retry.retry_count == 1 and rec_retry.next_retry_tick > 9
+
+    # 4. Multi-leg intermediate arrival (to_node != destination_node) stays IN_TRANSIT, booster_landing isolated, orbit_achieved succeeds
+    sm.begin_step_dispatch("m-v3-fuel", "launch", make_idempotency_key("m-v3-fuel", "launch", 12, actions=acts), acts, tick=12)
+    sm.apply_verified_packet({"seq": 6, "tick": 12, "kind": "action_receipt", "data": {"ok": True, "action_kind": "launch_transit", "assembly_id": "asm_1", "created_id": "tr-moon"}})
+    assert sm.apply_verified_packet(
+        {"seq": 7, "tick": 13, "kind": "flight_playback", "data": {"id": "f-b", "assembly_id": "asm_1", "phase": "booster_landing", "outcome": "crash"}}
+    ) == []
+    assert sm.get_mission("m-v3-fuel").state == "LAUNCHED"  # type: ignore[union-attr]
+    tr_mid = sm.apply_verified_packet(
+        {"seq": 8, "tick": 14, "kind": "flight_playback", "data": {"id": "f-asc", "assembly_id": "asm_1", "phase": "ascent", "to_node": "leo_return", "outcome": "orbit_achieved"}}
+    )
+    assert len(tr_mid) == 1 and tr_mid[0].to_state == "IN_TRANSIT"
+    tr_arr = sm.apply_verified_packet(
+        {"seq": 9, "tick": 20, "kind": "flight_playback", "data": {"id": "f-moon", "assembly_id": "asm_1", "phase": "orbital_capture", "to_node": "moon_orbit", "outcome": "capture_achieved"}}
+    )
+    assert len(tr_arr) == 1 and tr_arr[0].to_state == "ARRIVED"
+    sm.close()
+
+
+def test_v3_daemon_single_sqlite_backup_health_dry_run_and_rollback(tmp_path: Any) -> None:
+    import subprocess
+    import urllib.error
+    import urllib.request
+
+    from swarm_rocket.spacerace.daemon import DaemonConfig, SpaceRaceDaemon
+    from swarm_rocket.spacerace.protocol import SpaceRaceClient
+
+    posted_actions: List[Dict[str, Any]] = []
+    boot_calls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        boot_calls.append(path)
+        if path == "/v1/health":
+            return httpx.Response(200, json={"ok": True, "tick": 1})
+        if path == "/v1/event":
+            return httpx.Response(200, json={"event_id": "sr-2026"})
+        if path == "/v1/company/whoami":
+            return httpx.Response(
+                200,
+                json={
+                    "company_id": "co_v3",
+                    "tick": 1,
+                    "cash_usd": 4_000_000.0,
+                    "home_spaceport_id": "earth_cape_canaveral",
+                    "home_spaceport": {"lat_deg": 28.57, "min_azimuth_deg": 35.0, "max_azimuth_deg": 120.0, "weather": {"clearance": "unknown"}},
+                    "assemblies": [{"id": "asm_starter_lifter_1", "status": "idle"}],
+                },
+            )
+        if path == "/v1/catalog":
+            return httpx.Response(200, json={"earth_spaceports": [], "nodes": [], "modules": [], "recipes": []})
+        if path == "/v1/company/actions":
+            posted_actions.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True, "queued": 1})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    async def _run() -> None:
+        local_db = tmp_path / "local" / "spacerace.sqlite"
+        bak_dir = tmp_path / "backups"
+        http_client = httpx.AsyncClient(base_url="https://sim.local", transport=httpx.MockTransport(handler))
+        client = SpaceRaceClient(base_url="https://sim.local", token="tok-v3", http_client=http_client)
+        cfg = DaemonConfig(
+            api_url="https://sim.local",
+            api_token="tok-v3",
+            db_path=str(local_db),
+            local_db_path=str(local_db),
+            backup_dir=str(bak_dir),
+            dry_run=True,
+            status_host="127.0.0.1",
+            status_port=0,
+        )
+        daemon = SpaceRaceDaemon(cfg, client=client)
+        # Single shared SQLite connection (P0 #6)
+        assert daemon.state_machine._conn is daemon.store._conn
+
+        # --dry-run runs bootstrap + auto-seeds mission while blocking POST /v1/company/actions
+        await daemon.bootstrap()
+        assert "/v1/company/whoami" in boot_calls and "/v1/catalog" in boot_calls
+        assert len(daemon.state_machine.list_missions()) == 1
+
+        # NaN in state is scrubbed cleanly for allow_nan=False HTTP responses + /health returns 503 when ingestor dies
+        daemon.store.record_packet(
+            {"seq": 1, "tick": 2, "kind": "telemetry_pulse", "data": {"tick": 2, "cash_usd": float("nan")}},
+            stream_epoch=0,
+        )
+        await daemon.tick_once()
+        assert posted_actions == [] and daemon.metrics["actions_dry_run"] > 0
+
+        srv = daemon.start_http_server()
+        assert srv is not None
+        with urllib.request.urlopen(f"{srv.base_url}/status", timeout=3) as r:
+            assert r.status == 200
+        daemon._ingestor_started = True
+        daemon._ingestor_alive = False
+        daemon._last_ingestor_error = "simulated_dead_ingestor"
+        with pytest.raises(urllib.error.HTTPError) as exc_503:
+            urllib.request.urlopen(f"{srv.base_url}/health", timeout=3)
+        assert exc_503.value.code == 503
+
+        await daemon.aclose()
+        assert (bak_dir / "spacerace.sqlite").is_file()
+
+    asyncio.run(_run())
+
+    # Verify real SpaceRaceDaemon kill -9 WAL drill via rollback.sh
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        ["bash", str(repo_root / "scripts" / "rollback.sh"), "--spacerace-kill9-drill"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"spacerace kill-9 drill failed:\n{proc.stdout}\n{proc.stderr}"

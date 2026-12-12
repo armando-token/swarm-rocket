@@ -24,6 +24,8 @@ from swarm_rocket.spacerace.telemetry_mcp import (
     ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND,
     ERR_PARSE_ERROR,
+    KNOWN_STORE_TABLES,
+    SUCCESS_FLIGHT_OUTCOMES,
     ReadOnlyDatabaseError,
     ReadOnlyTelemetryDB,
     SQLValidationError,
@@ -39,6 +41,10 @@ EXPECTED_TOOLS = {
     "query_receipts",
     "query_flight_playbacks",
     "query_sql_readonly",
+    "query_missions",
+    "query_events",
+    "query_assays",
+    "query_market_snapshots",
 }
 
 
@@ -1198,3 +1204,121 @@ def test_cli_http_port_subprocess_mode(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_mcp_p2_tables_success_outcomes_and_convenience_tools(tmp_path: Path) -> None:
+    assert "mission_workflows" in KNOWN_STORE_TABLES
+    assert "mission_transitions" in KNOWN_STORE_TABLES
+    assert {"orbit_achieved", "booster_landed", "capture_achieved", "survived"}.issubset(
+        SUCCESS_FLIGHT_OUTCOMES
+    )
+
+    db_file = tmp_path / "p2_tools.sqlite"
+    store = _populate_rich_store(db_file)
+    try:
+        # Insert additional valid non-failure flight outcomes
+        for idx, outcome in enumerate(("orbit_achieved", "booster_landed", "capture_achieved", "survived"), start=1):
+            store.record_packet(
+                {
+                    "seq": 500 + idx,
+                    "tick": 130 + idx,
+                    "kind": "flight_playback",
+                    "data": {
+                        "id": f"flt-valid-{idx}",
+                        "tick": 130 + idx,
+                        "assembly_id": f"asm-valid-{idx}",
+                        "phase": "booster_landing" if outcome == "booster_landed" else "ascent",
+                        "outcome": outcome,
+                    },
+                },
+                stream_epoch=0,
+            )
+        store.record_market_snapshot(
+            "orderbook",
+            {"tick": 129, "orders": [{"order_id": "o-1", "price": 1200.0}]},
+            node_id="llo_depot",
+            commodity="lox",
+            tick=129,
+        )
+    finally:
+        store.close()
+
+    # Populate mission_workflows & mission_transitions tables as created by MissionStateMachine
+    with sqlite3.connect(str(db_file)) as rw:
+        rw.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS mission_workflows (
+                mission_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                assembly_id TEXT NOT NULL,
+                destination_node TEXT NOT NULL,
+                spaceport_id TEXT,
+                target_inc_deg REAL,
+                kit_id TEXT,
+                requires_pad_build INTEGER NOT NULL DEFAULT 0,
+                program_name TEXT,
+                pending_step TEXT,
+                pending_idempotency_key TEXT,
+                transit_id TEXT,
+                last_packet_epoch INTEGER NOT NULL DEFAULT 0,
+                last_packet_seq INTEGER NOT NULL DEFAULT 0,
+                last_tick INTEGER NOT NULL DEFAULT 0,
+                last_reason TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS mission_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mission_id TEXT NOT NULL,
+                from_state TEXT,
+                to_state TEXT NOT NULL,
+                packet_kind TEXT,
+                stream_epoch INTEGER NOT NULL DEFAULT 0,
+                seq INTEGER NOT NULL DEFAULT 0,
+                tick INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO mission_workflows (mission_id, state, assembly_id, destination_node, spaceport_id, last_tick)
+            VALUES ('m-1', 'ARRIVED', 'asm_starter_lifter_1', 'leo_return', 'earth_kourou', 131);
+            INSERT INTO mission_transitions (mission_id, from_state, to_state, packet_kind, tick, reason)
+            VALUES ('m-1', 'LAUNCHED', 'ARRIVED', 'flight_playback', 131, 'orbit_achieved');
+            """
+        )
+
+    server = TelemetryMCPServer(db_file)
+    summary = _parse_tool_json(server.call_tool("telemetry_summary", {}))
+    # Only flt-crash-02 (outcome="rud") counts as failed; all SUCCESS_FLIGHT_OUTCOMES do not
+    assert summary["health_alerts"]["failed_flights"] == 1
+    assert summary["table_counts"]["mission_workflows"] == 1
+    assert summary["table_counts"]["mission_transitions"] == 1
+
+    failures = _parse_tool_json(server.call_tool("query_flight_playbacks", {"failures_only": True}))
+    assert failures["count"] == 1
+    assert failures["playbacks"][0]["flight_id"] == "flt-crash-02"
+
+    missions = _parse_tool_json(
+        server.call_tool("query_missions", {"state": "arrived", "include_transitions": True})
+    )
+    assert missions["count"] == 1
+    assert missions["missions"][0]["mission_id"] == "m-1"
+    assert missions["missions"][0]["transitions"][0]["to_state"] == "ARRIVED"
+
+    events = _parse_tool_json(
+        server.call_tool("query_events", {"severity": "warning", "category": "thermal_runaway"})
+    )
+    assert events["count"] == 1
+    assert events["events"][0]["tick"] == 125
+
+    assays = _parse_tool_json(
+        server.call_tool("query_assays", {"node_id": "shackleton_rim", "direct_only": True})
+    )
+    assert assays["count"] == 1
+    assert assays["assays"][0]["discovered_quirk"] == "polar_perpetual_ridge"
+
+    snaps = _parse_tool_json(
+        server.call_tool("query_market_snapshots", {"kind": "orderbook", "node_id": "llo_depot", "latest_only": True})
+    )
+    assert snaps["count"] == 1
+    assert snaps["snapshots"][0]["commodity"] == "lox"

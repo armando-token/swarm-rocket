@@ -1,14 +1,24 @@
-# Secrets & local env
+# Secrets, credentials & local env
 .env*
-
-# Run artifacts & logs
-runs/
-*.sqlite*
+.mcp.json
+.vscode/mcp.json
+.hackathon-credentials/
+credentials/
 *.key
+*.pem
+*.p12
+*.pfx
+
+# Run artifacts, downloaded docs & logs
+runs/
+spacerace-docs/
+*.sqlite*
+*.db*
 artifacts/*.tmp
 
 # Python environments & caches
 .venv/
+.venv-cpsat/
 __pycache__/
 .pytest_cache/
 *.pyc

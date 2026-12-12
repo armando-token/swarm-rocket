@@ -8,12 +8,16 @@ import pickle
 import pytest
 
 from swarm_rocket.spacerace.flight_programs import (
+    ATMOSPHERIC_REENTRY_SRC,
+    ORBITAL_DOCKING_SRC,
     REUSABLE_BOOSTER_LANDING_SRC,
     SITE_AUTONOMY_FDIR_SRC,
     STARTER_LEO_ASCENT_SRC,
     VACUUM_TRANSFER_SRC,
     build_ascent_script,
+    build_atmospheric_reentry_script,
     build_booster_landing_script,
+    build_orbital_docking_script,
     build_site_autonomy_script,
     build_vacuum_transfer_script,
 )
@@ -64,10 +68,14 @@ def test_lint_all_four_flight_and_site_programs_pass_with_headroom() -> None:
         ("ascent", STARTER_LEO_ASCENT_SRC, "flight"),
         ("booster_landing", REUSABLE_BOOSTER_LANDING_SRC, "flight"),
         ("vacuum_transfer", VACUUM_TRANSFER_SRC, "flight"),
+        ("atmospheric_reentry", ATMOSPHERIC_REENTRY_SRC, "flight"),
+        ("orbital_docking", ORBITAL_DOCKING_SRC, "flight"),
         ("site_fdir", SITE_AUTONOMY_FDIR_SRC, "site"),
         ("ascent_custom", build_ascent_script(target_peri_m=175_000.0, s1_reserve_fuel_t=25.0), "flight"),
         ("booster_custom", build_booster_landing_script(touchdown_target_ms=1.2), "flight"),
         ("vacuum_custom", build_vacuum_transfer_script(max_ecc=0.14), "flight"),
+        ("reentry_custom", build_atmospheric_reentry_script(target_td_ms=1.5), "flight"),
+        ("docking_custom", build_orbital_docking_script(corridor_gain=0.40), "flight"),
         ("site_custom", build_site_autonomy_script(cold_bus_k=250.0), "site"),
     ]
     for name, src, mode in cases:
@@ -684,4 +692,155 @@ def test_site_autonomy_handles_null_cme_eta_and_optional_keys() -> None:
     )
     assert cmd_cme["duty_cycle"] <= 0.15
     assert cmd_cme["edac_scrub"] is True
+
+
+@pytest.mark.parametrize("target_alt_m", [220_000.0, 400_000.0, 560_000.0, 620_000.0])
+@pytest.mark.parametrize("payload_t", [0.0, 5.0, 13.5])
+def test_ascent_and_coupled_booster_across_altitudes_and_payloads(
+    target_alt_m: float, payload_t: float
+) -> None:
+    res = simulate_flight_rk4(
+        STARTER_LEO_ASCENT_SRC,
+        STARTER_LIFTER_MK1_CFG,
+        phase="ascent",
+        body_id="earth",
+        lat_deg=28.57,
+        launch_azimuth_deg=90.0,
+        target_alt_m=target_alt_m,
+        payload_mass_t=payload_t,
+        wind_shear_ms=15.0,
+        dispersion_seed=3,
+        booster_source=REUSABLE_BOOSTER_LANDING_SRC,
+    )
+    assert res.success, f"alt={target_alt_m} payload={payload_t} failed: {res.outcome} ({res.error})"
+    assert res.outcome == "orbit_inserted"
+    assert res.periapsis_m >= 145_000.0
+    assert res.eccentricity < 0.22
+    assert res.booster_result is not None
+    assert res.booster_result.success, (
+        f"coupled booster alt={target_alt_m} payload={payload_t} failed: "
+        f"{res.booster_result.outcome} ({res.booster_result.error})"
+    )
+    assert res.booster_result.outcome == "booster_landed"
+    assert res.booster_result.final_v_surface_ms <= 3.5
+    assert res.booster_result.max_q_pa <= 72_000.0
+    assert res.booster_result.max_g_load <= 14.5
+
+
+def test_reentry_docking_mars_ceres_and_cryo_110kw_fixes() -> None:
+    # 1. ATMOSPHERIC_REENTRY_SRC on Earth & Mars
+    reentry_cfg = VehicleConfig(
+        name="reentry_capsule_mk1",
+        stages=(
+            StageConfig(
+                name="Deorbit-S1",
+                propellant="methalox",
+                propellant_mass_t=4.0,
+                engine_count=2,
+                thrust_per_engine_kn=120.0,
+                nozzle_expansion_ratio=40.0,
+                reusable=True,
+                vacuum_built=True,
+            ),
+        ),
+        fairing_diameter_m=3.6,
+        fairing_length_m=5.0,
+        has_fairing=False,
+        bus_dry_mass_t=2.5,
+        heatshield_diameter_m=4.2,
+        ablator_mass_t=1.2,
+        lift_to_drag=0.35,
+        has_chutes=True,
+    )
+    earth_re = simulate_flight_rk4(
+        ATMOSPHERIC_REENTRY_SRC,
+        reentry_cfg,
+        phase="atmospheric_reentry",
+        body_id="earth",
+        entry_fpa_deg=-2.8,
+        dispersion_seed=1,
+    )
+    assert earth_re.success, f"Earth reentry failed: {earth_re.outcome} ({earth_re.error})"
+    assert earth_re.final_v_surface_ms <= 8.0
+
+    mars_re = simulate_flight_rk4(
+        ATMOSPHERIC_REENTRY_SRC,
+        reentry_cfg,
+        phase="atmospheric_reentry",
+        body_id="mars",
+        entry_fpa_deg=-4.5,
+        dispersion_seed=1,
+    )
+    assert mars_re.success, f"Mars reentry failed: {mars_re.outcome} ({mars_re.error})"
+
+    # 2. ORBITAL_DOCKING_SRC + relative speed_ms in orbital_docking telemetry (not orbital ~7700 m/s)
+    dock_res = simulate_flight_rk4(
+        ORBITAL_DOCKING_SRC,
+        VACUUM_TUG_CFG,
+        phase="orbital_docking",
+        body_id="earth",
+        init_state={"rel_x_m": 12.0, "rel_y_m": -65.0, "rel_vx_ms": 0.15, "rel_vy_ms": 0.25},
+        record_trace=True,
+        trace_stride=1,
+    )
+    assert dock_res.success and dock_res.outcome == "docked"
+    assert dock_res.trace and max(pt["speed_ms"] for pt in dock_res.trace) < 10.0
+
+    # 3. Mars and Ceres VACUUM_TRANSFER_SRC ascent & powered_descent + Mars atmospheric drag
+    for body_name in ("mars", "belt_ceres"):
+        up = simulate_flight_rk4(
+            VACUUM_TRANSFER_SRC,
+            LUNAR_LANDER_CFG,
+            phase="ascent",
+            body_id=body_name,
+        )
+        assert up.success, f"{body_name} ascent failed: {up.outcome} ({up.error})"
+
+        down = simulate_flight_rk4(
+            VACUUM_TRANSFER_SRC,
+            LUNAR_LANDER_CFG,
+            phase="powered_descent",
+            body_id=body_name,
+            terrain_slope_deg=12.0,
+        )
+        assert down.success, f"{body_name} powered_descent failed: {down.outcome} ({down.error})"
+
+    # Mars powered_descent applies atmospheric drag when rho > 0 (max_q_pa > 0)
+    mars_drag = simulate_flight_rk4(
+        "def step(telem, mem):\n    return {'throttle': 0.0, 'pitch_deg': 90.0}\n",
+        LUNAR_LANDER_CFG,
+        phase="powered_descent",
+        body_id="mars",
+        init_state={"alt_m": 8_000.0, "v_radial_ms": -50.0, "v_tangential_ms": 900.0},
+        max_time_s=30.0,
+    )
+    assert mars_drag.max_q_pa > 0.0
+
+    # 4. SITE_AUTONOMY_FDIR_SRC cryocooler_kw cap raised to <= 110 kW (exceeding old 58 kW cap under severe boiloff)
+    site_prog = compile_vm_program(SITE_AUTONOMY_FDIR_SRC, mode="site")
+    cmd_cryo = site_prog.run_step(
+        {
+            "bus_temp_k": 292.0,
+            "env_temp_k": 290.0,
+            "battery_pct": 0.90,
+            "solar_flux": 1.0,
+            "lh2_ullage_kpa": 260.0,
+            "lox_ullage_kpa": 240.0,
+        },
+        {},
+    )
+    assert 58.0 < cmd_cryo["cryocooler_kw"] <= 110.0
+
+    # Lunar night eclipse conserves battery when nuclear power is insufficient
+    cmd_night = site_prog.run_step(
+        {
+            "bus_temp_k": 265.0,
+            "env_temp_k": 100.0,
+            "battery_pct": 0.65,
+            "solar_flux": 0.0,
+            "nuclear_gen_kw": 0.0,
+        },
+        {},
+    )
+    assert cmd_night["duty_cycle"] == 0.0
 
