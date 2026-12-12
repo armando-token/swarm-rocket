@@ -178,6 +178,8 @@ ALLOWED_BOOLOPS = (
 )
 
 FORBIDDEN_NODES = (
+    # Live server VM grammar has no tuples (literal or unpacking): "expected RParen, got Comma".
+    ast.Tuple,
     ast.Lambda,
     ast.ClassDef,
     ast.Try,
@@ -236,7 +238,6 @@ ALLOWED_AST_NODES = (
     ast.IfExp,
     ast.Dict,
     ast.List,
-    ast.Tuple,
     ast.Compare,
     ast.Call,
     ast.Constant,

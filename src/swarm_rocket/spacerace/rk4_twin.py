@@ -819,7 +819,7 @@ def _build_raw_flight_telem(
         "alt_m": alt_m,
         "r_m": r_m,
         "body_radius_m": body.radius_m,
-        "body_mu_m3_s2": body.mu_m3_s2,
+        # Live server telem has NO body_mu_m3_s2 (HITL KeyError); keep the twin faithful.
         "body_g_ms2": body.g0_ms2,
         "gravity_ms2": body.g0_ms2,
         "local_g_ms2": local_g,

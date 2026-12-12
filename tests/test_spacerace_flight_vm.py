@@ -105,17 +105,23 @@ def compute_apsides(telem):
     disc = 1.0 + (2.0 * energy * ang_mom * ang_mom) / (mu * mu)
     ecc = math.sqrt(disc) if disc > 0.0 else 0.0
     if energy >= -1e-6:
-        return (1e12, (r - r_body), ecc)
+        return [1e12, (r - r_body), ecc]
     sma = -mu / (2.0 * energy)
-    return (sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc)
+    return [sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc]
 
 def step(telem, mem):
-    apo, peri, ecc = compute_apsides(telem)
+    aps = compute_apsides(telem)
+    apo = aps[0]
+    peri = aps[1]
+    ecc = aps[2]
     if peri >= 152000.0 and ecc < 0.20:
         return {"throttle": 0.0, "pitch_deg": 0.0}
     pitch = clamp(18.0 - 0.025 * telem["v_radial_ms"], -6.0, 22.0)
     return {"throttle": 1.0, "pitch_deg": pitch}
 """
+    # Live server compile_error ("expected RParen, got Comma"): tuples are not in the VM grammar.
+    tuple_src = "def step(telem, mem):\n    a, b = 1, 2\n    return {\"throttle\": 1.0}\n"
+    assert not lint_vm_source(tuple_src, mode="flight").ok
     res_f = lint_vm_source(cookbook_ascent, mode="flight")
     assert res_f.ok, res_f.errors
 
@@ -346,7 +352,7 @@ def step(telem, mem):
         if k in telem:
             bad = 1.0 / 0.0
     required = [
-        "phase", "body_id", "t", "alt_m", "r_m", "body_radius_m", "body_mu_m3_s2",
+        "phase", "body_id", "t", "alt_m", "r_m", "body_radius_m",
         "body_g_ms2", "gravity_ms2", "local_g_ms2", "rot_vel_ms", "escape_vel_ms",
         "target_alt_m", "downrange_m", "pad_error_m", "v_radial_ms", "v_tangential_ms",
         "v_rel_tangential_ms", "v_surface_ms", "v_air_ms", "wind_shear_ms",

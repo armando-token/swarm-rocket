@@ -49,7 +49,15 @@ def compute_apsides(telem):
     \"\"\"Derive (apoapsis_m, periapsis_m, ecc) from raw kinematic telem via vis-viva.\"\"\"
     r = telem["r_m"]
     r_body = telem["body_radius_m"]
-    mu = telem["body_mu_m3_s2"]
+    # Live telem has no body_mu_m3_s2: use SKILL.md constants, else mu = g0 * R^2.
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu == None or mu <= 0.0:
+        mus = {{"earth": 3.986004418e14, "moon": 4.9048695e12, "mars": 4.282837e13, "jupiter": 1.26686534e17}}
+        mu = mus.get(telem.get("body_id", ""), 0.0)
+    if mu <= 0.0:
+        g0 = telem.get("body_g_ms2", telem.get("gravity_ms2", 9.80665))
+        rb = telem["body_radius_m"]
+        mu = g0 * rb * rb
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
 
@@ -58,15 +66,23 @@ def compute_apsides(telem):
     disc = 1.0 + (2.0 * energy * ang_mom * ang_mom) / (mu * mu)
     ecc = math.sqrt(disc) if disc > 0.0 else 0.0
     if energy >= -1e-6:
-        return (1e12, r - r_body, ecc)
+        return [1e12, r - r_body, ecc]
     sma = -mu / (2.0 * energy)
-    return (sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc)
+    return [sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc]
 
 
 def step(telem, mem):
     alt = telem["alt_m"]
     r = telem["r_m"]
-    mu = telem["body_mu_m3_s2"]
+    # Live telem has no body_mu_m3_s2: use SKILL.md constants, else mu = g0 * R^2.
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu == None or mu <= 0.0:
+        mus = {{"earth": 3.986004418e14, "moon": 4.9048695e12, "mars": 4.282837e13, "jupiter": 1.26686534e17}}
+        mu = mus.get(telem.get("body_id", ""), 0.0)
+    if mu <= 0.0:
+        g0 = telem.get("body_g_ms2", telem.get("gravity_ms2", 9.80665))
+        rb = telem["body_radius_m"]
+        mu = g0 * rb * rb
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     v_rel_t = telem["v_rel_tangential_ms"]
@@ -83,7 +99,10 @@ def step(telem, mem):
     target_alt = telem["target_alt_m"]
     n_eng = telem["engine_count"]
 
-    apo, peri, ecc = compute_apsides(telem)
+    aps = compute_apsides(telem)
+    apo = aps[0]
+    peri = aps[1]
+    ecc = aps[2]
 
     # Effective safe periapsis & direct-insertion altitude across 220..620 km shells
     if target_alt < 150000.0:
@@ -330,7 +349,15 @@ def compute_apsides(telem):
     \"\"\"Vis-viva orbital elements from raw kinematics.\"\"\"
     r = telem["r_m"]
     r_body = telem["body_radius_m"]
-    mu = telem["body_mu_m3_s2"]
+    # Live telem has no body_mu_m3_s2: use SKILL.md constants, else mu = g0 * R^2.
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu == None or mu <= 0.0:
+        mus = {{"earth": 3.986004418e14, "moon": 4.9048695e12, "mars": 4.282837e13, "jupiter": 1.26686534e17}}
+        mu = mus.get(telem.get("body_id", ""), 0.0)
+    if mu <= 0.0:
+        g0 = telem.get("body_g_ms2", telem.get("gravity_ms2", 9.80665))
+        rb = telem["body_radius_m"]
+        mu = g0 * rb * rb
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     energy = 0.5 * (vr * vr + vt * vt) - mu / r
@@ -338,9 +365,9 @@ def compute_apsides(telem):
     disc = 1.0 + (2.0 * energy * ang_mom * ang_mom) / (mu * mu)
     ecc = math.sqrt(disc) if disc > 0.0 else 0.0
     if energy >= -1e-6:
-        return (1e12, r - r_body, ecc)
+        return [1e12, r - r_body, ecc]
     sma = -mu / (2.0 * energy)
-    return (sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc)
+    return [sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc]
 
 
 def _step_powered_descent(telem, mem):
@@ -490,7 +517,15 @@ def step(telem, mem):
 
     alt = telem["alt_m"]
     r = telem["r_m"]
-    mu = telem["body_mu_m3_s2"]
+    # Live telem has no body_mu_m3_s2: use SKILL.md constants, else mu = g0 * R^2.
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu == None or mu <= 0.0:
+        mus = {{"earth": 3.986004418e14, "moon": 4.9048695e12, "mars": 4.282837e13, "jupiter": 1.26686534e17}}
+        mu = mus.get(telem.get("body_id", ""), 0.0)
+    if mu <= 0.0:
+        g0 = telem.get("body_g_ms2", telem.get("gravity_ms2", 9.80665))
+        rb = telem["body_radius_m"]
+        mu = g0 * rb * rb
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     v_rel_t = telem["v_rel_tangential_ms"]
@@ -503,7 +538,10 @@ def step(telem, mem):
     mass_t = telem["mass_t"]
     body_id = telem["body_id"]
 
-    apo, peri, ecc = compute_apsides(telem)
+    aps = compute_apsides(telem)
+    apo = aps[0]
+    peri = aps[1]
+    ecc = aps[2]
 
     # Exact safe periapsis floor from planetary atmosphere top + 35 km
     if body_id == "earth":
