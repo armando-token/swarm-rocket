@@ -1,50 +1,43 @@
-# Swarm-rocket V2 Repair & Improvement — Resume Checkpoint
+# Swarm-rocket V2 Repair & Improvement — Completion Summary
 
-- **Paused at**: 2026-12-11T20:58Z (safe pause requested while M5B and M6 had just been dispatched and before any M5B/M6 files were modified)
-- **Repository**: `/home/user/swarm-rocket` on branch `feat/swarm-rocket-p0-p6`
-- **Last Verified Baseline (prior to WIP checkpoint commit)**:
-  - `ADVISOR_ENABLED=false ASYNC_FABLE=false DURABLE_API_ENABLED=false uv run pytest -q tests/` -> **`117 passed, 1 warning in 45.44s`** (verified at M4 completion, `20:56Z`; no source/test/config files modified after that run)
+- **Completed at**: 2026-12-12T02:35Z
+- **Repository**: `/home/user/swarm-rocket` on branch `feat/swarm-rocket-p0-p6` (tag `pre-event-v2-ready`; historical tag `pre-event-ready` preserved untouched; `event-m0`/`m1`/`m2`/`submission-*` reserved for event day)
+- **Verified Gates**:
+  - `ADVISOR_ENABLED=false ASYNC_FABLE=false DURABLE_API_ENABLED=false uv run pytest -q tests/` -> **`123 passed, 1 warning in 63.45s`** (via `bash scripts/smoke_local.sh`, `ENV_AND_CONFIG_OK`, determinism check PASSED)
   - `sha256sum -c artifacts/env_freeze.sha256` -> **`OK`**
-  - `bash scripts/smoke_local.sh` -> **`ENV_AND_CONFIG_OK`**, determinism check PASSED, **`117 passed`**
-  - Isolation: `/home/user/rhi_sim` untouched, `/home/user/swarm-rocket-lab` clean, `/home/user/.env*` untouched, `/home/user/swarm-rocket-eval-sealed/` sealed with `age`.
+  - `sha256sum -c artifacts/RESULTS.sha256` -> **`OK`** (all 10 artifacts verified)
+  - `bash scripts/run_go_ready_benchmarks.sh` -> **ALL GO-READY BENCHMARKS AND CHECKS PASSED** (`2x` cold checkouts, E1–E3 + E5 `N=480` on real unsealed `age` holdout, `e3_calibration.json` `26/26` with `wilson_lcb95 = 0.8713`)
+  - `bash scripts/rollback.sh --kill9-drill` -> **PASSED in `0s`** (`0` duplicate effects); `--verify-only` -> **PASSED in `1s`**
+  - `bash scripts/tmux_event.sh --detach --reset` -> 4 panes (`runner`, `dev_worktree`, `duckdb_tail`, `chaos_rollback`) verified
+  - `agy usage --json` -> **`71.4%` weekly limit remaining (`>= 45%`), `95.7%` 5h limit remaining**
+  - Isolation: `/home/user/pyproject.toml` (`rhi_sim`), `/home/user/swarm-rocket-lab`, `/home/user/.env*`, `/home/user/swarm-rocket-eval-sealed/` untouched.
 
 ---
 
-## Completed Work (`MEGAPLAN_REPARACION_MEJORA_V2.md`)
+## Completed Phases (`MEGAPLAN_REPARACION_MEJORA_V2.md`)
 
 ### Phase 1 — Toolchain, Live Runtime, Transports, M1/M2/M3/M6/M7 Fixes (COMPLETE)
-- **Toolchain & `tmux`**: Installed `tmux 3.4`, `age 1.1.1`, `bwrap 0.9.0`, `tsx v4.23.15`, `tsc 7.0.2`, `websockets==17.4` (`pyproject.toml`, `uv.lock`); created `~/.tmux.conf` and `scripts/tmux_event.sh`; refreshed `artifacts/env_freeze.sha256`; verified `agy` (`73%` weekly quota remaining).
-- **Live Runtime & Transports (`M3`, `M6`)**:
-  - Created `src/swarm_rocket/runner.py` (CLI `--transport [local|http|ws|callback]`, `SchemaSniffer`, WAL startup reconcile, `SIGINT`/`SIGTERM` handlers, `PLANNER_MODE`/`SWARM_MODE`/`ADVISOR_ENABLED` env defaults).
-  - Added `AsyncWebSocketTransport` (`src/swarm_rocket/transports/ws_session.py`), `AsyncSDKHttpTransport` + 4xx receipt handling (`src/swarm_rocket/transports/sdk_http.py`), and `LocalRunnerBridge` WAL reconcile (`src/swarm_rocket/transports/runner_bridge.py`).
-  - Fixed `ACCEPTED -> IN_FLIGHT_ACKED` until `next_obs` confirmation + solar/concurrent Nivel 0 tolerance (`src/swarm_rocket/adapter.py`, `coordinator.py`, `coordinator_swarm.py`).
-  - Fixed `SingleWriterCoordinator.arbitrate()` reserve subtraction across all tracked resources, `AdapterEnvWrapper.commit()` routing through `adapter.submit()`, and `DurableLedger` retry nonce/attempt suffixing (`contracts.py`, `ledger.py`).
-  - Added `tests/test_live_runner_transports.py` and extended `tests/test_p1_core.py`.
-- **Dashboard, Holdout & Scenarios (`M1`, `M2`, `M7`)**:
-  - Fixed `src/swarm_eval/dashboard_min.py` to use `QUANTILE_CONT(decision_latency_warm_p95_ms, 0.95)` (`75.1 ms` on `V2_RHC_ASTAR` in `runs/go_ready/e5_n480/episodes.jsonl`) + per-scenario breakdown.
-  - Fixed `src/swarm_eval/runner.py` holdout loading (`e5_ensemble` requires `--holdout-dir`; `e1..e3` load holdout when passed), migrated `/home/user/swarm-rocket-eval-sealed/` to `age` (`holdout_sealed.tar.gz.age` + `.holdout.key`), removed `S5` tick-0 `capacity_drop_pct` leak (`src/swarm_eval/fixtures.py`), added `expand_solar` to `V1` (`src/swarm_rocket/fsm_rules.py`), and removed hardcoded holdout seeds in `tests/test_p4_planners_swarm.py`.
-  - Fixed `S2_WALLCLOCK_DRIFT`, `S4_PARTIAL_OBS` (`len == 3` canonical keys), `S8_HIDDEN_RESERVE_ONLY` (`uniform(6, 10)`), `src/swarm_rocket/sim_lab.py --variant`, `README.md`, `scripts/run_go_ready_benchmarks.sh` (`/usr/bin/time`), and `scripts/rollback.sh --kill9-drill`.
+- Toolchain (`tmux 3.4`, `age 1.1.1`, `bwrap 0.9.0`, `tsx v4.23.15`, `tsc 7.0.2`, `websockets==17.4`) + `scripts/tmux_event.sh` + `~/.tmux.conf`.
+- Live runtime & transports: `src/swarm_rocket/runner.py` (`SchemaSniffer`, WAL startup reconcile, `SIGINT`/`SIGTERM`), `AsyncWebSocketTransport`, `AsyncSDKHttpTransport`, `LocalRunnerBridge`, `IN_FLIGHT_ACKED` -> `next_obs` confirmation (`M3`), solar-tolerant Nivel 0, and `SingleWriterCoordinator` / `DurableLedger` fixes (`M6`).
+- Dashboard & Holdout: `QUANTILE_CONT(..., 0.95)` in `dashboard_min.py` (`M1`), real `age` holdout loading across `e1..e5`, removed `S5` tick-0 leak & heuristic, added `expand_solar` to `V1` (`M2`), and fixed `S2`/`S4`/`S8`/`sim_lab.py`/`rollback.sh` (`M7`).
 
 ### Phase 2 — `act_batch`, M5 MILP/A* Fixes, `S9–S11`, `.venv-cpsat` & Bakeoff #1 (COMPLETE)
-- Added backward-compatible `act_batch` + `dispatch_act_batch` + `plan_result_to_proposals` across `PolicyProtocol`, `FSMRulesPolicy`, `RHCAStarPolicy`, `RHCMILPPolicy`, `HybridPlannerPolicy`, `CoordinatedSwarmPolicy`, `PACEControlPolicy`, `swarm_rocket.runner`, and `swarm_eval.runner`.
-- Fixed `M5` in `src/swarm_rocket/planner_industry_milp.py` (removed `S5` `e_cap < 20` heuristic, per-recipe `allow_reserve_dip`, `reset_circuit_breaker()` + half-open recovery, `eff_time = min(200.0, 0.35 * tick_ms)`, removed module-level `assert isinstance(...)` so zero import-time HiGHS init, `H=5..6` default, `ProcessPoolExecutor` isolation, saturation-resistant EWMA estimator), dynamic `_mission_lower_bound` (`planner_mission_astar.py`), and `scale=100` precision (`verify_action.py`).
-- Added `S9_BRANCH_MISSION`, `S10_PARALLEL_PLANT_M6_16`, and `S11_SHIPYARD_PRIVATE_CHANNELS` under `extended_scenarios` in `configs/scenario_manifest.yaml` (refreshed `artifacts/env_freeze.sha256`); implemented real sequential `V3_SWARM_COORD` specialists using private role channels and deterministic `COS<=3` `V5_FACTORY_SWARM` wrapper.
-- Created isolated `/home/user/swarm-rocket/.venv-cpsat` (`ortools==9.15.6755`, excluded from `pyproject.toml`/`uv.lock`) + `src/swarm_rocket/cpsat_backend.py`; wrote `tests/test_p7_batch_milp_s9_s11.py` (`13 passed`) and `artifacts/bakeoff1_s10_s11.md` (`S10 M=6`: HiGHS parallel `3.02x` vs V1 at `11.46 ms`; `S11`: real `V3` `46.00` vs `single-async` `18.50`).
+- Backward-compatible `act_batch` + `dispatch_act_batch` + `plan_result_to_proposals`.
+- Fixed `M5` (`planner_industry_milp.py` per-recipe `allow_reserve_dip`, `reset_circuit_breaker()` + half-open, `eff_time = min(200.0, 0.35 * tick_ms)`, zero import-time HiGHS init, `H=5..6`, `ProcessPoolExecutor` isolation, EWMA; dynamic `_mission_lower_bound`; `scale=100`).
+- Added `S9_BRANCH_MISSION`, `S10_PARALLEL_PLANT_M6_16`, `S11_SHIPYARD_PRIVATE_CHANNELS`, isolated `.venv-cpsat` (`ortools==9.15.6755`), and `artifacts/bakeoff1_s10_s11.md` (`S10 M=6`: HiGHS `3.02x` at `11.46 ms`; `S11`: real `V3` `46.00` vs `18.50`).
 
-### Phase 3 (Partial) — Space & Swarm Core Libraries (M5A COMPLETE)
-- Implemented `src/swarm_rocket/propulsion_opt.py` (`4.77 ms` warm), `src/swarm_rocket/orbital_guidance.py` (`0.013 ms` transfer selector, `5.54 ms` PEG-lite step), `src/swarm_rocket/swarm_fleet.py` (`0.22 ms` Hungarian, `3.42 ms` CBBA), and `tests/test_p8_space_swarm_libs.py` (`11 passed`).
+### Phase 3 — Space & Swarm Core Libraries, `S12_FRONTIER_2D`, Bakeoff #2 & Playbook (COMPLETE)
+- Implemented `src/swarm_rocket/propulsion_opt.py` (`<10 ms`), `orbital_guidance.py` (`GravityTurn`, `PEGLiteMPC`, `SuicideBurn`, `aerobraking_thermal_profile`, Hohmann/Bi-Elliptic/Oberth/synodic), and `swarm_fleet.py` (`assign_hungarian`, `run_cbba`, `FleetArchiveStore`).
+- Implemented `src/swarm_eval/frontier_2d.py` (`S12_FRONTIER_2D`, registered in `configs/scenario_manifest.yaml` & `env_freeze.sha256`).
+- Executed Bakeoff #2 (`N=20` CRN seeds) and generated `artifacts/ALGORITHM_PLAYBOOK.md` (`prop_peglite_cbba` `100%` completion, `mean_score = 104462.66` vs `naive_baseline` `27.91`, `0.0%` Max-Q violations, `p_Holm = 2.86e-06 < 0.05`).
 
----
+### Phase 4 — `advisor.py` M4 Fixes, `AsyncFableWorker` Wiring, `FX-01..FX-25` & Live `jev-1.14.0` Calibration (COMPLETE)
+- Fixed all 5 M4 bugs in `src/swarm_rocket/advisor.py` (`TypeSafeJevClient` pooled `AsyncTypeSafeClient` + no `"zdr"` + multi-question framing; `FoundryDecisionClient` `DefaultAzureCredential` + pool; `Claude5Client` pooled `AsyncAnthropic` + no `"mutable_prefix"` + `speed="fast"` + `cache_control` + `BetaAdvisorTool20260301Param` + Foundry `/anthropic/v1/messages`; `DurableProxyClient` pool + `nenya_bridge`; `HybridAdvisorPolicy.act_async` + `verify_action` override revalidation + honest `AdvisorKillSwitch`).
+- Wired `AsyncFableWorker` (`VerifiedArchive` persistence, `ASYNC_FABLE=false` default) and `act_async` into `src/swarm_rocket/runner.py`.
+- Expanded `fixtures/public/fx_01_11.json` to 26 fixtures (`FX-01..FX-25` incl. `FX-04A`/`FX-04B`); offline `e3_calibration.json` `26/26` (`wilson_lcb95 = 0.8713`).
+- Executed live `jev-1.14.0` calibration (`artifacts/e3_live_calibration.json`, `34` live calls, `schema_valid_rate = 1.0`, `21/22` accuracy, `auroc = 1.0`, `brier = 0.0247`, `rtt_p50 = 147.21 ms`, `rtt_p95 = 171.22 ms`, `fx04_permutations` `pair_consistency = 1.0`, `flip_rate = 0.0`).
 
-## Remaining Work to Resume Later
-
-1. **Phase 3B (`S12_FRONTIER_2D` + Bakeoff #2)**:
-   - Implement `src/swarm_eval/frontier_2d.py` (`S12_FRONTIER_2D` continuous RK4 2D ascent -> LEO -> escape -> return -> ISRU orbital depot with rival bots) and register in `swarm_eval/{fixtures,runner}.py` & `configs/scenario_manifest.yaml` (`extended_scenarios` + refresh `artifacts/env_freeze.sha256`).
-   - Run Bakeoff #2 (`p_Holm < 0.05` over naive baseline), write `artifacts/ALGORITHM_PLAYBOOK.md`, and add `S12_FRONTIER_2D` tests to `tests/test_p8_space_swarm_libs.py`.
-2. **Phase 4 (`advisor.py` M4 Fixes, `AsyncFableWorker` & Live `jev-1.14.0` Calibration)**:
-   - Fix all 5 M4 bugs in `src/swarm_rocket/advisor.py` (`TypeSafeJevClient` `AsyncTypeSafeClient` + remove `"zdr"` + `max_retries=0` + multi-question framing; `FoundryDecisionClient` `DefaultAzureCredential`; `Claude5Client` `AsyncAnthropic` + remove `"mutable_prefix"` + `cache_control` + `speed="fast"` + `BetaAdvisorTool20260301Param`; `DurableProxyClient` pool/bridge; `HybridAdvisorPolicy.act_async()` + `verify_action` revalidation on changed `action_type` + honest `AdvisorKillSwitch.record()`).
-   - Wire `AsyncFableWorker` into `src/swarm_rocket/runner.py` (`VerifiedArchive`, non-blocking, `ADVISOR_ENABLED=false` & `ASYNC_FABLE=false` defaults).
-   - Expand `fixtures/public/fx_01_11.json` to `n >= 25` (`FX-01..FX-25`), update `tests/test_p5_advisor_fx01_11.py`, and run live `jev-1.14.0` calibration using `/home/user/.env.bakeoff` -> `artifacts/e3_live_calibration.json`.
-3. **Phase 5 (Drills, Final Verification & Freeze)**:
-   - Run live WS/HTTP contract drift drill (`0` double commits) + `kill -9` `V2 -> V1` WAL rollback drill (`<10 s`).
-   - Run `ADVISOR_ENABLED=false ASYNC_FABLE=false DURABLE_API_ENABLED=false uv run pytest -q tests/`, `sha256sum -c artifacts/env_freeze.sha256`, `agy usage --json` (`>= 45%`), refresh `RESULTS.sha256` & `GO_READY_REPORT.md`, commit cleanly, and tag `pre-event-v2-ready`.
+### Phase 5 — Live Drills, Benchmark Refresh & Freeze `pre-event-v2-ready` (COMPLETE)
+- Verified live TCP WS + HTTP contract drift drill (`rev`/`cycle`/`ts_ms`, `energy_mj`/`fuel_t`, lost ACKs, `409`/`422`) with `0` double commits (`tests/test_live_runner_transports.py`).
+- Verified `V2 -> kill -9 -> V1` WAL rollback drill (`0s`, `0` duplicate effects).
+- Refreshed `artifacts/{e1..e5_scoreboard.md, e3_calibration.json, GO_READY_REPORT.md, RESULTS.sha256}` and created tag `pre-event-v2-ready`.

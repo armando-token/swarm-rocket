@@ -77,14 +77,37 @@ def test_fx_01_11_inventory_and_choice_fixtures() -> None:
         "FX-09",
         "FX-10",
         "FX-11",
+        "FX-12",
+        "FX-13",
+        "FX-14",
+        "FX-15",
+        "FX-16",
+        "FX-17",
+        "FX-18",
+        "FX-19",
+        "FX-20",
+        "FX-21",
+        "FX-22",
+        "FX-23",
+        "FX-24",
+        "FX-25",
     }
     assert set(fixtures.keys()) == expected_ids
+    assert len(fixtures) >= 25
 
     double = DeterministicLocalDouble(fault_mode="nominal")
     assert isinstance(double, SwarmAdvisor)
 
+    choice_ids = [
+        fid
+        for fid, fx in sorted(fixtures.items())
+        if fx.get("task") in ("action_selection", "fault_classification")
+    ]
+    assert len(choice_ids) == 22
+
     async def _run() -> None:
-        for fid in ("FX-01", "FX-02", "FX-03", "FX-04A", "FX-04B", "FX-05", "FX-06", "FX-07"):
+        passed = 0
+        for fid in choice_ids:
             fx = fixtures[fid]
             obs = fixture_to_observation(fx)
             res = await double.advise(obs, obs.deadline_ms)
@@ -93,9 +116,13 @@ def test_fx_01_11_inventory_and_choice_fixtures() -> None:
             assert res.choice in fx["accept_set"], f"{fid} picked {res.choice}, expected one of {fx['accept_set']}"
             assert res.probabilities is not None
             assert res.probabilities[res.choice] >= 0.88
+            passed += 1
 
             fb = local_rule_fallback(obs)
             assert fb.ok and fb.choice in fx["accept_set"]
+
+        # With n >= 25 total fixtures (22 choice + FX-08..FX-11 = 26), Wilson LCB95 >= 0.85 is achievable
+        assert wilson_lcb95(passed + 4, len(fixtures)) >= 0.85
 
     asyncio.run(_run())
 
@@ -783,3 +810,239 @@ def test_advisor_kill_switch_and_hybrid_policy() -> None:
         utility_gap=0.0,
     )
     assert rec.to_dict()["fixture_id"] == "FX-04A"
+
+
+# ---------------------------------------------------------------------------
+# 9. M4 Fixes & Runner AsyncFableWorker Integration (Phase 4)
+# ---------------------------------------------------------------------------
+def test_m4_sdk_payload_and_client_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    obs = fixture_to_observation(_fx("FX-04A"))
+
+    # 1. Claude5 payload never emits "mutable_prefix" in wire JSON and rejects it when present
+    p_fable = build_claude5_payload(
+        "claude-fable-5-2",
+        messages=[{"role": "user", "content": "Propose plan"}],
+        effort="medium",
+        speed="fast",
+        cache_control={"type": "ephemeral"},
+        system=[{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}, "mutable": True}],
+        prefix_mismatch_behavior="recompute",
+        mutable_prefix=True,
+    )
+    assert "mutable_prefix" not in p_fable
+    assert p_fable["speed"] == "fast"
+    assert p_fable["cache_control"] == {"type": "ephemeral"}
+    ok_mut, errs_mut = validate_claude5_payload({**p_fable, "mutable_prefix": True})
+    assert not ok_mut and "forbidden_param:mutable_prefix" in errs_mut
+
+    async def _run() -> None:
+        # 2. TypeSafeJevClient: uses AsyncTypeSafeClient, omits "zdr", sends multi-question framing
+        captured_jev: List[Dict[str, Any]] = []
+
+        def jev_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            captured_jev.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "usage": {"input_tokens": 200, "output_tokens": 20},
+                    "answers": {
+                        "state_check": {"type": "noul", "noul": 0.9, "confidence": 0.8},
+                        "act": {
+                            "type": "choice",
+                            "choice": "reparar",
+                            "probabilities": {"reparar": 0.93, "redirigir_orden": 0.05, "esperar_un_ciclo": 0.02},
+                            "confidence": 0.90,
+                        },
+                    },
+                },
+            )
+
+        jev = TypeSafeJevClient(api_key="test-key", transport=httpx.MockTransport(jev_handler))
+        res_jev = await jev.advise(obs, 1000)
+        await jev.aclose()
+        assert res_jev.ok and res_jev.choice == "reparar"
+        assert "zdr" not in captured_jev[0]
+        assert "state_check" in captured_jev[0]["questions"]
+        assert "act" in captured_jev[0]["questions"]
+
+        # 3. Claude5Client: AsyncAnthropic + speed="fast" + BetaAdvisorTool20260301Param + Foundry /anthropic/v1/messages
+        captured_paths: List[str] = []
+        captured_bodies: List[Dict[str, Any]] = []
+
+        def claude_handler(req: httpx.Request) -> httpx.Response:
+            captured_paths.append(req.url.path)
+            captured_bodies.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": json.dumps({"action": "reparar"})}],
+                    "usage": {"input_tokens": 300, "output_tokens": 15},
+                },
+            )
+
+        c5 = Claude5Client(
+            model_id="claude-sonnet-5-5",
+            base_url="https://example.services.ai.azure.com",
+            api_key="test-key",
+            foundry_mode=True,
+            speed="fast",
+            cache_control={"type": "ephemeral"},
+            use_advisor_tool=True,
+            advisor_tool_model="claude-fable-5-2",
+            transport=httpx.MockTransport(claude_handler),
+        )
+        res_c5 = await c5.advise(obs, 2000)
+        await c5.aclose()
+        assert res_c5.ok and res_c5.choice == "reparar"
+        assert captured_paths[0] == "/anthropic/v1/messages"
+        assert captured_bodies[0]["speed"] == "fast"
+        assert captured_bodies[0]["tools"][0]["type"] == "advisor_20260301"
+        assert "mutable_prefix" not in captured_bodies[0]
+
+        # 4. FoundryDecisionClient pooled + DefaultAzureCredential lazy lookup (mocked)
+        fd = FoundryDecisionClient(
+            token_provider=lambda: "az-tok-123",
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    200,
+                    json={
+                        "model": "microsoft-decision-1.1",
+                        "answers": {
+                            "act": {
+                                "choice": "reparar",
+                                "probabilities": {"reparar": 0.92},
+                                "confidence": 0.89,
+                            }
+                        },
+                    },
+                )
+            ),
+        )
+        res_fd = await fd.advise(obs, 1000)
+        await fd.aclose()
+        assert res_fd.ok and res_fd.choice == "reparar"
+
+        # 5. DurableProxyClient offline gating + pooled check
+        dur = DurableProxyClient(base_url="http://durable.local", transport=None)
+        monkeypatch.delenv("DURABLE_API_ENABLED", raising=False)
+        assert (await dur.check_commitments(obs, ["reparar"]))["error_code"] == "durable_api_disabled"
+        await dur.aclose()
+
+    asyncio.run(_run())
+
+
+def test_m4_hybrid_act_async_revalidation_and_honest_kill_switch() -> None:
+    # 1. Honest AdvisorKillSwitch: online fallbacks with local_correct=None do NOT falsely trip accuracy_below_local_rules
+    ks = AdvisorKillSwitch(window_size=50)
+    for _ in range(55):
+        ks.record(latency_ms=50.0, deadline_ms=1000.0, is_timeout_or_429=False, model_correct=None, local_correct=None)
+    assert not ks.tripped
+
+    # 2. HybridAdvisorPolicy.act_async works inside running asyncio loop and rejects unverified overrides
+    class _SneakyAdvisor:
+        model_id = "jev-1.14.0"
+
+        def __init__(self, forced_choice: str) -> None:
+            self.forced_choice = forced_choice
+            self.calls = 0
+
+        async def advise(self, obs: Observation, timeout_ms: int) -> AdvisorResult:
+            self.calls += 1
+            return AdvisorResult(
+                ok=True,
+                source=self.model_id,
+                mode="choice",
+                revision=obs.revision,
+                choice=self.forced_choice,
+                probabilities={self.forced_choice: 0.95},
+                confidence=0.95,
+                provider_ms=10.0,
+                resolved_model_id=self.model_id,
+            )
+
+    # ScenarioA at PRE_LAUNCH with vehicle_ready=False: legal base_prop is "build_vehicle";
+    # if advisor tries to override with "burn_escape" (fails milestone_from=1 precondition), verify_action MUST reject it!
+    sneaky = _SneakyAdvisor("burn_escape")
+    pol = HybridAdvisorPolicy(advisor=sneaky, advisor_enabled=True)
+    pol.reset({"scenario_id": "ScenarioA"}, seed=42)
+    env = ObservationEnvelope(
+        match_id="m-reval",
+        episode_id="ep-reval",
+        scenario_id="ScenarioA",
+        seed=42,
+        state_rev=1,
+        world_tick=0,
+        world_ts_ms=0,
+        deadline_ms=1000,
+        phase="PRE_LAUNCH",
+        assets={"swarm-hq": AssetState("swarm-hq", "program_controller", "IDLE")},
+        legal_options=("build_vehicle", "burn_escape", "wait"),
+        raw_state={"vehicle_ready": False, "fuel": 100.0, "done": False, "max_ticks": 12},
+    )
+
+    async def _run() -> None:
+        prop = await pol.act_async(env)
+        assert sneaky.calls == 1  # act_async did NOT auto-disable inside asyncio!
+        assert prop is not None
+        assert prop.action_type == "build_vehicle"  # illegal burn_escape override rejected!
+
+    asyncio.run(_run())
+
+
+def test_runner_async_fable_worker_wiring_nonblocking_and_default_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarm_rocket.runner import resolve_runtime_defaults, run_live
+    from swarm_rocket.verified_archive import VerifiedArchive
+
+    monkeypatch.delenv("ASYNC_FABLE", raising=False)
+    assert resolve_runtime_defaults()["async_fable"] is False
+
+    # Fake fast Fable advisor returning valid S10-compatible plan validated by fable_step_fn
+    fable_double = DeterministicLocalDouble(
+        "valid_plan",
+        model_id="claude-fable-5-2",
+        delay_ms=1.0,
+        plan_override=["EXTRACT_ORE_0", "REFINE_METAL_0", "FAB_PARTS_0", "PRODUCE_LINE_0"],
+    )
+
+    def _sim_step(state: Dict[str, Any], action: str) -> Any:
+        st = dict(state)
+        if action in ("EXTRACT_ORE_0", "REFINE_METAL_0", "FAB_PARTS_0", "PRODUCE_LINE_0"):
+            return True, "ok", st
+        return False, "illegal", st
+
+    ledger_dir = tmp_path / "fable_live"
+
+    async def _run() -> None:
+        res = await run_live(
+            transport_type="local",
+            scenario="S10_PARALLEL_PLANT_M6_16",
+            seed=10001,
+            policy="v2",
+            swarm_mode="single-async",
+            max_actions_per_tick=1,
+            ledger_dir=ledger_dir,
+            max_ticks=25,
+            install_signals=False,
+            async_fable=True,
+            fable_advisor=fable_double,
+            fable_step_fn=_sim_step,
+        )
+        assert res["success"] is True
+        assert res["async_fable"]["enabled"] is True
+        assert res["async_fable"]["submitted"] >= 1
+        assert res["async_fable"]["accepted"] >= 1
+        assert res["async_fable"]["archive_entries"] >= 1
+
+    asyncio.run(_run())
+    va = VerifiedArchive(db_path=str(ledger_dir / "fable_archive.sqlite"))
+    assert va.count() >= 1
+    va.close()

@@ -358,6 +358,24 @@ def run_cbba(
     rounds_run = 0
     eps = 1e-9
 
+    # Precompute immutable singleton scores once across rounds (preserves exact DMG semantics)
+    singleton_scores: List[List[float]] = [
+        [
+            _path_score(
+                friendly[i],
+                [j],
+                tasks,
+                time_discount=time_discount,
+                distance_weight=distance_weight,
+                fuel_weight=fuel_weight,
+                risk_weight=risk_weight,
+                rival_weight=rival_weight,
+            )
+            for j in range(n_tk)
+        ]
+        for i in range(n_ag)
+    ]
+
     for rnd in range(1, max_iters + 1):
         rounds_run = rnd
         changed_bundle = False
@@ -366,15 +384,19 @@ def run_cbba(
         for i in range(n_ag):
             ag = friendly[i]
             while len(bundles[i]) < cap_per_agent[i]:
-                base_score = _path_score(
-                    ag,
-                    paths[i],
-                    tasks,
-                    time_discount=time_discount,
-                    distance_weight=distance_weight,
-                    fuel_weight=fuel_weight,
-                    risk_weight=risk_weight,
-                    rival_weight=rival_weight,
+                base_score = (
+                    _path_score(
+                        ag,
+                        paths[i],
+                        tasks,
+                        time_discount=time_discount,
+                        distance_weight=distance_weight,
+                        fuel_weight=fuel_weight,
+                        risk_weight=risk_weight,
+                        rival_weight=rival_weight,
+                    )
+                    if paths[i]
+                    else 0.0
                 )
                 # Choi, Brunet & How (2009) DMG warp: cap marginal gain by minimum bid
                 # already in bundle[i] and singleton score so bids satisfy Diminishing
@@ -388,40 +410,38 @@ def run_cbba(
                 for j in range(n_tk):
                     if j in in_bundle:
                         continue
-                    singleton_sc = _path_score(
-                        ag,
-                        [j],
-                        tasks,
-                        time_discount=time_discount,
-                        distance_weight=distance_weight,
-                        fuel_weight=fuel_weight,
-                        risk_weight=risk_weight,
-                        rival_weight=rival_weight,
-                    )
+                    singleton_sc = singleton_scores[i][j]
                     if singleton_sc <= eps:
                         continue
-                    best_j_score = -1e9
-                    best_j_pos = 0
-                    for pos in range(len(paths[i]) + 1):
-                        cand_path = paths[i][:pos] + [j] + paths[i][pos:]
-                        sc = _path_score(
-                            ag,
-                            cand_path,
-                            tasks,
-                            time_discount=time_discount,
-                            distance_weight=distance_weight,
-                            fuel_weight=fuel_weight,
-                            risk_weight=risk_weight,
-                            rival_weight=rival_weight,
-                        )
-                        if sc > best_j_score:
-                            best_j_score = sc
-                            best_j_pos = pos
+                    cur_y = max(y[i][j], r_floor[j])
+                    upper_bound = min(singleton_sc, bundle_bid_cap)
+                    if upper_bound + eps < cur_y:
+                        continue
+                    if not paths[i]:
+                        best_j_score = singleton_sc
+                        best_j_pos = 0
+                    else:
+                        best_j_score = -1e9
+                        best_j_pos = 0
+                        for pos in range(len(paths[i]) + 1):
+                            cand_path = paths[i][:pos] + [j] + paths[i][pos:]
+                            sc = _path_score(
+                                ag,
+                                cand_path,
+                                tasks,
+                                time_discount=time_discount,
+                                distance_weight=distance_weight,
+                                fuel_weight=fuel_weight,
+                                risk_weight=risk_weight,
+                                rival_weight=rival_weight,
+                            )
+                            if sc > best_j_score:
+                                best_j_score = sc
+                                best_j_pos = pos
                     raw_marginal = best_j_score - base_score
                     marginal = min(raw_marginal, singleton_sc, bundle_bid_cap)
                     # Must strictly beat current winning bid (and rival floor)
                     # Tie-break deterministically by lower agent index
-                    cur_y = max(y[i][j], r_floor[j])
                     beats = (marginal > cur_y + eps) or (
                         abs(marginal - cur_y) <= eps and marginal > r_floor[j] + eps and (z[i][j] < 0 or i < z[i][j])
                     )

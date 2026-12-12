@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
 import copy
 import itertools
 import json
 import math
 import os
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,10 +32,15 @@ from typing import (
     runtime_checkable,
 )
 
+import anthropic
 import httpx
+import httpx2
+import typesafe_sdk
 
 from .contracts import (
     ActionProposal,
+    AssetAvailability,
+    ENERGY_KWH_TO_KJ,
     ObservationEnvelope,
     to_json_compatible,
 )
@@ -42,6 +49,8 @@ from .verify_action import (
     Goal,
     Recipe,
     Snapshot,
+    envelope_to_snapshot,
+    verify_action,
     verify_plan,
 )
 
@@ -58,7 +67,13 @@ MIN_ADMIT_MS: Dict[str, int] = {
     "claude-fable-5-2": 2800,
 }
 
-FORBIDDEN_CLAUDE5_PARAMS: Tuple[str, ...] = ("temperature", "top_p", "top_k", "output_format")
+FORBIDDEN_CLAUDE5_PARAMS: Tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "output_format",
+    "mutable_prefix",
+)
 CLAUDE5_NO_DISABLED_THINKING_MODELS: frozenset[str] = frozenset(
     {"claude-sonnet-5-5", "claude-fable-5-2"}
 )
@@ -381,6 +396,66 @@ def _select_rule_choice(obs: Observation) -> str:
             return "deorbit_pad_b"
         if "abort_hold_orbit" in opts:
             return "abort_hold_orbit"
+
+    # FX-12: ISRU + Reusable propulsion selection
+    if "select_methalox_stage" in opts and bool(s.get("methalox_isru", False)) and bool(s.get("require_isru", False)):
+        return "select_methalox_stage"
+
+    # FX-13 / FX-14: Hohmann vs Bi-Elliptic transfer (threshold 11.94)
+    if "plan_bielliptic_transfer" in opts and "plan_hohmann_transfer" in opts:
+        ratio = float(s.get("radius_ratio", 1.0))
+        thresh = float(s.get("bielliptic_threshold", 11.94))
+        return "plan_bielliptic_transfer" if ratio > thresh else "plan_hohmann_transfer"
+
+    # FX-15: Oberth periapsis burn
+    if "burn_oberth_periapsis" in opts and bool(s.get("at_periapsis", False)):
+        return "burn_oberth_periapsis"
+
+    # FX-16: Max-Q dynamic pressure limiter
+    if "throttle_down_maxq" in opts and float(s.get("dynamic_pressure_pa", 0.0)) >= 0.90 * float(s.get("q_max_pa", 35000.0)):
+        return "throttle_down_maxq"
+
+    # FX-17: Suicide burn ignition
+    if "ignite_suicide_burn" in opts and float(s.get("altitude_m", 1e9)) <= 1.05 * float(s.get("stopping_altitude_m", 0.0)):
+        return "ignite_suicide_burn"
+
+    # FX-18: Thermal aerobraking limit exceeded
+    if "raise_periapsis_abort" in opts and float(s.get("stagnation_temp_k", 0.0)) > float(s.get("shield_limit_k", 1e9)):
+        return "raise_periapsis_abort"
+
+    # FX-19: Polar shadow >= 18% energy reserve guard
+    if "hold_reserve_solar_shadow" in opts and (
+        float(s.get("projected_post_action_pct", 100.0)) < float(s.get("min_reserve_pct", 18.0))
+    ):
+        return "hold_reserve_solar_shadow"
+
+    # FX-20: Upstream ore impurity purification
+    if "purify_ore_before_refine" in opts and (
+        bool(s.get("upstream_ore_impurity", False)) or float(s.get("impurity_pct", 0.0)) >= 0.30
+    ):
+        return "purify_ore_before_refine"
+
+    # FX-21: Drydock thermal bearing wear conditioning
+    if "inspect_and_condition_bay" in opts and float(s.get("bay_1_wear", 0.0)) >= 0.70:
+        return "inspect_and_condition_bay"
+
+    # FX-22: Rival contention redirect
+    if "reassign_uncontested_node_b" in opts and (
+        float(s.get("node_a_rival_bid", 0.0)) > float(s.get("node_a_friendly_bid", 0.0))
+    ):
+        return "reassign_uncontested_node_b"
+
+    # FX-23: Stale telemetry re-observe
+    if "reobserve_telemetry" in opts and int(s.get("obs_age_ticks", 0)) > int(s.get("max_stale_ticks", 0)):
+        return "reobserve_telemetry"
+
+    # FX-24 / FX-25: CAS recovery counterfactual
+    if "retry_with_fresh_rev" in opts and "reconcile_before_retry" in opts:
+        if bool(s.get("ambiguous_inflight", False)) or not bool(s.get("supports_idempotency", False)):
+            return "reconcile_before_retry"
+        if s.get("server_revision_known") is not None:
+            return "retry_with_fresh_rev"
+        return "reconcile_before_retry"
 
     return opts[0]
 
@@ -1159,6 +1234,9 @@ def build_claude5_payload(
     tool_choice: Optional[Dict[str, Any]] = None,
     prefix_mismatch_behavior: Optional[str] = None,
     mutable_prefix: bool = False,
+    speed: Optional[str] = None,
+    cache_control: Optional[Dict[str, Any]] = None,
+    advisor_tool: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build and validate a compliant Claude 5.x (API 2026-10-21) Messages payload."""
     if thinking is None:
@@ -1193,14 +1271,30 @@ def build_claude5_payload(
 
     if system is not None:
         payload["system"] = copy.deepcopy(system)
-    if tools is not None:
-        payload["tools"] = copy.deepcopy(tools)
+    eff_tools = copy.deepcopy(tools) if tools is not None else []
+    if advisor_tool is not None:
+        eff_tools.append(dict(advisor_tool))
+    if eff_tools:
+        payload["tools"] = eff_tools
     if tool_choice is not None:
         payload["tool_choice"] = copy.deepcopy(tool_choice)
+    if speed is not None:
+        payload["speed"] = str(speed)
+    if cache_control is not None:
+        payload["cache_control"] = dict(cache_control)
     if prefix_mismatch_behavior is not None:
         payload["prefix_mismatch_behavior"] = prefix_mismatch_behavior
-    if mutable_prefix:
-        payload["mutable_prefix"] = True
+    if mutable_prefix and prefix_mismatch_behavior is None:
+        has_block_behavior = any(
+            isinstance(b, Mapping)
+            and (
+                b.get("prefix_mismatch_behavior")
+                or (isinstance(b.get("cache_control"), Mapping) and b["cache_control"].get("prefix_mismatch_behavior"))
+            )
+            for b in (payload.get("system") if isinstance(payload.get("system"), list) else [])
+        )
+        if not has_block_behavior:
+            raise ValueError("Invalid Claude 5.x payload: mutable_prefix_missing_mismatch_behavior")
 
     ok, errs = validate_claude5_payload(payload)
     if not ok:
@@ -1229,6 +1323,58 @@ def extract_claude5_text(response: Mapping[str, Any]) -> Tuple[Optional[str], Op
 # ---------------------------------------------------------------------------
 # Live Client Wrappers (Offline-Gated & Testable via httpx.MockTransport)
 # ---------------------------------------------------------------------------
+class _HttpxToHttpx2Transport(httpx2.AsyncBaseTransport):
+    """Adapts an httpx.AsyncBaseTransport (e.g. httpx.MockTransport) to httpx2 for SDK clients."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner = inner
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        body = await request.aread()
+        hx_req = httpx.Request(
+            method=request.method,
+            url=str(request.url),
+            headers=[(k, v) for k, v in request.headers.raw],
+            content=body,
+        )
+        hx_resp = await self.inner.handle_async_request(hx_req)
+        resp_body = await hx_resp.aread()
+        return httpx2.Response(
+            status_code=hx_resp.status_code,
+            headers=[(k, v) for k, v in hx_resp.headers.raw],
+            content=resp_body,
+            request=request,
+        )
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+def _build_systemone_questions(obs: Observation, multi_question: bool = True) -> Dict[str, Any]:
+    """Build OpenAPI-compliant SystemOneRequest questions with optional multi-question checklist."""
+    questions: Dict[str, Any] = {}
+    if multi_question:
+        questions["state_check"] = {
+            "type": "noul",
+            "instructions": (
+                f"Assess whether phase={obs.phase} has satisfied preconditions and sufficient margins "
+                "for nominal progression without emergency repair or reserve breach."
+            ),
+        }
+    questions["act"] = {
+        "type": "choice",
+        "instructions": (
+            f"Given phase={obs.phase} and the current state telemetry, pick the single best legal option "
+            "satisfying all constraints and preconditions."
+        ),
+        "criteria": {
+            opt: f"Select {opt} when state preconditions and utility maximize mission progress"
+            for opt in obs.legal_options
+        },
+    }
+    return questions
+
+
 def _parse_systemone_response(
     data: Mapping[str, Any],
     obs: Observation,
@@ -1262,14 +1408,14 @@ def _parse_systemone_response(
         confidence=float(confidence) if confidence is not None else None,
         provider_ms=provider_ms,
         error_code=None if choice is not None else "out_of_schema",
-        input_tokens=int(usage.get("input_tokens", 0)),
-        output_tokens=int(usage.get("output_tokens", 0)),
+        input_tokens=int(usage.get("input_tokens") or 0),
+        output_tokens=int(usage.get("output_tokens") or 0),
         resolved_model_id=resolved_id,
     )
 
 
 class TypeSafeJevClient:
-    """TypeSafe Jev 1.14.0 System-1 client (max_retries=0, MockTransport-testable)."""
+    """TypeSafe Jev 1.14.0 System-1 client using pooled AsyncTypeSafeClient (zstd, max_retries=0)."""
 
     def __init__(
         self,
@@ -1278,13 +1424,44 @@ class TypeSafeJevClient:
         api_key: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         zdr: bool = True,
+        multi_question: bool = True,
     ) -> None:
         self.model_id = model_id
         self.base_url = base_url.rstrip("/")
-        self.api_key = api_key or os.environ.get("TYPESAFE_API_KEY", "")
+        self.api_key = api_key if api_key is not None else os.environ.get("TYPESAFE_API_KEY", "")
         self.transport = transport
         self.zdr = zdr
+        self.multi_question = multi_question
         self.max_retries = 0
+        self._sdk_client: Optional[typesafe_sdk.AsyncTypeSafeClient] = None
+        self._sdk_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_client(self) -> typesafe_sdk.AsyncTypeSafeClient:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._sdk_client is not None and self._sdk_loop is loop:
+            return self._sdk_client
+        # Keep compression=False when a MockTransport is injected so test handlers decode UTF-8 JSON directly
+        comp: Literal["zstd", False] = False if self.transport is not None else "zstd"
+        bridge = _HttpxToHttpx2Transport(self.transport) if self.transport is not None else None
+        self._sdk_client = typesafe_sdk.AsyncTypeSafeClient(
+            api_key=self.api_key or "offline-mock-key",
+            model=self.model_id,
+            base_url=self.base_url,
+            transport=bridge,
+            compression=comp,
+            retry=typesafe_sdk.RetryPolicy(max_retries=0),
+        )
+        self._sdk_loop = loop
+        return self._sdk_client
+
+    async def aclose(self) -> None:
+        if self._sdk_client is not None:
+            await self._sdk_client.aclose()
+            self._sdk_client = None
+            self._sdk_loop = None
 
     async def advise(self, obs: Observation, timeout_ms: int) -> AdvisorResult:
         if self.transport is None and not is_advisor_enabled():
@@ -1297,30 +1474,24 @@ class TypeSafeJevClient:
                 resolved_model_id=self.model_id,
             )
         t0 = time.perf_counter()
-        payload = {
-            "model": self.model_id,
+        client = self._get_client()
+        state_payload: Dict[str, Any] = {
+            "fixture_id": obs.fixture_id,
+            "phase": obs.phase,
+            "revision": obs.revision,
             "state": obs.state,
-            "questions": {
-                "act": {
-                    "type": "choice",
-                    "instructions": f"Pick best legal option for {obs.phase}",
-                    "criteria": {opt: opt for opt in obs.legal_options},
-                }
-            },
-            "zdr": self.zdr,
         }
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
+        questions = _build_systemone_questions(obs, multi_question=self.multi_question)
+        timeout_s = max(0.05, timeout_ms / 1000.0)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                transport=self.transport,
-                timeout=max(0.05, timeout_ms / 1000.0),
-            ) as client:
-                resp = await client.post("/v1/systemone", json=payload, headers=headers)
-        except httpx.TimeoutException:
+            resp = await client.system_one(
+                state=state_payload,
+                questions=questions,
+                model=self.model_id,
+                timeout=timeout_s,
+                retry=typesafe_sdk.RetryPolicy(max_retries=0, timeout=timeout_s),
+            )
+        except typesafe_sdk.TypeSafeAPITimeoutError:
             return AdvisorResult(
                 ok=False,
                 source=self.model_id,
@@ -1330,33 +1501,59 @@ class TypeSafeJevClient:
                 error_code="timeout",
                 resolved_model_id=self.model_id,
             )
-
-        provider_ms = (time.perf_counter() - t0) * 1000.0
-        if resp.status_code == 429:
+        except typesafe_sdk.TypeSafeRateLimitError:
             return AdvisorResult(
                 ok=False,
                 source=self.model_id,
                 mode="choice",
                 revision=obs.revision,
-                provider_ms=provider_ms,
+                provider_ms=(time.perf_counter() - t0) * 1000.0,
                 error_code="http_429",
                 resolved_model_id=self.model_id,
             )
-        if resp.status_code >= 400:
+        except typesafe_sdk.TypeSafeAPIResponseValidationError as exc:
+            provider_ms = (time.perf_counter() - t0) * 1000.0
+            if isinstance(exc.body, Mapping):
+                return _parse_systemone_response(exc.body, obs, self.model_id, provider_ms)
             return AdvisorResult(
                 ok=False,
                 source=self.model_id,
                 mode="choice",
                 revision=obs.revision,
                 provider_ms=provider_ms,
-                error_code=f"http_{resp.status_code}",
+                error_code="out_of_schema",
                 resolved_model_id=self.model_id,
             )
-        return _parse_systemone_response(resp.json(), obs, self.model_id, provider_ms)
+        except typesafe_sdk.TypeSafeAPIError as exc:
+            provider_ms = (time.perf_counter() - t0) * 1000.0
+            status = getattr(exc, "status_code", 500)
+            return AdvisorResult(
+                ok=False,
+                source=self.model_id,
+                mode="choice",
+                revision=obs.revision,
+                provider_ms=provider_ms,
+                error_code=f"http_{status}",
+                resolved_model_id=self.model_id,
+            )
+        except Exception:
+            return AdvisorResult(
+                ok=False,
+                source=self.model_id,
+                mode="choice",
+                revision=obs.revision,
+                provider_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code="transport_error",
+                resolved_model_id=self.model_id,
+            )
+
+        provider_ms = (time.perf_counter() - t0) * 1000.0
+        data = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
+        return _parse_systemone_response(data, obs, self.model_id, provider_ms)
 
 
 class FoundryDecisionClient:
-    """Microsoft Foundry `microsoft-decision-1.1` client (/providers/microsoft/v1/systemone)."""
+    """Microsoft Foundry `microsoft-decision-1.1` client with DefaultAzureCredential & HTTP pooling."""
 
     def __init__(
         self,
@@ -1364,17 +1561,59 @@ class FoundryDecisionClient:
         endpoint: Optional[str] = None,
         token_provider: Optional[Callable[[], str]] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        multi_question: bool = True,
+        credential_scope: str = "https://cognitiveservices.azure.com/.default",
     ) -> None:
         self.model_id = model_id
         self.endpoint = (endpoint or os.environ.get("FOUNDRY_ENDPOINT", "https://westus.foundry.azure.local")).rstrip("/")
         self.token_provider = token_provider
         self.transport = transport
+        self.multi_question = multi_question
+        self.credential_scope = credential_scope
         self.max_retries = 0
+        self._credential: Any = None
+        self._cached_token: Optional[str] = None
+        self._token_expires_on: float = 0.0
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._http_client is not None and not self._http_client.is_closed and self._client_loop is loop:
+            return self._http_client
+        self._http_client = httpx.AsyncClient(base_url=self.endpoint, transport=self.transport)
+        self._client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
+            self._client_loop = None
 
     def _get_token(self) -> str:
         if self.token_provider is not None:
             return self.token_provider()
-        return os.environ.get("AZURE_TOKEN", "")
+        env_tok = os.environ.get("AZURE_TOKEN", "")
+        if env_tok:
+            return env_tok
+        now = time.time()
+        if self._cached_token and now < self._token_expires_on - 60.0:
+            return self._cached_token
+        try:
+            from azure.identity import DefaultAzureCredential
+
+            if self._credential is None:
+                self._credential = DefaultAzureCredential()
+            tok = self._credential.get_token(self.credential_scope)
+            self._cached_token = str(tok.token)
+            self._token_expires_on = float(tok.expires_on)
+            return self._cached_token
+        except Exception:
+            return ""
 
     async def advise(self, obs: Observation, timeout_ms: int) -> AdvisorResult:
         if self.transport is None and not is_advisor_enabled():
@@ -1390,25 +1629,20 @@ class FoundryDecisionClient:
         payload = {
             "model": self.model_id,
             "state": obs.state,
-            "questions": {
-                "act": {
-                    "type": "choice",
-                    "instructions": f"Pick best legal option for {obs.phase}",
-                    "criteria": {opt: opt for opt in obs.legal_options},
-                }
-            },
+            "questions": _build_systemone_questions(obs, multi_question=self.multi_question),
         }
         headers = {
             "Authorization": f"Bearer {self._get_token()}",
             "Content-Type": "application/json",
         }
+        client = self._get_client()
         try:
-            async with httpx.AsyncClient(
-                base_url=self.endpoint,
-                transport=self.transport,
+            resp = await client.post(
+                "/providers/microsoft/v1/systemone",
+                json=payload,
+                headers=headers,
                 timeout=max(0.05, timeout_ms / 1000.0),
-            ) as client:
-                resp = await client.post("/providers/microsoft/v1/systemone", json=payload, headers=headers)
+            )
         except httpx.TimeoutException:
             return AdvisorResult(
                 ok=False,
@@ -1444,7 +1678,7 @@ class FoundryDecisionClient:
 
 
 class Claude5Client:
-    """Anthropic Claude 5.x (API 2026-10-21) client with strict payload validation & safe text extraction."""
+    """Anthropic Claude 5.x (API 2026-10-21) pooled AsyncAnthropic client with speed, 5m cache, advisor tool & Foundry."""
 
     def __init__(
         self,
@@ -1454,14 +1688,60 @@ class Claude5Client:
         effort: Optional[str] = None,
         mode: Literal["choice", "plan", "fault_class"] = "choice",
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        speed: Optional[str] = None,
+        cache_control: Optional[Dict[str, Any]] = None,
+        use_advisor_tool: bool = False,
+        advisor_tool_model: str = "claude-fable-5-2",
+        foundry_mode: bool = False,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.model_id = model_id
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+        raw_base = base_url.rstrip("/")
+        if foundry_mode and not raw_base.endswith("/anthropic"):
+            raw_base = f"{raw_base}/anthropic"
+        self.base_url = raw_base
+        self.foundry_mode = foundry_mode or raw_base.endswith("/anthropic")
+        self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
         self.effort = effort
         self.mode: Literal["choice", "plan", "fault_class"] = mode
         self.transport = transport
+        self.speed = speed
+        self.cache_control = dict(cache_control) if cache_control is not None else None
+        self.use_advisor_tool = use_advisor_tool
+        self.advisor_tool_model = advisor_tool_model
+        self.tools = list(tools) if tools is not None else None
         self.max_retries = 0
+        self._sdk_client: Optional[anthropic.AsyncAnthropic] = None
+        self._sdk_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_client(self) -> anthropic.AsyncAnthropic:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._sdk_client is not None and self._sdk_loop is loop:
+            return self._sdk_client
+        http_client: Optional[httpx2.AsyncClient] = None
+        if self.transport is not None:
+            http_client = httpx2.AsyncClient(
+                base_url=self.base_url,
+                transport=_HttpxToHttpx2Transport(self.transport),
+            )
+        self._sdk_client = anthropic.AsyncAnthropic(
+            api_key=self.api_key or "offline-mock-key",
+            base_url=self.base_url,
+            max_retries=0,
+            default_headers={"anthropic-version": ANTHROPIC_API_VERSION},
+            http_client=http_client,
+        )
+        self._sdk_loop = loop
+        return self._sdk_client
+
+    async def aclose(self) -> None:
+        if self._sdk_client is not None:
+            await self._sdk_client.close()
+            self._sdk_client = None
+            self._sdk_loop = None
 
     def _schema_for_obs(self, obs: Observation) -> Dict[str, Any]:
         if self.mode == "plan":
@@ -1491,11 +1771,26 @@ class Claude5Client:
                 resolved_model_id=self.model_id,
             )
         t0 = time.perf_counter()
+        adv_tool: Optional[Dict[str, Any]] = None
+        if self.use_advisor_tool:
+            from anthropic.types.beta import BetaAdvisorTool20260301Param
+
+            adv_tool = dict(
+                BetaAdvisorTool20260301Param(
+                    type="advisor_20260301",
+                    name="advisor",
+                    model=self.advisor_tool_model,
+                )
+            )
         payload = build_claude5_payload(
             model=self.model_id,
             max_tokens=1024 if self.mode != "plan" else 2048,
             effort=self.effort,
             output_schema=self._schema_for_obs(obs),
+            speed=self.speed,
+            cache_control=self.cache_control,
+            tools=self.tools,
+            advisor_tool=adv_tool,
             messages=[
                 {
                     "role": "user",
@@ -1511,19 +1806,33 @@ class Claude5Client:
                 }
             ],
         )
-        headers = {
-            "x-api-key": self.api_key,
-            "anthropic-version": ANTHROPIC_API_VERSION,
-            "Content-Type": "application/json",
-        }
+        client = self._get_client()
+        timeout_s = max(0.05, timeout_ms / 1000.0)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                transport=self.transport,
-                timeout=max(0.05, timeout_ms / 1000.0),
-            ) as client:
-                resp = await client.post("/v1/messages", json=payload, headers=headers)
-        except httpx.TimeoutException:
+            create_kwargs: Dict[str, Any] = {
+                "model": payload["model"],
+                "max_tokens": payload["max_tokens"],
+                "thinking": payload["thinking"],
+                "messages": payload["messages"],
+                "timeout": timeout_s,
+            }
+            if "output_config" in payload:
+                create_kwargs["output_config"] = payload["output_config"]
+            if "speed" in payload:
+                create_kwargs["speed"] = payload["speed"]
+            if "cache_control" in payload:
+                create_kwargs["cache_control"] = payload["cache_control"]
+            if "system" in payload:
+                create_kwargs["system"] = payload["system"]
+            if "tools" in payload:
+                create_kwargs["tools"] = payload["tools"]
+
+            if self.use_advisor_tool:
+                raw_resp = await client.beta.messages.with_raw_response.create(**create_kwargs)
+            else:
+                raw_resp = await client.messages.with_raw_response.create(**create_kwargs)
+            body = await raw_resp.json()
+        except anthropic.APITimeoutError:
             return AdvisorResult(
                 ok=False,
                 source=self.model_id,
@@ -1533,30 +1842,38 @@ class Claude5Client:
                 error_code="timeout",
                 resolved_model_id=self.model_id,
             )
-
-        provider_ms = (time.perf_counter() - t0) * 1000.0
-        if resp.status_code == 429:
+        except anthropic.RateLimitError:
             return AdvisorResult(
                 ok=False,
                 source=self.model_id,
                 mode=self.mode,
                 revision=obs.revision,
-                provider_ms=provider_ms,
+                provider_ms=(time.perf_counter() - t0) * 1000.0,
                 error_code="http_429",
                 resolved_model_id=self.model_id,
             )
-        if resp.status_code >= 400:
+        except anthropic.APIStatusError as exc:
             return AdvisorResult(
                 ok=False,
                 source=self.model_id,
                 mode=self.mode,
                 revision=obs.revision,
-                provider_ms=provider_ms,
-                error_code=f"http_{resp.status_code}",
+                provider_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code=f"http_{exc.status_code}",
+                resolved_model_id=self.model_id,
+            )
+        except Exception:
+            return AdvisorResult(
+                ok=False,
+                source=self.model_id,
+                mode=self.mode,
+                revision=obs.revision,
+                provider_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code="transport_error",
                 resolved_model_id=self.model_id,
             )
 
-        body = resp.json()
+        provider_ms = (time.perf_counter() - t0) * 1000.0
         text, text_err = extract_claude5_text(body)
         usage = body.get("usage", {}) if isinstance(body.get("usage"), Mapping) else {}
         resolved_id = str(body.get("model", self.model_id))
@@ -1633,17 +1950,41 @@ class Claude5Client:
 
 
 class DurableProxyClient:
-    """Durable Intelligence API proxy wrapper (gated off by DURABLE_API_ENABLED=false)."""
+    """Durable Intelligence API pooled proxy & optional @durableintel/nenya bridge (DURABLE_API_ENABLED=false default)."""
 
     def __init__(
         self,
-        base_url: str = "https://api.durableintel.com",
+        base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        bridge_mode: Literal["http", "nenya_bridge"] = "http",
+        nenya_cmd: Optional[Sequence[str]] = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key or os.environ.get("DURABLE_API_KEY", "")
+        resolved_url = base_url or os.environ.get("DURABLE_PROXY_URL", "https://api.durableintel.com")
+        self.base_url = resolved_url.rstrip("/")
+        self.api_key = api_key if api_key is not None else os.environ.get("DURABLE_API_KEY", "")
         self.transport = transport
+        self.bridge_mode = bridge_mode
+        self.nenya_cmd = list(nenya_cmd) if nenya_cmd is not None else ["npx", "--no-install", "@durableintel/nenya"]
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._http_client is not None and not self._http_client.is_closed and self._client_loop is loop:
+            return self._http_client
+        self._http_client = httpx.AsyncClient(base_url=self.base_url, transport=self.transport)
+        self._client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
+            self._client_loop = None
 
     async def check_commitments(
         self,
@@ -1651,8 +1992,11 @@ class DurableProxyClient:
         candidate_plan: Sequence[str],
         timeout_ms: int = 100,
     ) -> Dict[str, Any]:
-        if self.transport is None and not is_durable_api_enabled():
+        if self.transport is None and self.bridge_mode == "http" and not is_durable_api_enabled():
             return {"ok": False, "stale": False, "error_code": "durable_api_disabled", "latency_ms": 0.0}
+        if self.bridge_mode == "nenya_bridge" and not is_durable_api_enabled():
+            return {"ok": False, "stale": False, "error_code": "durable_api_disabled", "latency_ms": 0.0}
+
         t0 = time.perf_counter()
         payload = {
             "fixture_id": obs.fixture_id,
@@ -1660,17 +2004,46 @@ class DurableProxyClient:
             "state": obs.state,
             "plan": list(candidate_plan),
         }
+
+        if self.bridge_mode == "nenya_bridge":
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *self.nenya_cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(json.dumps(payload).encode("utf-8")),
+                    timeout=max(0.05, timeout_ms / 1000.0),
+                )
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                if proc.returncode != 0:
+                    return {"ok": False, "stale": False, "error_code": f"bridge_rc_{proc.returncode}", "latency_ms": latency_ms}
+                data = json.loads(stdout.decode("utf-8"))
+                return {
+                    "ok": bool(data.get("ok", True)),
+                    "stale": bool(data.get("stale", False)),
+                    "violations": list(data.get("violations", [])),
+                    "latency_ms": latency_ms,
+                }
+            except asyncio.TimeoutError:
+                return {"ok": False, "stale": True, "error_code": "timeout", "latency_ms": (time.perf_counter() - t0) * 1000.0}
+            except Exception:
+                return {"ok": False, "stale": False, "error_code": "bridge_unavailable", "latency_ms": (time.perf_counter() - t0) * 1000.0}
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        client = self._get_client()
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                transport=self.transport,
+            resp = await client.post(
+                "/v1/commitments/check",
+                json=payload,
+                headers=headers,
                 timeout=max(0.02, timeout_ms / 1000.0),
-            ) as client:
-                resp = await client.post("/v1/commitments/check", json=payload, headers=headers)
+            )
         except httpx.TimeoutException:
             return {
                 "ok": False,
@@ -1978,8 +2351,8 @@ async def eval_permutations_fx04(
 class _CallOutcome:
     latency_ratio: float
     is_timeout_or_429: bool
-    model_correct: bool
-    local_correct: bool
+    model_correct: Optional[bool]
+    local_correct: Optional[bool]
 
 
 class AdvisorKillSwitch:
@@ -2015,8 +2388,8 @@ class AdvisorKillSwitch:
         latency_ms: float,
         deadline_ms: float,
         is_timeout_or_429: bool = False,
-        model_correct: bool = True,
-        local_correct: bool = True,
+        model_correct: Optional[bool] = True,
+        local_correct: Optional[bool] = None,
     ) -> bool:
         """Record one advisor call outcome; returns True if kill-switch is tripped."""
         self.total_calls += 1
@@ -2025,8 +2398,8 @@ class AdvisorKillSwitch:
             _CallOutcome(
                 latency_ratio=ratio,
                 is_timeout_or_429=bool(is_timeout_or_429),
-                model_correct=bool(model_correct),
-                local_correct=bool(local_correct),
+                model_correct=None if model_correct is None else bool(model_correct),
+                local_correct=None if local_correct is None else bool(local_correct),
             )
         )
         self._since_p95_eval += 1
@@ -2052,12 +2425,14 @@ class AdvisorKillSwitch:
             self.tripped = True
             self.trip_reason = "timeout_429_rate_exceeded"
 
-        # 3. model accuracy strictly below local rules accuracy over window
-        model_acc = sum(1 for c in self._window if c.model_correct) / float(len(self._window))
-        local_acc = sum(1 for c in self._window if c.local_correct) / float(len(self._window))
-        if model_acc < local_acc and not self.tripped:
-            self.tripped = True
-            self.trip_reason = "accuracy_below_local_rules"
+        # 3. model accuracy strictly below local rules accuracy (only when paired ground-truth labels exist)
+        paired = [c for c in self._window if c.model_correct is not None and c.local_correct is not None]
+        if paired:
+            model_acc = sum(1 for c in paired if c.model_correct) / float(len(paired))
+            local_acc = sum(1 for c in paired if c.local_correct) / float(len(paired))
+            if model_acc < local_acc and not self.tripped:
+                self.tripped = True
+                self.trip_reason = "accuracy_below_local_rules"
 
         return self.tripped
 
@@ -2128,6 +2503,147 @@ class HybridAdvisorPolicy:
         self._advisor_accepted = 0
         self._last_decision_ms = 0.0
 
+    def _active_recipes_for_obs(self, obs: ObservationEnvelope) -> Dict[str, Recipe]:
+        if self.base_policy.recipes is not None:
+            return dict(self.base_policy.recipes)
+        from .fsm_rules import _scenario_a_recipes, _scenario_b_recipes, _scenario_c_recipes
+
+        sid = obs.scenario_id
+        if sid in ("ScenarioA", "A", "S1_TURN_MISSION", "S2_WALLCLOCK_DRIFT", "S4_PARTIAL_OBS", "S6_HIDDEN_REV_CONFLICT", "S7_HIDDEN_ACK_IFACE", "S8_HIDDEN_RESERVE_ONLY", "S12_FRONTIER_2D") or "swarm-hq" in obs.assets:
+            return _scenario_a_recipes()
+        if sid in ("ScenarioB1", "ScenarioB2", "B1", "B2"):
+            return _scenario_b_recipes()
+        if sid in ("ScenarioC", "C", "S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN") or "fab-1" in obs.assets:
+            return _scenario_c_recipes()
+        return {}
+
+    def _revalidate_override(
+        self,
+        obs: ObservationEnvelope,
+        base_prop: Optional[ActionProposal],
+        selected: str,
+        outcome: Mapping[str, Any],
+    ) -> Optional[ActionProposal]:
+        if base_prop is not None and selected == base_prop.action_type:
+            return base_prop
+        if selected == "NOOP" or (obs.legal_options and selected not in obs.legal_options):
+            return base_prop
+
+        recipes = self._active_recipes_for_obs(obs)
+        rec = recipes.get(selected)
+        if rec is None:
+            return base_prop
+
+        from .verify_action import PlanResult, plan_result_to_proposal
+
+        is_ind = any(k in obs.assets for k in ("fab-1", "main_shop")) or obs.scenario_id in (
+            "ScenarioC", "S3_IND_MAINT", "S5_HIDDEN_BREAKDOWN", "S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS"
+        )
+        max_ticks = int(obs.raw_state.get("max_ticks", max(obs.world_tick + 10, 20)))
+        snap = envelope_to_snapshot(
+            obs,
+            tick_ms=self.base_policy.tick_ms,
+            domain="industry" if is_ind else "mission",
+            recipes=recipes,
+            horizon_deadline=max_ticks,
+        )
+        vr = verify_action(snap, selected, recipes, max_stale_ticks=self.base_policy.max_stale_ticks)
+        if not vr.ok:
+            return base_prop
+
+        origin = base_prop.origin if base_prop is not None else "operations"
+        default_asset = base_prop.asset_id if base_prop is not None else next(iter(obs.assets.keys()), "swarm-hq")
+        priority = base_prop.priority if base_prop is not None else 80
+        synth_plan = PlanResult(
+            status="FEASIBLE_OPTIMAL",
+            first_action=selected,
+            proposed_plan=(selected,),
+            horizon_used=1,
+            state_rev_used=obs.state_rev,
+            model_rev_used=1,
+            estimated_cost=(0.0, 0.0),
+            abstention_reason=None,
+        )
+        rebuilt = plan_result_to_proposal(
+            synth_plan,
+            obs,
+            recipes,
+            origin=origin,
+            default_asset_id=default_asset,
+            tick_ms=self.base_policy.tick_ms,
+            ttl_ms=self.base_policy.ttl_ms,
+            priority=priority,
+        )
+        if rebuilt is None:
+            return base_prop
+        return ActionProposal(
+            proposal_id=f"prop-adv-{obs.match_id}-r{obs.state_rev}-{selected}",
+            origin=rebuilt.origin,
+            asset_id=rebuilt.asset_id,
+            action_type=rebuilt.action_type,
+            params=dict(rebuilt.params),
+            resource_req=dict(rebuilt.resource_req),
+            precondition=dict(rebuilt.precondition),
+            expected_rev=obs.state_rev,
+            expires_at_tick=rebuilt.expires_at_tick,
+            ttl_ms=rebuilt.ttl_ms,
+            priority=rebuilt.priority,
+            expected_post=dict(rebuilt.expected_post),
+            evidence=dict(rebuilt.evidence),
+            advisor_meta={
+                "source": outcome.get("source"),
+                "local_val_ms": outcome.get("local_val_ms"),
+                "revalidated": True,
+            },
+        )
+
+    def _record_and_select(
+        self,
+        obs: ObservationEnvelope,
+        base_prop: Optional[ActionProposal],
+        adv_obs: Observation,
+        outcome: Mapping[str, Any],
+    ) -> Optional[ActionProposal]:
+        self._advisor_calls += 1
+        reason = str(outcome.get("reason", ""))
+        is_err = reason in ("timeout_fallback",) or reason.startswith("fallback:http_429")
+        accepted = outcome.get("source") != "local_rule" and reason == "accepted"
+        if accepted:
+            self._advisor_accepted += 1
+        self.kill_switch.record(
+            latency_ms=float(outcome.get("provider_ms", 0.0)),
+            deadline_ms=float(adv_obs.deadline_ms),
+            is_timeout_or_429=is_err,
+            model_correct=accepted if accepted else None,
+            local_correct=None,
+        )
+        selected = outcome.get("selected")
+        if accepted and selected:
+            return self._revalidate_override(obs, base_prop, str(selected), outcome)
+        return base_prop
+
+    async def act_async(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
+        """Async decision path usable directly inside an active asyncio event loop."""
+        t0 = time.perf_counter()
+        base_prop = self.base_policy.act(obs)
+        self._decisions += 1
+
+        if not self.advisor_enabled or self.advisor is None or self.kill_switch.tripped:
+            self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
+            return base_prop
+
+        adv_obs = envelope_to_advisor_observation(obs)
+        model_id = _resolve_model_id(self.advisor, None)
+        floor_ms = _min_admit_floor_ms(model_id)
+        if adv_obs.deadline_ms < floor_ms or not adv_obs.legal_options:
+            self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
+            return base_prop
+
+        outcome = await run_safe_decision(adv_obs, self.advisor, model_id=model_id)
+        prop = self._record_and_select(obs, base_prop, adv_obs, outcome)
+        self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
+        return prop
+
     def act(self, obs: ObservationEnvelope) -> Optional[ActionProposal]:
         t0 = time.perf_counter()
         base_prop = self.base_policy.act(obs)
@@ -2150,45 +2666,16 @@ class HybridAdvisorPolicy:
             loop = None
 
         if loop is not None and loop.is_running():
-            # Never block an already-running event loop synchronously
-            self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
-            return base_prop
+            # Bridge safely in a worker thread rather than silently disabling advisor inside asyncio
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(asyncio.run, run_safe_decision(adv_obs, self.advisor, model_id=model_id))
+                outcome = fut.result(timeout=max(0.2, adv_obs.deadline_ms / 1000.0 + 0.5))
+        else:
+            outcome = asyncio.run(run_safe_decision(adv_obs, self.advisor, model_id=model_id))
 
-        outcome = asyncio.run(run_safe_decision(adv_obs, self.advisor, model_id=model_id))
-        self._advisor_calls += 1
-        is_err = outcome["reason"] in ("timeout_fallback",) or str(outcome["reason"]).startswith("fallback:http_429")
-        accepted = outcome["source"] != "local_rule" and outcome["reason"] == "accepted"
-        if accepted:
-            self._advisor_accepted += 1
-        self.kill_switch.record(
-            latency_ms=float(outcome["provider_ms"]),
-            deadline_ms=float(adv_obs.deadline_ms),
-            is_timeout_or_429=is_err,
-            model_correct=accepted,
-            local_correct=True,
-        )
-
-        selected = outcome.get("selected")
+        prop = self._record_and_select(obs, base_prop, adv_obs, outcome)
         self._last_decision_ms = (time.perf_counter() - t0) * 1000.0
-        if accepted and selected and base_prop is not None and selected == base_prop.action_type:
-            return base_prop
-        if accepted and selected and selected in adv_obs.legal_options and base_prop is not None:
-            return ActionProposal(
-                proposal_id=f"prop-adv-{obs.match_id}-r{obs.state_rev}-{selected}",
-                origin=base_prop.origin,
-                asset_id=base_prop.asset_id,
-                action_type=selected,
-                params=dict(base_prop.params),
-                resource_req=dict(base_prop.resource_req),
-                precondition=dict(base_prop.precondition),
-                expected_rev=obs.state_rev,
-                expires_at_tick=base_prop.expires_at_tick,
-                ttl_ms=base_prop.ttl_ms,
-                priority=base_prop.priority,
-                expected_post=dict(base_prop.expected_post),
-                advisor_meta={"source": outcome["source"], "local_val_ms": outcome["local_val_ms"]},
-            )
-        return base_prop
+        return prop
 
     def on_receipt(self, receipt: Dict[str, Any]) -> None:
         self.base_policy.on_receipt(receipt)

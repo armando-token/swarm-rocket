@@ -212,7 +212,11 @@ fixtures = load_fx_fixtures()
 
 async def _eval_all():
     double = DeterministicLocalDouble("nominal", bias_mode="state_aware")
-    choice_ids = ("FX-01", "FX-02", "FX-03", "FX-04A", "FX-04B", "FX-05", "FX-06", "FX-07")
+    choice_ids = tuple(
+        fid
+        for fid, fx in sorted(fixtures.items())
+        if fx.get("task") in ("action_selection", "fault_classification")
+    )
     probs, labels, scores = [], [], []
     passed = 0
     per_fixture = {}
@@ -514,12 +518,25 @@ report = f"""# Swarm-rocket Pre-Event Go-Ready Report
 ## E5 Full N=480 CRN Selection Benchmark (`runs/go_ready/e5_n480/scoreboard.md`)
 
 {Path(e5_480_p).read_text(encoding="utf-8").strip()}
+
+## V2 Repair & Improvement Addendum
+
+- **Bakeoff #1 (`artifacts/bakeoff1_s10_s11.md`)**: `S10` (`M=6`) parallel `HiGHS RTN MILP (H=6)` achieves `3.02x` vs `V1` (`93.50` vs `31.00`, `warm_p95 = 11.46 ms`); `S11` sequential `V3_SWARM_COORD` achieves `46.00` vs `single-async` `18.50`.
+- **Bakeoff #2 & Playbook (`artifacts/ALGORITHM_PLAYBOOK.md`)**: `S12_FRONTIER_2D` (`N=20` CRN seeds) `prop_peglite_cbba` (`100%` completion, `mean_score = 104462.66`, `0.0%` Max-Q violations, `p_Holm = 2.86e-06 < 0.05` vs `naive_baseline`).
+- **Live `jev-1.14.0` Calibration (`artifacts/e3_live_calibration.json`)**: `34` live calls against `api.typesafe.ai` (`schema_valid_rate = 1.0`, `21/22` accuracy, `auroc = 1.0`, `brier = 0.0247`, `rtt_p50 = 147.21 ms`, `rtt_p95 = 171.22 ms`, `fx04_permutations` `pair_consistency = 1.0`, `flip_rate = 0.0`).
+- **Live Drills**: WS/HTTP contract drift drill (`rev`/`cycle`/`ts_ms`, `energy_mj`/`fuel_t`, lost ACKs, `409`/`422`) passed with `0` double commits; `V2 -> kill -9 -> V1` SQLite WAL rollback drill passed in `< 10 s` (`0` duplicate effects).
 """
 
 Path(report_p).write_text(report, encoding="utf-8")
 PY
 
 echo "[go_ready] Writing artifacts/RESULTS.sha256..."
+extra_artifacts=()
+for f in artifacts/bakeoff1_s10_s11.md artifacts/ALGORITHM_PLAYBOOK.md artifacts/e3_live_calibration.json; do
+  if [[ -f "$REPO_DIR/$f" ]]; then
+    extra_artifacts+=("$f")
+  fi
+done
 sha256sum \
   artifacts/env_freeze.sha256 \
   artifacts/e1_scoreboard.md \
@@ -528,6 +545,7 @@ sha256sum \
   artifacts/e3_calibration.json \
   artifacts/e5_scoreboard.md \
   artifacts/GO_READY_REPORT.md \
+  "${extra_artifacts[@]}" \
   > "$REPO_DIR/artifacts/RESULTS.sha256"
 
 sha256sum -c "$REPO_DIR/artifacts/RESULTS.sha256"

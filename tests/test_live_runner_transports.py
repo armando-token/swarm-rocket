@@ -316,3 +316,179 @@ def test_schema_sniffer_env_defaults_and_wal_startup_reconcile(tmp_path: Path, m
     assert (stale_cmd.action_id, AckStatus.RECONCILED_NOT_APPLIED.value) in res["startup_reconcile"]
     assert res["success"] is True
     assert res["unresolved_remaining"] == []
+
+
+def test_phase5_live_ws_http_contract_drift_drill(tmp_path: Path) -> None:
+    """Phase 5 Drill: live TCP WS + HTTP servers with schema drift, MJ/tonne units, lost ACKs, and 409/422."""
+    import http.server
+    import threading
+    from swarm_rocket.contracts import ENERGY_MJ_TO_KJ, MASS_T_TO_KG
+
+    def _mutate_drifted_obs(obs: Dict[str, Any], drop_ack: bool = False) -> Dict[str, Any]:
+        out = dict(obs)
+        out["rev"] = out.pop("state_rev")
+        out["cycle"] = out.pop("world_tick")
+        out["ts_ms"] = out.pop("world_ts_ms")
+        res = dict(out.get("resources", {}))
+        if "fuel_kg" in res:
+            res["fuel_t"] = float(res.pop("fuel_kg")) / MASS_T_TO_KG
+        if "energy_kwh" in res:
+            res["energy_mj"] = (float(res.pop("energy_kwh")) * 3600.0) / ENERGY_MJ_TO_KJ
+        res["orbital_speed_kms"] = 7.78
+        out["resources"] = res
+        if drop_ack:
+            out["last_ack"] = None
+        return out
+
+    # 1. Live TCP HTTP server with schema drift, lost ACK (last_ack=None), and simulated 409/422 on 1st submit
+    http_world = ScenarioAMilestones("m-http-drift", seed=42)
+    http_inject = {"conflict_once": True, "stale_once": True}
+
+    class _DriftHttpHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/observations/"):
+                unit_id = self.path.split("/")[-1]
+                obs = _mutate_drifted_obs(http_world.observe(unit_id), drop_ack=True)
+                self._send_json(200, obs)
+                return
+            if self.path.startswith("/actions/"):
+                aid = self.path.split("/")[-1]
+                rec = http_world.applied.get(aid)
+                if rec is None:
+                    self._send_json(404, {"error": "not_found"})
+                else:
+                    self._send_json(200, rec.to_dict())
+                return
+            self._send_json(404, {"error": "unknown_path"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/actions":
+                if http_inject["conflict_once"]:
+                    http_inject["conflict_once"] = False
+                    self._send_json(409, {"reason_code": "pad_transient_conflict"})
+                    return
+                if http_inject["stale_once"]:
+                    http_inject["stale_once"] = False
+                    self._send_json(422, {"detail": "transient_stale_revision"})
+                    return
+                cmd = ActionCommand(
+                    match_id=data["match_id"],
+                    action_id=data["action_id"],
+                    proposal_id=data["proposal_id"],
+                    origin=data["origin"],
+                    asset_id=data["asset_id"],
+                    action_type=data["action_type"],
+                    expected_rev=data.get("expected_rev"),
+                    expires_at_tick=data.get("expires_at_tick", 0),
+                )
+                self._send_json(200, http_world.apply(cmd).to_dict())
+                return
+            self._send_json(404, {"error": "unknown_path"})
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DriftHttpHandler)
+    http_port = httpd.server_address[1]
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+
+    try:
+        http_res = asyncio.run(
+            run_live(
+                transport_type="http",
+                url=f"http://127.0.0.1:{http_port}",
+                scenario="ScenarioA",
+                seed=42,
+                policy="v2",
+                swarm_mode="single-async",
+                ledger_dir=tmp_path / "http_drift_ledger",
+                confirm_mode="next_obs",
+                auth_token="tok-http-drift",
+                max_ticks=20,
+                install_signals=False,
+            )
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert http_res["final_milestones"] == ["LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN", "INDUSTRY_ONLINE"]
+    assert http_res["unresolved_remaining"] == []
+    assert http_res["quarantined"] == []
+    assert len(http_world.applied_order) == len(set(http_world.applied_order))  # 0 double commits
+    assert not http_inject["conflict_once"] and not http_inject["stale_once"]  # recovered cleanly from 409 & 422
+    assert http_res["ticks_executed"] >= 7
+
+    # 2. Live TCP WebSocket server with schema drift, MJ/tonne units, and lost ACKs
+    async def _run_ws_drift() -> None:
+        ws_world = ScenarioAMilestones("m-ws-drift", seed=42)
+
+        async def _ws_handler(websocket: Any) -> None:
+            async for raw in websocket:
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                req_id = msg.get("request_id")
+                if mtype == "observe":
+                    obs = _mutate_drifted_obs(ws_world.observe(msg.get("unit_id", "commander-1")), drop_ack=True)
+                    await websocket.send(json.dumps({"type": "state_snapshot", "request_id": req_id, "payload": obs}))
+                elif mtype == "submit_action":
+                    p = msg["payload"]
+                    cmd = ActionCommand(
+                        match_id=p["match_id"],
+                        action_id=p["action_id"],
+                        proposal_id=p["proposal_id"],
+                        origin=p["origin"],
+                        asset_id=p["asset_id"],
+                        action_type=p["action_type"],
+                        expected_rev=p.get("expected_rev"),
+                        expires_at_tick=p.get("expires_at_tick", 0),
+                    )
+                    rcpt = ws_world.apply(cmd).to_dict()
+                    rcpt["type"] = "command_ack"
+                    rcpt["request_id"] = req_id
+                    await websocket.send(json.dumps(rcpt))
+                elif mtype == "lookup_action":
+                    aid = msg["action_id"]
+                    rec = ws_world.applied.get(aid)
+                    if rec is None:
+                        await websocket.send(json.dumps({"type": "lookup_result", "request_id": req_id, "found": False}))
+                    else:
+                        await websocket.send(
+                            json.dumps({"type": "lookup_result", "request_id": req_id, "found": True, "payload": rec.to_dict()})
+                        )
+
+        async with ws_serve(_ws_handler, "127.0.0.1", 0) as server:
+            ws_port = server.sockets[0].getsockname()[1]
+            ws_res = await run_live(
+                transport_type="ws",
+                url=f"ws://127.0.0.1:{ws_port}",
+                scenario="ScenarioA",
+                seed=42,
+                policy="v2",
+                swarm_mode="single-async",
+                ledger_dir=tmp_path / "ws_drift_ledger",
+                confirm_mode="next_obs",
+                max_ticks=15,
+                install_signals=False,
+            )
+            assert ws_res["final_milestones"] == ["LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN", "INDUSTRY_ONLINE"]
+            assert ws_res["unresolved_remaining"] == []
+            assert ws_res["quarantined"] == []
+            assert len(ws_world.applied_order) == len(set(ws_world.applied_order))
+            assert ws_res["schema_report"]["inferred_keys"]["fuel_key"] == "fuel_t"
+            assert ws_res["schema_report"]["inferred_keys"]["fuel_scale_to_kg"] == pytest.approx(MASS_T_TO_KG)
+            assert ws_res["schema_report"]["inferred_keys"]["energy_key"] == "energy_mj"
+            assert ws_res["schema_report"]["inferred_keys"]["energy_scale_to_kj"] == pytest.approx(ENERGY_MJ_TO_KJ)
+
+    asyncio.run(_run_ws_drift())

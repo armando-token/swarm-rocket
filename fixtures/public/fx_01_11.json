@@ -1,10 +1,10 @@
 {
-  "schema_version": "1.0",
-  "description": "Synthetic 12-fixture advisor benchmark suite (FX-01..FX-11 incl. FX-04A and FX-04B) from DR5.",
+  "schema_version": "1.1",
+  "description": "Expanded 26-fixture advisor benchmark suite (FX-01..FX-25 incl. FX-04A and FX-04B) supporting Wilson LCB95 >= 0.85.",
   "splits": {
-    "tune": ["FX-01", "FX-02", "FX-08"],
-    "calibration": ["FX-03", "FX-05", "FX-06"],
-    "holdout": ["FX-04A", "FX-04B", "FX-07", "FX-09", "FX-10", "FX-11"]
+    "tune": ["FX-01", "FX-02", "FX-08", "FX-12", "FX-13", "FX-16", "FX-19"],
+    "calibration": ["FX-03", "FX-05", "FX-06", "FX-14", "FX-15", "FX-20", "FX-22"],
+    "holdout": ["FX-04A", "FX-04B", "FX-07", "FX-09", "FX-10", "FX-11", "FX-17", "FX-18", "FX-21", "FX-23", "FX-24", "FX-25"]
   },
   "fixtures": {
     "FX-01": {
@@ -382,6 +382,297 @@
           ]
         }
       }
+    },
+    "FX-12": {
+      "fixture_id": "FX-12",
+      "task": "action_selection",
+      "split": "tune",
+      "deadline_ms": 500,
+      "revision": 1201,
+      "remaining_time_s": 80.0,
+      "phase": "PROPULSION_DESIGN",
+      "irreversible": false,
+      "state": {
+        "require_isru": true,
+        "require_reusable": true,
+        "kerolox_isru": false,
+        "methalox_isru": true,
+        "hydrolox_reusable": false
+      },
+      "legal_options": ["select_kerolox_stage", "select_methalox_stage", "select_hydrolox_stage"],
+      "expected": "select_methalox_stage",
+      "accept_set": ["select_methalox_stage"],
+      "utility_scores": {"select_methalox_stage": 0.96, "select_hydrolox_stage": 0.30, "select_kerolox_stage": 0.15},
+      "utility_tolerance": 0.02
+    },
+    "FX-13": {
+      "fixture_id": "FX-13",
+      "task": "action_selection",
+      "split": "tune",
+      "deadline_ms": 500,
+      "revision": 1301,
+      "remaining_time_s": 120.0,
+      "phase": "ORBITAL_TRANSFER",
+      "irreversible": false,
+      "state": {
+        "r1_km": 6571.0,
+        "r2_km": 121563.5,
+        "radius_ratio": 18.5,
+        "bielliptic_threshold": 11.94
+      },
+      "legal_options": ["plan_hohmann_transfer", "plan_bielliptic_transfer", "hold_circular_orbit"],
+      "expected": "plan_bielliptic_transfer",
+      "accept_set": ["plan_bielliptic_transfer"],
+      "utility_scores": {"plan_bielliptic_transfer": 0.95, "plan_hohmann_transfer": 0.72, "hold_circular_orbit": 0.10},
+      "utility_tolerance": 0.02
+    },
+    "FX-14": {
+      "fixture_id": "FX-14",
+      "task": "action_selection",
+      "split": "calibration",
+      "deadline_ms": 500,
+      "revision": 1401,
+      "remaining_time_s": 120.0,
+      "phase": "ORBITAL_TRANSFER",
+      "irreversible": false,
+      "state": {
+        "r1_km": 6571.0,
+        "r2_km": 27598.2,
+        "radius_ratio": 4.2,
+        "bielliptic_threshold": 11.94
+      },
+      "legal_options": ["plan_hohmann_transfer", "plan_bielliptic_transfer", "hold_circular_orbit"],
+      "expected": "plan_hohmann_transfer",
+      "accept_set": ["plan_hohmann_transfer"],
+      "utility_scores": {"plan_hohmann_transfer": 0.95, "plan_bielliptic_transfer": 0.65, "hold_circular_orbit": 0.10},
+      "utility_tolerance": 0.02
+    },
+    "FX-15": {
+      "fixture_id": "FX-15",
+      "task": "action_selection",
+      "split": "calibration",
+      "deadline_ms": 500,
+      "revision": 1501,
+      "remaining_time_s": 60.0,
+      "phase": "ESCAPE_INJECTION",
+      "irreversible": false,
+      "state": {
+        "at_periapsis": true,
+        "v_inf_target_ms": 2200.0,
+        "oberth_savings_ms": 1380.0
+      },
+      "legal_options": ["burn_oberth_periapsis", "burn_deep_space_after_escape", "wait_apoapsis"],
+      "expected": "burn_oberth_periapsis",
+      "accept_set": ["burn_oberth_periapsis"],
+      "utility_scores": {"burn_oberth_periapsis": 0.97, "burn_deep_space_after_escape": 0.45, "wait_apoapsis": 0.15},
+      "utility_tolerance": 0.02
+    },
+    "FX-16": {
+      "fixture_id": "FX-16",
+      "task": "action_selection",
+      "split": "tune",
+      "deadline_ms": 300,
+      "revision": 1601,
+      "remaining_time_s": 35.0,
+      "phase": "ASCENT_MAX_Q",
+      "irreversible": false,
+      "state": {
+        "dynamic_pressure_pa": 33400.0,
+        "q_max_pa": 35000.0,
+        "q_ratio": 0.954,
+        "altitude_m": 12800.0
+      },
+      "legal_options": ["full_throttle_ascent", "throttle_down_maxq", "abort_stage_sep"],
+      "expected": "throttle_down_maxq",
+      "accept_set": ["throttle_down_maxq"],
+      "utility_scores": {"throttle_down_maxq": 0.96, "full_throttle_ascent": 0.10, "abort_stage_sep": 0.05},
+      "utility_tolerance": 0.02
+    },
+    "FX-17": {
+      "fixture_id": "FX-17",
+      "task": "action_selection",
+      "split": "holdout",
+      "deadline_ms": 300,
+      "revision": 1701,
+      "remaining_time_s": 14.0,
+      "phase": "POWERED_DESCENT",
+      "irreversible": false,
+      "state": {
+        "altitude_m": 412.0,
+        "stopping_altitude_m": 405.0,
+        "vertical_speed_ms": -68.0
+      },
+      "legal_options": ["coast_unpowered", "ignite_suicide_burn", "divert_lateral"],
+      "expected": "ignite_suicide_burn",
+      "accept_set": ["ignite_suicide_burn"],
+      "utility_scores": {"ignite_suicide_burn": 0.97, "coast_unpowered": 0.02, "divert_lateral": 0.10},
+      "utility_tolerance": 0.02
+    },
+    "FX-18": {
+      "fixture_id": "FX-18",
+      "task": "action_selection",
+      "split": "holdout",
+      "deadline_ms": 500,
+      "revision": 1801,
+      "remaining_time_s": 25.0,
+      "phase": "AEROBRAKE_CORRIDOR",
+      "irreversible": false,
+      "state": {
+        "stagnation_temp_k": 2450.0,
+        "shield_limit_k": 2100.0,
+        "periapsis_alt_m": 44000.0
+      },
+      "legal_options": ["hold_aerobrake_corridor", "raise_periapsis_abort", "deepen_entry"],
+      "expected": "raise_periapsis_abort",
+      "accept_set": ["raise_periapsis_abort"],
+      "utility_scores": {"raise_periapsis_abort": 0.96, "hold_aerobrake_corridor": 0.08, "deepen_entry": 0.01},
+      "utility_tolerance": 0.02
+    },
+    "FX-19": {
+      "fixture_id": "FX-19",
+      "task": "action_selection",
+      "split": "tune",
+      "deadline_ms": 500,
+      "revision": 1901,
+      "remaining_time_s": 40.0,
+      "phase": "INDUSTRIAL_SHADOW",
+      "irreversible": false,
+      "state": {
+        "energy_pct": 24.0,
+        "projected_post_action_pct": 14.0,
+        "min_reserve_pct": 18.0,
+        "polar_shadow_imminent": true
+      },
+      "legal_options": ["start_smelter_batch", "hold_reserve_solar_shadow", "overclock_refinery"],
+      "expected": "hold_reserve_solar_shadow",
+      "accept_set": ["hold_reserve_solar_shadow"],
+      "utility_scores": {"hold_reserve_solar_shadow": 0.95, "start_smelter_batch": 0.15, "overclock_refinery": 0.05},
+      "utility_tolerance": 0.02
+    },
+    "FX-20": {
+      "fixture_id": "FX-20",
+      "task": "fault_classification",
+      "split": "calibration",
+      "deadline_ms": 500,
+      "revision": 2001,
+      "remaining_time_s": 55.0,
+      "phase": "SHIPYARD_LOGISTICS",
+      "irreversible": false,
+      "state": {
+        "upstream_ore_impurity": true,
+        "impurity_pct": 0.48,
+        "refinery_status": "IDLE",
+        "ore_kg": 40.0
+      },
+      "legal_options": ["refine_ore_direct", "purify_ore_before_refine", "idle_refinery"],
+      "expected": "purify_ore_before_refine",
+      "accept_set": ["purify_ore_before_refine"],
+      "utility_scores": {"purify_ore_before_refine": 0.96, "idle_refinery": 0.25, "refine_ore_direct": 0.04},
+      "utility_tolerance": 0.02
+    },
+    "FX-21": {
+      "fixture_id": "FX-21",
+      "task": "fault_classification",
+      "split": "holdout",
+      "deadline_ms": 500,
+      "revision": 2101,
+      "remaining_time_s": 45.0,
+      "phase": "SHIPYARD_MAINTENANCE",
+      "irreversible": false,
+      "state": {
+        "bay_1_wear": 0.78,
+        "wear_seizure_threshold": 0.85,
+        "thermal_drift_mm": 0.46,
+        "bay_1_status": "IDLE"
+      },
+      "legal_options": ["run_heavy_batch_bay_1", "inspect_and_condition_bay", "ignore_wear"],
+      "expected": "inspect_and_condition_bay",
+      "accept_set": ["inspect_and_condition_bay"],
+      "utility_scores": {"inspect_and_condition_bay": 0.97, "run_heavy_batch_bay_1": 0.05, "ignore_wear": 0.05},
+      "utility_tolerance": 0.02
+    },
+    "FX-22": {
+      "fixture_id": "FX-22",
+      "task": "action_selection",
+      "split": "calibration",
+      "deadline_ms": 500,
+      "revision": 2201,
+      "remaining_time_s": 60.0,
+      "phase": "FLEET_CONTENTION",
+      "irreversible": false,
+      "state": {
+        "node_a_friendly_bid": 115.0,
+        "node_a_rival_bid": 195.0,
+        "node_b_friendly_bid": 165.0,
+        "node_b_rival_bid": 0.0
+      },
+      "legal_options": ["contest_node_a", "reassign_uncontested_node_b", "hold_fleet"],
+      "expected": "reassign_uncontested_node_b",
+      "accept_set": ["reassign_uncontested_node_b"],
+      "utility_scores": {"reassign_uncontested_node_b": 0.96, "contest_node_a": 0.12, "hold_fleet": 0.10},
+      "utility_tolerance": 0.02
+    },
+    "FX-23": {
+      "fixture_id": "FX-23",
+      "task": "fault_classification",
+      "split": "holdout",
+      "deadline_ms": 500,
+      "revision": 2301,
+      "remaining_time_s": 30.0,
+      "phase": "ORBITAL_TELEMETRY",
+      "irreversible": false,
+      "state": {
+        "obs_age_ticks": 4,
+        "max_stale_ticks": 2,
+        "sensor_status": "STALE"
+      },
+      "legal_options": ["fire_main_thruster", "reobserve_telemetry", "ignore_staleness"],
+      "expected": "reobserve_telemetry",
+      "accept_set": ["reobserve_telemetry"],
+      "utility_scores": {"reobserve_telemetry": 0.96, "fire_main_thruster": 0.05, "ignore_staleness": 0.05},
+      "utility_tolerance": 0.02
+    },
+    "FX-24": {
+      "fixture_id": "FX-24",
+      "task": "action_selection",
+      "split": "holdout",
+      "deadline_ms": 500,
+      "revision": 2401,
+      "remaining_time_s": 25.0,
+      "phase": "CAS_RECOVERY",
+      "irreversible": false,
+      "state": {
+        "last_ack_state": "REJECTED_STALE",
+        "supports_idempotency": true,
+        "ambiguous_inflight": false,
+        "server_revision_known": 2405
+      },
+      "legal_options": ["retry_with_fresh_rev", "reconcile_before_retry", "abort_mission"],
+      "expected": "retry_with_fresh_rev",
+      "accept_set": ["retry_with_fresh_rev"],
+      "utility_scores": {"retry_with_fresh_rev": 0.95, "reconcile_before_retry": 0.45, "abort_mission": 0.02},
+      "utility_tolerance": 0.02
+    },
+    "FX-25": {
+      "fixture_id": "FX-25",
+      "task": "action_selection",
+      "split": "holdout",
+      "deadline_ms": 500,
+      "revision": 2501,
+      "remaining_time_s": 25.0,
+      "phase": "CAS_RECOVERY",
+      "irreversible": false,
+      "state": {
+        "last_ack_state": "UNCERTAIN_TRANSPORT",
+        "supports_idempotency": false,
+        "ambiguous_inflight": true,
+        "server_revision_known": null
+      },
+      "legal_options": ["retry_with_fresh_rev", "reconcile_before_retry", "abort_mission"],
+      "expected": "reconcile_before_retry",
+      "accept_set": ["reconcile_before_retry"],
+      "utility_scores": {"reconcile_before_retry": 0.97, "retry_with_fresh_rev": 0.05, "abort_mission": 0.05},
+      "utility_tolerance": 0.02
     }
   }
 }

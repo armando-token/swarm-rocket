@@ -64,6 +64,7 @@ EXTENDED_SCENARIOS: Tuple[str, ...] = (
     "S9_BRANCH_MISSION",
     "S10_PARALLEL_PLANT_M6_16",
     "S11_SHIPYARD_PRIVATE_CHANNELS",
+    "S12_FRONTIER_2D",
 )
 
 _SEAL_MAGIC = b"SWARMENC1"
@@ -1886,6 +1887,10 @@ def create_scenario_world(
         return S10ParallelPlantWorld(match_id, seed, streams, params=params)
     if scenario_id == "S11_SHIPYARD_PRIVATE_CHANNELS":
         return S11ShipyardWorld(match_id, seed, streams, params=params)
+    if scenario_id == "S12_FRONTIER_2D":
+        from swarm_eval.frontier_2d import S12Frontier2DWorld
+
+        return S12Frontier2DWorld(match_id, seed, streams, params=params)
     raise ValueError(f"Unknown scenario_id: {scenario_id!r}")
 
 

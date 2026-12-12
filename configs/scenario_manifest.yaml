@@ -147,6 +147,14 @@ extended_scenarios:
     knowledge_regime: "partial"
     max_milestone: 4
     description: "Horizon Shipyard with asymmetric private role channels (maintenance thermal drift/wear, logistics polar shadow & ore impurity, operations queues)."
+  S12_FRONTIER_2D:
+    split: "extended"
+    domain: "mission"
+    clock_mode: "sim_clock"
+    supported_clock_modes: ["sim_clock", "wall_clock_sim"]
+    knowledge_regime: "known"
+    max_milestone: 4
+    description: "Continuous 2D RK4 orbital ascent, hyperbolic Oberth escape, Suicide Burn landing, and multi-ship ISRU depot contention vs rival bots."
 
 seed_ranges:
   tune: [10000, 19999]

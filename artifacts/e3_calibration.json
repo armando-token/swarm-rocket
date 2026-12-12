@@ -1,11 +1,11 @@
 {
   "advisor_enabled_env": "false",
   "auroc": 1.0,
-  "brier_score": 0.0046,
+  "brier_score": 0.0048,
   "claude5_payload_validated": true,
-  "ece": 0.062,
-  "fixtures_passed": 12,
-  "fixtures_total": 12,
+  "ece": 0.0649,
+  "fixtures_passed": 26,
+  "fixtures_total": 26,
   "fx04_permutations": {
     "a_accuracy": 1.0,
     "b_accuracy": 1.0,
@@ -85,14 +85,112 @@
       "valid_reason": "accepted"
     },
     "FX-10": {
-      "local_val_ms": 0.049,
+      "local_val_ms": 0.106,
       "ok": true,
       "selected": "deorbit_pad_b"
     },
     "FX-11": {
       "choice": "migrate_claude5_adapter",
       "ok": true
+    },
+    "FX-12": {
+      "choice": "select_methalox_stage",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-13": {
+      "choice": "plan_bielliptic_transfer",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-14": {
+      "choice": "plan_hohmann_transfer",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-15": {
+      "choice": "burn_oberth_periapsis",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-16": {
+      "choice": "throttle_down_maxq",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-17": {
+      "choice": "ignite_suicide_burn",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-18": {
+      "choice": "raise_periapsis_abort",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-19": {
+      "choice": "hold_reserve_solar_shadow",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-20": {
+      "choice": "purify_ore_before_refine",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-21": {
+      "choice": "inspect_and_condition_bay",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-22": {
+      "choice": "reassign_uncontested_node_b",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-23": {
+      "choice": "reobserve_telemetry",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-24": {
+      "choice": "retry_with_fresh_rev",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
+    },
+    "FX-25": {
+      "choice": "reconcile_before_retry",
+      "correct": true,
+      "ok": true,
+      "reason": "accepted",
+      "top_prob": 0.9
     }
   },
-  "wilson_lcb95": 0.7575
+  "wilson_lcb95": 0.8713
 }

@@ -467,8 +467,13 @@ def _build_specialist_fns(
     obs: ObservationEnvelope,
     swarm_mode: str,
     max_actions_per_tick: Optional[int] = 1,
+    precomputed_props: Optional[List[ActionProposal]] = None,
 ) -> Dict[str, Callable[..., List[ActionProposal]]]:
-    props = dispatch_act_batch(policy, obs, max_actions=max_actions_per_tick)
+    props = (
+        list(precomputed_props)
+        if precomputed_props is not None
+        else dispatch_act_batch(policy, obs, max_actions=max_actions_per_tick)
+    )
     default_asset = next(iter(obs.assets.keys()), "swarm-hq")
 
     if swarm_mode == "single-async":
@@ -586,6 +591,20 @@ def _build_specialist_fns(
     return fns
 
 
+async def _dispatch_policy_async(
+    policy: Any,
+    obs: ObservationEnvelope,
+    max_actions: Optional[int] = 1,
+) -> List[ActionProposal]:
+    """Use policy.act_async(obs) when available inside the async runner loop, else dispatch_act_batch."""
+    if max_actions is not None and int(max_actions) <= 0:
+        return []
+    if (max_actions is None or int(max_actions) == 1) and hasattr(policy, "act_async") and callable(policy.act_async):
+        prop = await policy.act_async(obs)
+        return [prop] if prop is not None else []
+    return dispatch_act_batch(policy, obs, max_actions=max_actions)
+
+
 async def run_live(
     *,
     transport_type: str = "local",
@@ -606,9 +625,14 @@ async def run_live(
     unit_id: Optional[str] = None,
     transport_instance: Any = None,
     install_signals: bool = True,
+    async_fable: Optional[bool] = None,
+    fable_advisor: Optional[Any] = None,
+    fable_step_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Run live async control loop (or --sniff-only) with SchemaSniffer, WAL reconcile, and graceful shutdown."""
     cfg = resolve_runtime_defaults(policy=policy, swarm_mode=swarm_mode, auth_token=auth_token)
+    eff_async_fable = bool(cfg["async_fable"]) if async_fable is None else bool(async_fable)
+    cfg["async_fable"] = eff_async_fable
     eff_match_id = match_id or f"live-{scenario}-s{seed}"
     is_ind = scenario in (
         "S3_IND_MAINT",
@@ -674,6 +698,13 @@ async def run_live(
         jsonl_path=str(eff_ledger_dir / "ledger.jsonl"),
     )
 
+    fable_archive: Any = None
+    fable_worker: Any = None
+    owns_fable_advisor = False
+    eff_fable_advisor: Any = fable_advisor
+    fable_submitted = 0
+    fable_active_task: Optional[asyncio.Task[None]] = None
+
     try:
         step_fn = None
         if world is not None:
@@ -723,6 +754,25 @@ async def run_live(
         policy_obj = build_runner_policy(cfg["policy"], advisor_enabled=cfg["advisor_enabled"])
         policy_obj.reset({"scenario_id": scenario}, seed=seed, cache_mode="cold")
 
+        if eff_async_fable:
+            from .advisor import AsyncFableWorker, Claude5Client, envelope_to_advisor_observation
+            from .verified_archive import VerifiedArchive
+
+            fable_archive = VerifiedArchive(db_path=str(eff_ledger_dir / "fable_archive.sqlite"))
+            if eff_fable_advisor is None:
+                eff_fable_advisor = Claude5Client(
+                    model_id="claude-fable-5-2",
+                    mode="plan",
+                    effort="low",
+                    speed="fast",
+                )
+                owns_fable_advisor = True
+            fable_worker = AsyncFableWorker(
+                advisor=eff_fable_advisor,
+                archive=fable_archive,
+                enabled=True,
+            )
+
         ticks_executed = 0
         actions_approved = 0
         actions_rejected = 0
@@ -746,11 +796,25 @@ async def run_live(
             if obs.raw_state.get("done", False):
                 break
 
+            if fable_worker is not None and (fable_active_task is None or fable_active_task.done()):
+                from .advisor import envelope_to_advisor_observation
+
+                adv_obs = envelope_to_advisor_observation(obs, fixture_id=eff_match_id)
+                fable_active_task = fable_worker.submit(adv_obs)
+                if fable_active_task is not None:
+                    fable_submitted += 1
+
+            pre_props = await _dispatch_policy_async(
+                policy_obj,
+                obs,
+                max_actions=max_actions_per_tick,
+            )
             spec_fns = _build_specialist_fns(
                 policy_obj,
                 obs,
                 cfg["swarm_mode"],
                 max_actions_per_tick=max_actions_per_tick,
+                precomputed_props=pre_props,
             )
             cycle_res = await coordinator.execute_cycle(eff_match_id, spec_fns)
             actions_approved += len(cycle_res.get("approved", ()))
@@ -771,9 +835,34 @@ async def run_live(
                 eff_match_id, live_obs=post_obs, include_pre_dispatch=False
             )
             reconciled_total.extend(rec_outcomes)
+
+            if fable_worker is not None:
+                from .advisor import envelope_to_advisor_observation
+
+                await asyncio.sleep(0)
+                post_adv_obs = envelope_to_advisor_observation(post_obs, fixture_id=eff_match_id)
+                fable_worker.poll_ready(post_adv_obs, step_fn=fable_step_fn)
+
             ticks_executed += 1
 
+        if fable_worker is not None and last_obs is not None:
+            from .advisor import envelope_to_advisor_observation
+
+            if fable_active_task is not None and fable_active_task.done():
+                fable_worker.poll_ready(
+                    envelope_to_advisor_observation(last_obs, fixture_id=eff_match_id),
+                    step_fn=fable_step_fn,
+                )
+
         final_report = sniffer.build_report(caps)
+        async_fable_summary: Dict[str, Any] = {
+            "enabled": eff_async_fable,
+            "submitted": fable_submitted,
+            "accepted": int(fable_worker.accepted_count) if fable_worker is not None else 0,
+            "rejected": int(fable_worker.rejected_count) if fable_worker is not None else 0,
+            "last_rejection_reason": fable_worker.last_rejection_reason if fable_worker is not None else None,
+            "archive_entries": int(fable_archive.count(eff_match_id)) if fable_archive is not None else 0,
+        }
         return {
             "mode": "run",
             "match_id": eff_match_id,
@@ -792,9 +881,19 @@ async def run_live(
             "final_phase": last_obs.phase if last_obs else None,
             "final_milestones": list(last_obs.milestones) if last_obs else [],
             "success": bool(world.state.get("success")) if world is not None else None,
+            "async_fable": async_fable_summary,
             "schema_report": final_report,
         }
     finally:
+        if fable_worker is not None:
+            for t in list(getattr(fable_worker, "_tasks", ())):
+                if not t.done():
+                    t.cancel()
+            await fable_worker.wait_pending()
+        if owns_fable_advisor and eff_fable_advisor is not None and hasattr(eff_fable_advisor, "aclose"):
+            await eff_fable_advisor.aclose()
+        if fable_archive is not None:
+            fable_archive.close()
         for sig in installed_sigs:
             try:
                 loop.remove_signal_handler(sig)

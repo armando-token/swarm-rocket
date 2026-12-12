@@ -1397,7 +1397,11 @@ def run_single_episode(
                     2,
                 )
                 if spec.scenario_id in ("S10_PARALLEL_PLANT_M6_16", "S11_SHIPYARD_PRIVATE_CHANNELS")
-                else None
+                else (
+                    round(float(world.state.get("score_official", 0.0)), 4)
+                    if spec.scenario_id == "S12_FRONTIER_2D"
+                    else None
+                )
             ),
             "world_clock_s": float(w_s),
             "ttfh_world_s": ttfh_world_s,

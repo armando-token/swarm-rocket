@@ -516,3 +516,73 @@ def test_fleet_archive_cross_mission_verified_persistence(tmp_path: Path) -> Non
     assert top[0].extra["method"] == "cbba"
     assert len(top[0].verified_steps) == 2
     va2.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. S12_FRONTIER_2D, Bakeoff #2 & ALGORITHM_PLAYBOOK.md tests (Phase 3B)
+# ---------------------------------------------------------------------------
+
+
+def test_s12_frontier_2d_registration_determinism_and_runner() -> None:
+    import yaml
+    from swarm_eval.fixtures import (
+        DEFAULT_MANIFEST_PATH,
+        EXTENDED_SCENARIOS,
+        compute_manifest_sha256,
+        create_scenario_world,
+    )
+    from swarm_eval.frontier_2d import run_frontier_2d_episode
+    from swarm_eval.runner import EpisodeSpec, run_single_episode
+
+    assert "S12_FRONTIER_2D" in EXTENDED_SCENARIOS
+    manifest = yaml.safe_load(DEFAULT_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert "S12_FRONTIER_2D" in manifest["extended_scenarios"]
+
+    # Deterministic CRN reproducibility
+    r1 = run_frontier_2d_episode(12001, strategy="prop_peglite_cbba")
+    r2 = run_frontier_2d_episode(12001, strategy="prop_peglite_cbba")
+    assert r1.score == r2.score
+    assert r1.furthest_distance_km == r2.furthest_distance_km
+    assert r1.delivered_mass_kg == r2.delivered_mass_kg
+    assert r1.completed is True
+    assert r1.milestones == ("LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN", "INDUSTRY_ONLINE")
+    assert r1.propulsion_solve_ms < 15.0
+    assert r1.fleet_solve_ms < 5.0
+
+    # create_scenario_world + run_single_episode compatibility
+    world = create_scenario_world("S12_FRONTIER_2D", "m-s12-test", seed=12001)
+    assert world.scenario_id == "S12_FRONTIER_2D"
+    cfg_sha = compute_manifest_sha256(DEFAULT_MANIFEST_PATH)
+    ep = run_single_episode(
+        EpisodeSpec("S12_FRONTIER_2D", "extended", 12001, "V2_RHC_ASTAR", "sim_clock", "known", "cold"),
+        "p8-s12",
+        "dev",
+        cfg_sha,
+    )
+    assert ep["status"] == "OK"
+    assert ep["final_milestone"] == 4
+    assert ep["completed"] == 1
+    assert ep["duplicate_effects"] == 0
+    assert ep["score_official"] is not None and ep["score_official"] > 100.0
+
+
+def test_bakeoff2_statistical_win_and_playbook_present() -> None:
+    from swarm_eval.frontier_2d import run_bakeoff2
+
+    res = run_bakeoff2(seeds=tuple(range(12001, 12011)))
+    summary = res["summary"]
+    assert summary["prop_peglite_cbba"]["mean_score"] > summary["naive_baseline"]["mean_score"]
+    assert summary["prop_peglite_cbba"]["p_holm"] is not None
+    assert summary["prop_peglite_cbba"]["p_holm"] < 0.05
+    assert summary["prop_peglite_cbba"]["propulsion_p95_ms"] < 10.0
+    assert summary["prop_peglite_cbba"]["gnc_warm_p95_ms"] < 15.0
+    assert summary["prop_peglite_cbba"]["fleet_p95_ms"] < 5.0
+    assert summary["prop_peglite_cbba"]["max_q_violation_pct"] == 0.0
+
+    playbook = Path(__file__).resolve().parent.parent / "artifacts" / "ALGORITHM_PLAYBOOK.md"
+    assert playbook.exists()
+    txt = playbook.read_text(encoding="utf-8")
+    assert "Bakeoff #1" in txt
+    assert "Bakeoff #2" in txt
+    assert "S12_FRONTIER_2D" in txt
+    assert "prop_peglite_cbba" in txt
