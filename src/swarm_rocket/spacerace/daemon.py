@@ -1483,10 +1483,15 @@ class MissionStateMachine:
                                     patch_fail["prelaunch_fail_count"] = fails
                                     patch_fail["last_prelaunch_error"] = summary[:200]
                                     if rec.pending_step in PAYLOAD_PREP_STEPS and fails >= 3:
-                                        # Give up on the kit rather than strand the rocket: fly Flight 1 bare.
-                                        patch_fail["payload_plan"] = None
-                                        patch_fail["payload_mass_t"] = 0.0
-                                        patch_fail["payload_abandoned"] = True
+                                        if rec.metadata.get("flight_n"):
+                                            # Growth flights NEVER fly bare (a bare flight burns ~$210k for $0).
+                                            # Back off; the plan stays so the kit build is retried later.
+                                            patch_fail["prelaunch_blocked_until_tick"] = int(tick) + 16
+                                        else:
+                                            # Flight 1 only: fly bare rather than strand the starter rocket.
+                                            patch_fail["payload_plan"] = None
+                                            patch_fail["payload_mass_t"] = 0.0
+                                            patch_fail["payload_abandoned"] = True
                                 self._persist_non_transition_update(
                                     rec,
                                     epoch=epoch,
@@ -1899,7 +1904,9 @@ class DaemonConfig:
     # Growth loop: after Flight 1, keep building launchers (recovered-booster discount) and flying
     # beamed-energy satellites while it pays back before match end.
     growth_enabled: bool = True
-    growth_payload_max_t: float = 12.0  # HITL-verified: 11.6 t orbit + booster recovery
+    # 2-transmitter bus is auto vacuum_only (needs an orbital shipyard) -> keep the Earth-buildable
+    # single-transmitter kit (7.8 t, HITL + live verified).
+    growth_payload_max_t: float = MAX_REUSABLE_PAYLOAD_T
     growth_min_cash_usd: float = 750_000.0
     growth_match_end_tick: int = 10_080
     growth_min_ticks_left: int = 600
@@ -2055,6 +2062,14 @@ class SpaceRaceDaemon:
     def _restore_latest_backup(self, target_db: Path) -> bool:
         if self._backup_dir is None or not self._backup_dir.is_dir():
             return False
+        # Persistent local disk: never clobber a newer live DB with an older backup.
+        if target_db.is_file() and target_db.stat().st_size > 0:
+            newest_backup = max(
+                (p.stat().st_mtime for p in self._backup_dir.iterdir() if p.is_file()), default=0.0
+            )
+            if newest_backup <= target_db.stat().st_mtime:
+                self._log_json("backup_restore_skipped", reason="live_db_newer", target=str(target_db))
+                return False
         candidates: List[Path] = []
         primary = self._backup_dir / "spacerace.sqlite"
         if primary.is_file() and primary.stat().st_size > 0:
@@ -2705,7 +2720,9 @@ class SpaceRaceDaemon:
             trade_node=trade_node,
             blueprint=blueprint,
             already_loaded_t=loaded,
-            node_inventory_t=inventory,
+            # Telemetry inventory can be stale by a tick (live: "need 414.07t, have 414.06t"):
+            # always buy the full deficit; leftovers are tiny and reused.
+            node_inventory_t=None,
         )
         if not any(a.get("kind") == "refuel_assembly" for a in actions):
             # Telemetry says tanks are already full: still emit a full-load request so the
@@ -2806,6 +2823,8 @@ class SpaceRaceDaemon:
                     "pad_build",
                     [{"kind": "build_earth_pad", "spaceport_id": mission.spaceport_id, "with_ground_dish": True}],
                 )
+            if int(mission.metadata.get("prelaunch_blocked_until_tick", 0) or 0) > tick:
+                return None
             prep = self._plan_payload_prep_step(mission)
             if prep is not None:
                 return prep
@@ -2818,6 +2837,10 @@ class SpaceRaceDaemon:
             return ("fuel", self._fuel_actions_for(mission))
 
         if mission.state == "FUELED":
+            # Kit still missing (e.g. repaired plan after fueling): build it before any VM/launch step.
+            prep = self._plan_payload_prep_step(mission)
+            if prep is not None:
+                return prep
             booster_step = self._plan_booster_vm_step(mission)
             if booster_step is not None:
                 return booster_step
@@ -2932,6 +2955,10 @@ class SpaceRaceDaemon:
             return ("launch", [launch_action])
 
         if mission.state == "ARRIVED" and mission.kit_id:
+            if mission.metadata.get("payload_abandoned") or (
+                "payload_plan" in mission.metadata and not mission.metadata.get("payload_kit_built")
+            ):
+                return None  # flew without its kit: nothing to deploy
             return ("deploy_kit", [{"kind": "deploy_kit", "kit_id": mission.kit_id}])
 
         if mission.state == "DEPLOYED":
@@ -3292,7 +3319,7 @@ class SpaceRaceDaemon:
             catalog=self.catalog or None,
             max_payload_t=float(self.config.growth_payload_max_t),
             label=f"power-sat-{n}",
-            blueprint_name="sr_power_sat_v2" if self.config.growth_payload_max_t >= 11.6 else "sr_power_sat_v1",
+            blueprint_name="sr_power_sat_v1",
         )
         meta: Dict[str, Any] = {"payload_plan": plan.to_metadata(), "payload_mass_t": plan.mass_t, "flight_n": n}
         if ranking:

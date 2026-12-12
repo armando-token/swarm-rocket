@@ -525,10 +525,10 @@ def test_growth_loop_builds_launcher_and_seeds_two_transmitter_flight(tmp_path: 
         assert len(f2) == 1
         m2 = f2[0]
         assert m2.kit_id == "power-sat-2" and m2.state == "PLANNED"
-        assert m2.metadata["payload_mass_t"] == pytest.approx(11.6)
-        assert m2.metadata["payload_plan"]["modules"].count("solar_power_transmitter") == 2
-        assert m2.metadata["payload_plan"]["blueprint_name"] == "sr_power_sat_v2"
-        assert not m2.metadata.get("payload_bp_registered")  # v2 differs from v1 -> register once
+        # live: the 2-transmitter bus is vacuum_only (orbital shipyard) -> Earth-buildable v1 kit
+        assert m2.metadata["payload_mass_t"] == pytest.approx(7.8)
+        assert m2.metadata["payload_plan"]["blueprint_name"] == "sr_power_sat_v1"
+        assert m2.metadata.get("payload_bp_registered") is True  # reuses Flight 1 blueprint
         # pad now busy with the new prelaunch mission
         assert daemon._growth_should_build(3202, state) == (False, "pad_busy")
         g = daemon._growth_get()
