@@ -136,7 +136,7 @@ def test_power_sat_plan_fits_reusable_budget_and_is_thermally_balanced() -> None
         "modules": ["solar_power_transmitter", "radiator"],
     }
     build = plan.build_action("earth_invercargill")
-    assert build["packed"] is True and build["label"] == "sr-power-sat-1"
+    assert build["packed"] is True and build["label"] == "power-sat-1"
     # a bigger budget allows a second transmitter (still thermally balanced)
     big = build_power_sat_plan(destination_node="sso_polar", target_inc_deg=97.6, max_payload_t=12.0)
     assert big.modules.count("solar_power_transmitter") == 2 and big.thermally_balanced
@@ -340,7 +340,7 @@ def test_daemon_flight1_full_prelaunch_flow_with_live_shaped_telemetry(tmp_path:
         m = missions[0]
         assert m.mission_id == "m-sso_polar-starter" and m.destination_node == "sso_polar"
         assert m.spaceport_id == "earth_invercargill"
-        assert m.kit_id == "sr-power-sat-1"
+        assert m.kit_id == "power-sat-1"
         assert m.metadata["payload_mass_t"] == pytest.approx(7.8)
 
         daemon.store.record_packet(
@@ -376,11 +376,11 @@ def test_daemon_flight1_full_prelaunch_flow_with_live_shaped_telemetry(tmp_path:
             "blueprint_id": "bp-77",
             "node_id": "earth_invercargill",
             "packed": True,
-            "label": "sr-power-sat-1",
+            "label": "power-sat-1",
         }
-        receipt(daemon, "Built packed PayloadKit sr-power-sat-1", created_id="kit-9")
+        receipt(daemon, "Built packed PayloadKit power-sat-1", created_id="kit-9")
         m = daemon.state_machine.get_mission("m-sso_polar-starter")
-        assert m is not None and m.state == "PLANNED" and m.metadata["kits"] == ["sr-power-sat-1"]
+        assert m is not None and m.state == "PLANNED" and m.metadata["kits"] == ["power-sat-1"]
 
         # fuel sized from blueprint stages
         acts = await step(["spot_trade", "spot_trade", "spot_trade", "refuel_assembly"])
@@ -412,7 +412,7 @@ def test_daemon_flight1_full_prelaunch_flow_with_live_shaped_telemetry(tmp_path:
         # launch carries the kit and an in-corridor azimuth
         acts = await step(["launch_transit"])
         launch = acts[0]
-        assert launch["kits"] == ["sr-power-sat-1"]
+        assert launch["kits"] == ["power-sat-1"]
         assert launch["destination_node"] == "sso_polar"
         assert 80.0 <= launch["launch_azimuth_deg"] <= 205.0
         assert launch["launch_azimuth_deg"] == pytest.approx(191.1, abs=0.2)

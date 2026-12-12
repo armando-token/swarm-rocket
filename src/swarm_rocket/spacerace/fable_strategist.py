@@ -2548,7 +2548,7 @@ class FableStrategist:
         *,
         model_id: Optional[str] = None,
         fallback_model_id: Optional[str] = None,
-        worker_model_id: str = SONNET_55_MODEL,
+        worker_model_id: str = FABLE_52_MODEL,
         api_key: Optional[str] = None,
         base_url: str = "https://api.anthropic.com",
         interval_s: float = DEFAULT_STRATEGIST_INTERVAL_S,

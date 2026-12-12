@@ -449,6 +449,17 @@ def _build_ws_base_url(http_base_url: str) -> str:
     return urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
 
 
+def _default_ws_ssl_context() -> "ssl.SSLContext":
+    import ssl
+
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # pragma: no cover - certifi missing
+        return ssl.create_default_context()
+
+
 async def _maybe_await(fn: Optional[Callable[..., Any]], *args: Any, **kwargs: Any) -> Any:
     if fn is None:
         return None
@@ -1358,6 +1369,9 @@ class SpaceRaceClient:
                     ws_headers["Cookie"] = f"sr_gate={self._gate_cookie}"
                 if ws_headers:
                     connect_kwargs["additional_headers"] = ws_headers
+                if ws_url.startswith("wss://") and self._ws_connect_fn is default_ws_connect:
+                    # Same CA bundle as the HTTPS client (certifi); python.org builds ship no system CAs.
+                    connect_kwargs["ssl"] = _default_ws_ssl_context()
 
                 ws_cm = self._ws_connect_fn(ws_url, **connect_kwargs)
                 if not hasattr(ws_cm, "__aenter__") and inspect.isawaitable(ws_cm):

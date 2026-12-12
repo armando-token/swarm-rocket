@@ -297,7 +297,7 @@ def build_power_sat_plan(
     catalog: Optional[Mapping[str, Any]] = None,
     max_payload_t: float = 10.0,
     max_transmitters: int = 2,
-    label: str = "sr-power-sat-1",
+    label: str = "power-sat-1",
     blueprint_name: str = "sr_power_sat_v1",
 ) -> PayloadKitPlan:
     """Largest thermally balanced beamed-energy satellite that fits ``max_payload_t``.
