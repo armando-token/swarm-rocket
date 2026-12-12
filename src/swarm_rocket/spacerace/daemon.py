@@ -88,6 +88,16 @@ from .flight_programs import (
     VACUUM_TRANSFER_SRC,
     build_ascent_script,
 )
+from .fleet_planner import (
+    STARTER_ASSEMBLY_ID,
+    as_entity_list,
+    blueprint_for_assembly,
+    blueprint_has_reusable_booster,
+    build_power_sat_plan,
+    find_entity,
+    propellant_purchase_plan,
+    select_payload_destination,
+)
 from .ingestor import SpaceRaceStore, StreamIngestor
 from .protocol import SpaceRaceClient, StreamPacket, redact_secrets
 from .rk4_twin import (
@@ -155,6 +165,9 @@ DEFAULT_MARKET_POLL_INTERVAL_S: float = 15.0
 DEFAULT_RFP_REEVAL_INTERVAL_S: float = 60.0
 DEFAULT_ACK_TIMEOUT_TICKS: int = 8
 
+PAYLOAD_PREP_STEPS: frozenset[str] = frozenset({"register_payload_bp", "build_payload_kit"})
+BOOSTER_VM_STEPS: frozenset[str] = frozenset({"upload_booster_vm", "bind_booster_vm"})
+PRELAUNCH_META_STEPS: frozenset[str] = PAYLOAD_PREP_STEPS | BOOSTER_VM_STEPS
 MAX_EXPENDABLE_PAYLOAD_T: float = 16.0
 MAX_REUSABLE_PAYLOAD_T: float = 10.0
 
@@ -842,13 +855,15 @@ class MissionStateMachine:
 
     def update_assembly_tracking(self, state_or_pulse: Mapping[str, Any]) -> None:
         """Update internal assembly_id -> node/transit mapping from telemetry_pulse or state."""
-        assemblies = state_or_pulse.get("assemblies")
-        if not isinstance(assemblies, Sequence) or isinstance(assemblies, (str, bytes)):
+        raw = state_or_pulse.get("assemblies")
+        if raw is None and isinstance(state_or_pulse.get("company"), Mapping):
+            raw = state_or_pulse["company"].get("assemblies")
+        # Live v18.x telemetry returns a dict keyed by assembly_id; legacy fixtures use lists.
+        assemblies = as_entity_list(raw)
+        if not assemblies:
             return
         with self._lock:
             for item in assemblies:
-                if not isinstance(item, Mapping):
-                    continue
                 aid = str(item.get("assembly_id") or item.get("id") or "")
                 if not aid:
                     continue
@@ -902,7 +917,7 @@ class MissionStateMachine:
             return True
 
         if rec.program_name and rec.program_name.lower() in text_blob:
-            if rec.state in ("FUELED", "QUEUED_COMMS") or rec.pending_step in ("upload_vm", "bind_vm"):
+            if rec.state in ("FUELED", "QUEUED_COMMS") or rec.pending_step in ("upload_vm", "bind_vm", "upload_booster_vm", "bind_booster_vm"):
                 return True
 
         if (
@@ -936,6 +951,9 @@ class MissionStateMachine:
             return False
         text_blob = f"{data.get('summary', '')} {data.get('message', '')}".lower()
         ps = rec.pending_step.lower()
+        if ps in PRELAUNCH_META_STEPS:
+            # Single-action steps: the only outstanding receipt belongs to this step.
+            return True
         if ps == "pad_build" and (action_kind == "build_earth_pad" or "pad" in text_blob or "spaceport" in text_blob):
             return True
         if ps == "fuel":
@@ -1060,6 +1078,10 @@ class MissionStateMachine:
             if rec.state == "QUEUED_COMMS":
                 eff_state = str(rec.metadata.get("pre_comms_state") or rec.state)
                 eff_step = rec.metadata.get("pre_comms_step") or rec.pending_step
+
+            # Payload-kit prep and booster VM receipts are metadata-only (never transitions)
+            if eff_step in PRELAUNCH_META_STEPS:
+                return None
 
             # Check pad build completion if 12 ticks elapsed or explicit operational flag
             if eff_state == "PLANNED" and rec.requires_pad_build:
@@ -1417,6 +1439,20 @@ class MissionStateMachine:
                                     },
                                 )
                                 continue
+                            fail_step = rec.pending_step or rec.metadata.get("pre_comms_step")
+                            if fail_step == "register_payload_bp" and (
+                                "exist" in low or "duplicate" in low or "already" in low
+                            ):
+                                self._persist_non_transition_update(
+                                    rec,
+                                    epoch=epoch,
+                                    seq=seq,
+                                    tick=tick,
+                                    clear_pending=True,
+                                    reason=f"payload_bp_already_registered:{summary[:80]}",
+                                    meta_patch={"payload_bp_registered": True},
+                                )
+                                continue
                             if rec.pending_step is not None or rec.state == "QUEUED_COMMS":
                                 restore_st: Optional[MissionState] = (
                                     rec.metadata.get("pre_comms_state", rec.state)
@@ -1429,6 +1465,20 @@ class MissionStateMachine:
                                     "not found" in low or "missing" in low or "unknown" in low
                                 ):
                                     patch_fail = {"uploaded_program_id": None}
+                                if rec.pending_step in BOOSTER_VM_STEPS and (
+                                    "not found" in low or "missing" in low or "unknown" in low
+                                ):
+                                    patch_fail = {"booster_program_id": None}
+                                if rec.pending_step in PRELAUNCH_META_STEPS:
+                                    fails = int(rec.metadata.get("prelaunch_fail_count", 0) or 0) + 1
+                                    patch_fail = dict(patch_fail or {})
+                                    patch_fail["prelaunch_fail_count"] = fails
+                                    patch_fail["last_prelaunch_error"] = summary[:200]
+                                    if rec.pending_step in PAYLOAD_PREP_STEPS and fails >= 3:
+                                        # Give up on the kit rather than strand the rocket: fly Flight 1 bare.
+                                        patch_fail["payload_plan"] = None
+                                        patch_fail["payload_mass_t"] = 0.0
+                                        patch_fail["payload_abandoned"] = True
                                 self._persist_non_transition_update(
                                     rec,
                                     epoch=epoch,
@@ -1463,6 +1513,43 @@ class MissionStateMachine:
                                     meta_patch={"pad_build_started_tick": tick},
                                 )
                                 continue
+
+                        # 1b. Payload-kit prep & booster VM steps (metadata only)
+                        eff_step_ok = rec.pending_step or rec.metadata.get("pre_comms_step")
+                        if eff_step_ok in PRELAUNCH_META_STEPS:
+                            patch_ok: Dict[str, Any] = {}
+                            if eff_step_ok == "register_payload_bp":
+                                patch_ok = {"payload_bp_registered": True}
+                                if created_id:
+                                    patch_ok["payload_blueprint_id"] = created_id
+                            elif eff_step_ok == "build_payload_kit":
+                                plan_meta = rec.metadata.get("payload_plan") or {}
+                                label = str(plan_meta.get("label") or rec.kit_id or "")
+                                patch_ok = {
+                                    "payload_kit_built": True,
+                                    "payload_kit_created_id": created_id,
+                                    "kits": [label] if label else ([created_id] if created_id else None),
+                                }
+                            elif eff_step_ok == "upload_booster_vm":
+                                pid_b = created_id or str(data.get("program_id") or "") or None
+                                patch_ok = {"booster_program_id": pid_b} if pid_b else {}
+                            elif eff_step_ok == "bind_booster_vm":
+                                patch_ok = {"booster_bound": True}
+                            self._persist_non_transition_update(
+                                rec,
+                                epoch=epoch,
+                                seq=seq,
+                                tick=tick,
+                                new_state=(
+                                    rec.metadata.get("pre_comms_state", rec.state)
+                                    if rec.state == "QUEUED_COMMS"
+                                    else None
+                                ),
+                                clear_pending=True,
+                                reason=f"{eff_step_ok}_ok:{(created_id or summary)[:80]}",
+                                meta_patch=patch_ok or None,
+                            )
+                            continue
 
                         # 2. upload_flight_software (captures created_id without advancing to VM_UPLOADED)
                         is_bind_flight = (
@@ -1796,6 +1883,11 @@ class DaemonConfig:
     rfp_reeval_interval_s: float = DEFAULT_RFP_REEVAL_INTERVAL_S
     ack_timeout_ticks: int = DEFAULT_ACK_TIMEOUT_TICKS
     emit_logs: bool = True
+    # Flight 1 carries a packed revenue kit (beamed-energy satellite) instead of flying empty.
+    flight1_payload: bool = True
+    # Optional override of the Flight-1 destination shell (e.g. "sso_polar", "leo_return").
+    payload_destination: str = ""
+    payload_max_t: float = MAX_REUSABLE_PAYLOAD_T
 
 
 class SpaceRaceDaemon:
@@ -1891,6 +1983,7 @@ class SpaceRaceDaemon:
 
         # Cached catalog / astrodynamics / economics / VM / RFP state
         self.catalog: Dict[str, Any] = {}
+        self._last_telemetry: Dict[str, Any] = {}
         self.parsed_catalog: Optional[SpaceRaceCatalog] = None
         self.spaceports: Dict[str, Spaceport] = {}
         self.company_id: Optional[str] = None
@@ -2259,47 +2352,81 @@ class SpaceRaceDaemon:
         _, best_id, best_inc = candidates[0]
         return best_id, best_inc
 
-    def _auto_seed_starter_mission(self, whoami: Mapping[str, Any]) -> None:
-        raw_assemblies = whoami.get("assemblies")
-        if not isinstance(raw_assemblies, Sequence) or isinstance(raw_assemblies, (str, bytes)):
-            return
-        starter_asm: Optional[Mapping[str, Any]] = None
-        for item in raw_assemblies:
-            if not isinstance(item, Mapping):
-                continue
-            aid = str(item.get("assembly_id") or item.get("id") or "")
-            if aid == "asm_starter_lifter_1":
-                starter_asm = item
-                break
+    def _plan_flight1_destination(self, spaceport_id: Optional[str] = None) -> Tuple[str, float, List[Dict[str, Any]]]:
+        """Destination shell for Flight 1 (config override > payload-aware ranking > legacy ranking)."""
+        override = (self.config.payload_destination or os.environ.get("SPACERACE_PAYLOAD_DESTINATION", "")).strip()
+        if override and override in EARTH_ORBITAL_SHELLS:
+            return override, float(EARTH_ORBITAL_SHELLS[override].inclination_deg), []
+        if self.config.flight1_payload:
+            try:
+                sp = self.spaceports.get(spaceport_id or "") or self._default_spaceport()
+                return select_payload_destination(sp, catalog=self.catalog or None)
+            except Exception as exc:  # pragma: no cover - defensive
+                self._log_json("payload_destination_fallback", level="WARN", detail=str(exc))
+        shell_id, inc = self._select_best_leo_shell()
+        return shell_id, inc, []
+
+    def _auto_seed_starter_mission(self, state: Mapping[str, Any]) -> None:
+        """Seed Flight 1 for the dry Starter Lifter from telemetry (dict- or list-shaped collections)."""
+        comp = state.get("company") if isinstance(state.get("company"), Mapping) else {}
+        starter_asm = find_entity(state.get("assemblies"), STARTER_ASSEMBLY_ID) or find_entity(
+            comp.get("assemblies"), STARTER_ASSEMBLY_ID
+        )
         if starter_asm is None:
             return
 
         if bool(starter_asm.get("in_transit", False)):
             return
-        raw_transits = whoami.get("transits")
-        if isinstance(raw_transits, Sequence) and not isinstance(raw_transits, (str, bytes)):
-            for tr in raw_transits:
-                if isinstance(tr, Mapping) and str(tr.get("assembly_id") or "") == "asm_starter_lifter_1":
-                    return
+        node_id = str(starter_asm.get("node_id") or "")
+        if node_id and not node_id.startswith("earth"):
+            # Already flown (spent upper stage lives on in orbit): nothing to seed.
+            return
+        raw_transits = state.get("transits", comp.get("transits"))
+        for tr in as_entity_list(raw_transits):
+            if str(tr.get("assembly_id") or "") == STARTER_ASSEMBLY_ID:
+                return
 
         existing = self.state_machine.list_missions()
-        if any(m.assembly_id == "asm_starter_lifter_1" for m in existing):
+        if any(m.assembly_id == STARTER_ASSEMBLY_ID for m in existing):
             return
 
-        shell_id, target_inc = self._select_best_leo_shell()
+        if state.get("home_spaceport_id"):
+            self.home_spaceport_id = str(state["home_spaceport_id"])
+        spaceport_id = node_id if node_id.startswith("earth_") else self.home_spaceport_id
+        shell_id, target_inc, ranking = self._plan_flight1_destination(spaceport_id)
+        metadata: Dict[str, Any] = {}
+        kit_id: Optional[str] = None
+        if self.config.flight1_payload:
+            try:
+                plan = build_power_sat_plan(
+                    destination_node=shell_id,
+                    target_inc_deg=target_inc,
+                    catalog=self.catalog or None,
+                    max_payload_t=float(self.config.payload_max_t),
+                )
+                metadata = {"payload_plan": plan.to_metadata(), "payload_mass_t": plan.mass_t}
+                kit_id = plan.label
+            except Exception as exc:
+                self._log_json("payload_plan_skipped", level="WARN", detail=str(exc))
+        if ranking:
+            metadata["destination_ranking"] = ranking[:4]
+
         self.state_machine.create_mission(
             f"m-{shell_id}-starter",
-            assembly_id="asm_starter_lifter_1",
+            assembly_id=STARTER_ASSEMBLY_ID,
             destination_node=shell_id,
-            spaceport_id=self.home_spaceport_id,
+            spaceport_id=spaceport_id,
             target_inc_deg=target_inc,
+            kit_id=kit_id,
+            metadata=metadata or None,
         )
         self._log_json(
             "auto_seeded_starter_mission",
-            assembly_id="asm_starter_lifter_1",
+            assembly_id=STARTER_ASSEMBLY_ID,
             destination_node=shell_id,
-            spaceport_id=self.home_spaceport_id,
-            target_inc_deg=target_inc,
+            spaceport_id=spaceport_id,
+            payload_kit=kit_id,
+            payload_mass_t=metadata.get("payload_mass_t"),
         )
 
     async def bootstrap(self) -> None:
@@ -2342,7 +2469,23 @@ class SpaceRaceDaemon:
             self.metrics["errors_count"] += 1
             self.metrics["last_error"] = sanitize_telemetry(f"bootstrap_catalog:{exc}")
 
-        if whoami:
+        # whoami does NOT carry assemblies/transits on live v18.x: hydrate once from compact
+        # telemetry ($0 within the free compact quota) and seed Flight 1 from it.
+        telemetry: Dict[str, Any] = {}
+        get_tel = getattr(self.client, "get_company_telemetry", None)
+        if callable(get_tel):
+            try:
+                telemetry = dict(await get_tel(compact=True))
+                self._last_telemetry = telemetry
+                self.state_machine.update_assembly_tracking(telemetry)
+                if hasattr(self.store, "record_company_state"):
+                    self.store.record_company_state(telemetry, source="telemetry")
+            except Exception as exc:
+                self.metrics["errors_count"] += 1
+                self.metrics["last_error"] = sanitize_telemetry(f"bootstrap_telemetry:{exc}")
+        if telemetry:
+            self._auto_seed_starter_mission(telemetry)
+        elif whoami:
             self._auto_seed_starter_mission(whoami)
 
         # $0 local pre-verification ONLY (upload_flight_software / bind_flight_software stay in _drive_mission)
@@ -2413,6 +2556,12 @@ class SpaceRaceDaemon:
 
         if kind == "telemetry_pulse" and isinstance(data, Mapping):
             self.state_machine.update_assembly_tracking(data)
+            if data.get("assemblies") is not None or data.get("blueprints") is not None:
+                merged = dict(self._last_telemetry)
+                merged.update(dict(data))
+                self._last_telemetry = merged
+            if not self.state_machine.list_missions() and self.client is not None and not self.config.status_only:
+                self._auto_seed_starter_mission(data)
 
         transitions = self.state_machine.apply_verified_packet(packet, stream_epoch=epoch)
         self.metrics["transitions_applied"] += len(transitions)
@@ -2502,6 +2651,115 @@ class SpaceRaceDaemon:
             return STARTER_LEO_ASCENT_SRC, "ascent", "earth"
         return VACUUM_TRANSFER_SRC, "ascent", "moon"
 
+    def _mission_blueprint(self, mission: MissionRecord) -> Optional[Dict[str, Any]]:
+        if not self._last_telemetry:
+            return None
+        return blueprint_for_assembly(self._last_telemetry, mission.assembly_id)
+
+    def _fuel_actions_for(self, mission: MissionRecord) -> List[Dict[str, Any]]:
+        """spot_trade deficit buys + refuel_assembly sized from the assembly's real stage list."""
+        trade_node = mission.spaceport_id or "earth"
+        blueprint = self._mission_blueprint(mission)
+        tel = self._last_telemetry or {}
+        comp = tel.get("company") if isinstance(tel.get("company"), Mapping) else {}
+        asm = find_entity(tel.get("assemblies"), mission.assembly_id) or find_entity(
+            comp.get("assemblies"), mission.assembly_id
+        )
+        loaded: Dict[str, float] = {}
+        if asm is not None:
+            for commodity in ("lox", "lch4", "lh2", "rp1", "xenon"):
+                val = asm.get(f"fuel_{commodity}_t")
+                if isinstance(val, (int, float)):
+                    loaded[commodity] = float(val)
+        inventory: Dict[str, float] = {}
+        inv_root = tel.get("inventories")
+        if isinstance(inv_root, Mapping) and isinstance(inv_root.get(trade_node), Mapping):
+            for k, v in inv_root[trade_node].items():
+                if isinstance(v, (int, float)):
+                    inventory[str(k)] = float(v)
+        actions = propellant_purchase_plan(
+            assembly_id=mission.assembly_id,
+            trade_node=trade_node,
+            blueprint=blueprint,
+            already_loaded_t=loaded,
+            node_inventory_t=inventory,
+        )
+        if not any(a.get("kind") == "refuel_assembly" for a in actions):
+            # Telemetry says tanks are already full: still emit a full-load request so the
+            # server receipt advances the workflow (refuel clamps to tank capacity).
+            actions = propellant_purchase_plan(
+                assembly_id=mission.assembly_id, trade_node=trade_node, blueprint=blueprint
+            )
+        return actions
+
+    def _plan_payload_prep_step(self, mission: MissionRecord) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+        """register_blueprint -> build_assembly(packed) for the planned revenue kit."""
+        plan = mission.metadata.get("payload_plan")
+        if not isinstance(plan, Mapping):
+            return None
+        if not mission.metadata.get("payload_bp_registered"):
+            return (
+                "register_payload_bp",
+                [
+                    {
+                        "kind": "register_blueprint",
+                        "name": str(plan["blueprint_name"]),
+                        "frame": str(plan["frame"]),
+                        "modules": list(plan["modules"]),
+                    }
+                ],
+            )
+        if not mission.metadata.get("payload_kit_built"):
+            return (
+                "build_payload_kit",
+                [
+                    {
+                        "kind": "build_assembly",
+                        "blueprint_id": str(mission.metadata.get("payload_blueprint_id") or plan["blueprint_name"]),
+                        "node_id": mission.spaceport_id or "earth",
+                        "packed": True,
+                        "label": str(plan["label"]),
+                    }
+                ],
+            )
+        return None
+
+    def _plan_booster_vm_step(self, mission: MissionRecord) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+        """Upload + bind the Stage-1 booster_landing program (required for recovery on live launches)."""
+        _, _, body_id = self._select_flight_source_and_phase(mission)
+        if body_id != "earth" or mission.metadata.get("booster_bound"):
+            return None
+        if not blueprint_has_reusable_booster(self._mission_blueprint(mission)):
+            return None
+        booster_hash = _source_digest(REUSABLE_BOOSTER_LANDING_SRC)
+        booster_name = f"{mission.program_name}_booster_{booster_hash[:6]}"
+        booster_pid = mission.metadata.get("booster_program_id") or self._uploaded_program_ids.get(
+            (booster_name, booster_hash)
+        )
+        if booster_pid:
+            return (
+                "bind_booster_vm",
+                [
+                    {
+                        "kind": "bind_flight_software",
+                        "assembly_id": mission.assembly_id,
+                        "phase": "booster_landing",
+                        "program_id": str(booster_pid),
+                    }
+                ],
+            )
+        return (
+            "upload_booster_vm",
+            [
+                {
+                    "kind": "upload_flight_software",
+                    "name": booster_name,
+                    "phase": "booster_landing",
+                    "source": REUSABLE_BOOSTER_LANDING_SRC,
+                }
+            ],
+        )
+
     async def _plan_mission_step(
         self,
         mission: MissionRecord,
@@ -2525,42 +2783,21 @@ class SpaceRaceDaemon:
                     "pad_build",
                     [{"kind": "build_earth_pad", "spaceport_id": mission.spaceport_id, "with_ground_dish": True}],
                 )
-            trade_node = mission.spaceport_id or "earth"
-            return (
-                "fuel",
-                [
-                    {"kind": "spot_trade", "node_id": trade_node, "commodity": "lox", "delta_tonnes": 415.0},
-                    {"kind": "spot_trade", "node_id": trade_node, "commodity": "lch4", "delta_tonnes": 91.0},
-                    {"kind": "spot_trade", "node_id": trade_node, "commodity": "lh2", "delta_tonnes": 16.0},
-                    {
-                        "kind": "refuel_assembly",
-                        "assembly_id": mission.assembly_id,
-                        "lox_tonnes": 414.1,
-                        "lch4_tonnes": 90.2,
-                        "lh2_tonnes": 15.8,
-                    },
-                ],
-            )
+            prep = self._plan_payload_prep_step(mission)
+            if prep is not None:
+                return prep
+            return ("fuel", self._fuel_actions_for(mission))
 
         if mission.state == "PAD_BUILD":
-            trade_node = mission.spaceport_id or "earth"
-            return (
-                "fuel",
-                [
-                    {"kind": "spot_trade", "node_id": trade_node, "commodity": "lox", "delta_tonnes": 415.0},
-                    {"kind": "spot_trade", "node_id": trade_node, "commodity": "lch4", "delta_tonnes": 91.0},
-                    {"kind": "spot_trade", "node_id": trade_node, "commodity": "lh2", "delta_tonnes": 16.0},
-                    {
-                        "kind": "refuel_assembly",
-                        "assembly_id": mission.assembly_id,
-                        "lox_tonnes": 414.1,
-                        "lch4_tonnes": 90.2,
-                        "lh2_tonnes": 15.8,
-                    },
-                ],
-            )
+            prep = self._plan_payload_prep_step(mission)
+            if prep is not None:
+                return prep
+            return ("fuel", self._fuel_actions_for(mission))
 
         if mission.state == "FUELED":
+            booster_step = self._plan_booster_vm_step(mission)
+            if booster_step is not None:
+                return booster_step
             src, phase, body_id = self._select_flight_source_and_phase(mission)
             src_hash = _source_digest(src)
             unique_prog_name = f"{mission.program_name}_{phase}_{src_hash[:6]}"
@@ -2635,6 +2872,9 @@ class SpaceRaceDaemon:
 
         if mission.state in ("VM_UPLOADED", "AWAITING_WEATHER"):
             if tick < mission.next_retry_tick:
+                return None
+            if mission.metadata.get("payload_plan") and not mission.metadata.get("payload_kit_built"):
+                # Never fly Flight 1 empty when a revenue kit is planned but not yet built.
                 return None
             if clearance != "clear":
                 self.state_machine.record_weather_hold(mission.mission_id, tick=tick, clearance=clearance)
@@ -3550,6 +3790,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable built-in HTTP /status & /health server",
     )
+    parser.add_argument(
+        "--no-flight1-payload",
+        action="store_true",
+        help="Fly Flight 1 without the packed beamed-energy satellite kit (default: carry it).",
+    )
+    parser.add_argument(
+        "--payload-destination",
+        default=os.environ.get("SPACERACE_PAYLOAD_DESTINATION", ""),
+        help="Override Flight-1 destination shell (e.g. sso_polar, leo_return).",
+    )
     return parser
 
 
@@ -3578,6 +3828,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.environ.get("SPACERACE_BACKUP_INTERVAL_S", str(DEFAULT_BACKUP_INTERVAL_S))
         ),
         emit_logs=not bool(args.once),
+        flight1_payload=not bool(args.no_flight1_payload),
+        payload_destination=str(args.payload_destination or ""),
     )
     daemon = SpaceRaceDaemon(cfg)
 

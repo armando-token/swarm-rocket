@@ -959,16 +959,54 @@ def test_spacerace_daemon_end_to_end_control_loop_and_http_status(tmp_path: Any)
         )
         assert daemon.state_machine.get_mission("m-leo-1").state == "FUELED"  # type: ignore[union-attr]
 
-        # Tick 3: FUELED -> runs local vm_linter + rk4_twin in background thread, then uploads VM first
+        # Tick 3a: FUELED -> Stage-1 is reusable, so the booster_landing program is uploaded first
+        await daemon.tick_once()
+        assert len(submitted_batches) == 2
+        boost_up = submitted_batches[1]["actions"][0]
+        assert boost_up["kind"] == "upload_flight_software" and boost_up["phase"] == "booster_landing"
+        daemon.on_stream_packet(
+            {
+                "seq": 3,
+                "tick": 12,
+                "kind": "action_receipt",
+                "data": {"ok": True, "created_id": "gnc-boost-01", "summary": "Uploaded flight program gnc-boost-01"},
+            }
+        )
+        assert daemon.state_machine.get_mission("m-leo-1").metadata["booster_program_id"] == "gnc-boost-01"  # type: ignore[union-attr]
+
+        # Tick 3b: binds the booster program (receipt keeps the mission in FUELED)
+        await daemon.tick_once()
+        assert len(submitted_batches) == 3
+        boost_bind = submitted_batches[2]["actions"][0]
+        assert boost_bind == {
+            "kind": "bind_flight_software",
+            "assembly_id": "asm_starter_lifter_1",
+            "phase": "booster_landing",
+            "program_id": "gnc-boost-01",
+        }
+        daemon.on_stream_packet(
+            {
+                "seq": 4,
+                "tick": 12,
+                "kind": "action_receipt",
+                "data": {"ok": True, "summary": "Bound gnc-boost-01 to asm_starter_lifter_1 (booster_landing)"},
+            }
+        )
+        rec_b = daemon.state_machine.get_mission("m-leo-1")
+        assert rec_b is not None and rec_b.state == "FUELED" and rec_b.metadata["booster_bound"] is True
+
+        # Tick 3c: runs local vm_linter + rk4_twin in background thread, then uploads ascent VM
         await daemon.tick_once()
         assert daemon.metrics["vm_verifications_passed"] >= 1
-        assert len(submitted_batches) == 2
-        assert any(a["kind"] == "upload_flight_software" for a in submitted_batches[1]["actions"])
+        assert len(submitted_batches) == 4
+        assert any(
+            a["kind"] == "upload_flight_software" and a["phase"] == "ascent" for a in submitted_batches[3]["actions"]
+        )
 
         # Upload receipt captures created_id (gnc-test-01) WITHOUT advancing state yet
         daemon.on_stream_packet(
             {
-                "seq": 3,
+                "seq": 5,
                 "tick": 13,
                 "kind": "action_receipt",
                 "data": {
@@ -984,13 +1022,13 @@ def test_spacerace_daemon_end_to_end_control_loop_and_http_status(tmp_path: Any)
 
         # Tick 3b: binds captured created_id -> wait for bind receipt -> VM_UPLOADED
         await daemon.tick_once()
-        assert len(submitted_batches) == 3
-        bind_acts = [a for a in submitted_batches[2]["actions"] if a["kind"] == "bind_flight_software"]
+        assert len(submitted_batches) == 5
+        bind_acts = [a for a in submitted_batches[4]["actions"] if a["kind"] == "bind_flight_software"]
         assert len(bind_acts) == 1 and bind_acts[0]["program_id"] == "gnc-test-01"
 
         daemon.on_stream_packet(
             {
-                "seq": 4,
+                "seq": 6,
                 "tick": 13,
                 "kind": "action_receipt",
                 "data": {
@@ -1013,7 +1051,7 @@ def test_spacerace_daemon_end_to_end_control_loop_and_http_status(tmp_path: Any)
         # Weather clears -> Tick 5 launches with exact computed launch_azimuth_deg inside [35, 120]
         daemon.store.record_packet(
             {
-                "seq": 5,
+                "seq": 7,
                 "tick": 14,
                 "kind": "telemetry_pulse",
                 "data": {"tick": 14, "cash": 3_800_000.0, "home_weather": {"clearance": "clear"}},
@@ -1029,7 +1067,7 @@ def test_spacerace_daemon_end_to_end_control_loop_and_http_status(tmp_path: Any)
         # Trigger FableStrategist via crash playback packet -> completes async -> applied on next tick
         daemon.on_stream_packet(
             {
-                "seq": 6,
+                "seq": 8,
                 "tick": 15,
                 "kind": "flight_playback",
                 "data": {"id": "flt-99", "assembly_id": "asm_other", "outcome": "max_q_exceeded", "diagnostic": "RUD"},

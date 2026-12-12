@@ -733,6 +733,8 @@ def build_site_autonomy_script(
     cryo_trigger_kpa: float = 202.0,
     conjunction_threshold_pct: float = 1.0,
     max_cryocooler_kw: float = 110.0,
+    vent_trigger_kpa: float = 262.0,
+    vent_step_t: float = 0.5,
 ) -> str:
     """Build a pure Python-subset ``def step_site(telem, mem):`` off-Earth FDIR controller.
 
@@ -861,9 +863,34 @@ def step_site(telem, mem):
             if degraded_rad:
                 thermal_cap = min(thermal_cap, 24.0)
             batt_cap = {max_cryocooler_kw:.1f} if (batt > 0.40 and not eclipse) else 16.0
-            cmd["cryocooler_kw"] = clamp(base_cryo, 8.0, min(thermal_cap, batt_cap))
+            # v18.3 radiator-margin cap: every 1 kW of cryocooler adds 1.15 kW of bus heat.
+            # Spent upper stages (Starter Lifter: 15 kW reject vs 4 kW base) wreck above ~9 kW.
+            rad_cap = {max_cryocooler_kw:.1f}
+            rej_kw = telem.get("heat_reject_kw")
+            gen_kw = telem.get("heat_gen_kw")
+            if rej_kw != None and gen_kw != None:
+                prev_cryo = mem.get("last_cryo_kw", 0.0)
+                other_heat = max(0.0, gen_kw - 1.15 * prev_cryo)
+                rad_cap = max(0.0, (rej_kw * 0.85 - other_heat) / 1.15)
+            cap = min(thermal_cap, min(batt_cap, rad_cap))
+            if cap >= 8.0:
+                cmd["cryocooler_kw"] = clamp(base_cryo, 8.0, cap)
+            else:
+                cmd["cryocooler_kw"] = max(0.0, cap)
             if cmd["cryocooler_kw"] > 35.0 and t_bus > 296.0:
                 cmd["duty_cycle"] = min(cmd["duty_cycle"], 0.20)
+            # Radiator cannot lift the boil-off: vent residual tank propellant instead of cooking the bus.
+            # "vent" drains matching NODE inventory first, so only vent when the node holds none of it.
+            if max_u > {vent_trigger_kpa:.1f} and cmd["cryocooler_kw"] < base_cryo * 0.5:
+                com = "lh2"
+                if lox_u >= max_u:
+                    com = "lox"
+                elif lch4_u >= max_u and lh2_u < max_u:
+                    com = "lch4"
+                left = _num(telem, "fuel_" + com + "_t", 0.0)
+                if left > 0.05 and _num(telem, "inv_" + com, 0.0) <= 0.001:
+                    cmd["vent"] = {{com: min({vent_step_t:.3f}, left)}}
+    mem["last_cryo_kw"] = cmd["cryocooler_kw"]
 
     # 6. Dust & silica glaze maintenance when sunlit with healthy headroom
     if _num(telem, "solar_dust_coat", 0.0) > 0.10 and batt > 0.45 and t_bus < 340.0 and not degraded_rad and not eclipse:

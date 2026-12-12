@@ -52,7 +52,8 @@ logger = logging.getLogger(__name__)
 # Protocol Constants & Secret Redaction
 # ---------------------------------------------------------------------------
 
-RETENTION_WINDOW_TICKS: int = 16
+# Live server v18.3+ retains 32 ticks of stream packets (GET /v1/company/whoami -> retention_window_ticks: 32).
+RETENTION_WINDOW_TICKS: int = 32
 DEFAULT_HTTP_RETRY_DELAYS: Tuple[float, ...] = (0.35, 0.8, 1.6)
 DEFAULT_WS_BACKOFF_DELAYS: Tuple[float, ...] = (0.5, 1.0, 2.0, 5.0)
 RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
@@ -1148,6 +1149,39 @@ class SpaceRaceClient:
                 idempotency_key=batch["idempotency_key"],
             )
         return await self.post_actions(actions, idempotency_key=idempotency_key)
+
+    async def get_submission(self) -> Dict[str, Any]:
+        """GET /v1/company/submission ($0): tournament project submission status."""
+        return await self._request("GET", "/v1/company/submission", include_auth=True, retryable=True)
+
+    async def submit_project(
+        self,
+        *,
+        github_repo_url: str,
+        video_url: str,
+        architecture_notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """POST /v1/company/submission ($0): submit/update repo URL, demo video URL and notes (<= 2,000 chars)."""
+        repo = str(github_repo_url).strip()
+        video = str(video_url).strip()
+        if not repo.startswith("https://github.com/") or repo.rstrip("/").count("/") != 4:
+            raise ValueError("github_repo_url must look like https://github.com/<owner>/<repo>")
+        if not video.startswith("https://"):
+            raise ValueError("video_url must be an https:// link")
+        body: Dict[str, Any] = {"github_repo_url": repo.rstrip("/"), "video_url": video}
+        if architecture_notes is not None:
+            notes = str(architecture_notes)
+            if len(notes) > 2000:
+                raise ValueError("architecture_notes must be <= 2,000 characters")
+            body["architecture_notes"] = notes
+        # Not retryable: a duplicated POST is harmless server-side, but we never blindly replay writes.
+        return await self._request(
+            "POST",
+            "/v1/company/submission",
+            json_body=body,
+            include_auth=True,
+            retryable=False,
+        )
 
     async def run_flight_test_stand(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         """POST /v1/company/test-stand/flight ($2,000/run; NEVER blindly retried)."""
