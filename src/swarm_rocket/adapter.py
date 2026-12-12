@@ -27,6 +27,44 @@ from .contracts import (
 from .ledger import parse_attempt_from_proposal_id
 
 
+def classify_lookup_result(
+    found: Optional[Mapping[str, Any]],
+    *,
+    confirm_mode: Literal["next_obs", "receipt"] = "next_obs",
+) -> Tuple[Literal["APPLIED", "NOT_APPLIED", "PENDING"], Optional[int]]:
+    """Classify a GET /actions/{id} response strictly without trusting non-terminal or empty objects."""
+    if not found:
+        return "PENDING", None
+    rev = found.get("server_revision", found.get("new_revision"))
+    if found.get("applied") is False:
+        return "NOT_APPLIED", rev
+    st = str(found.get("state") or found.get("status") or "").strip().upper()
+    if st in (
+        "REJECTED_STALE",
+        "REJECTED_CONFLICT",
+        "REJECTED_INVALID",
+        "REJECTED",
+        "EXPIRED",
+        "RECONCILED_NOT_APPLIED",
+        "FAILED",
+        "CANCELLED",
+        "CANCELED",
+        "NOT_APPLIED",
+    ):
+        return "NOT_APPLIED", rev
+    if found.get("applied") is True or st in (
+        "COMMITTED",
+        "APPLIED",
+        "RECONCILED_APPLIED",
+        "COMPLETED",
+        "SUCCEEDED",
+    ):
+        return "APPLIED", rev
+    if st == "ACCEPTED" and confirm_mode == "receipt":
+        return "APPLIED", rev
+    return "PENDING", rev
+
+
 def _normalize_resources_to_si(raw_resources: Mapping[str, Any], raw_state: Mapping[str, Any]) -> Dict[str, float]:
     """Normalize resource quantities into canonical SI keys (energy_kj, fuel_kg, propellant_kg)."""
     out: Dict[str, float] = {}
@@ -599,21 +637,11 @@ class SwarmAdapter:
         return False, {}
 
     @staticmethod
-    def _lookup_found_state(found: Optional[Dict[str, Any]]) -> Tuple[str, Optional[int]]:
-        if not found:
-            return "ABSENT", None
-        st = str(found.get("state", found.get("status", "")))
-        if st in (
-            AckStatus.REJECTED_STALE.value,
-            AckStatus.REJECTED_CONFLICT.value,
-            AckStatus.REJECTED_INVALID.value,
-            AckStatus.EXPIRED.value,
-            AckStatus.RECONCILED_NOT_APPLIED.value,
-        ):
-            return "NOT_APPLIED", found.get("server_revision", found.get("new_revision"))
-        if found.get("applied") is False:
-            return "NOT_APPLIED", found.get("server_revision", found.get("new_revision"))
-        return "APPLIED", found.get("server_revision", found.get("new_revision"))
+    def _lookup_found_state(
+        found: Optional[Dict[str, Any]],
+        confirm_mode: Literal["next_obs", "receipt"] = "next_obs",
+    ) -> Tuple[str, Optional[int]]:
+        return classify_lookup_result(found, confirm_mode=confirm_mode)
 
     def _reconcile_entry_common(
         self,
@@ -677,7 +705,7 @@ class SwarmAdapter:
             return outcome
 
         if did_lookup:
-            l_state, l_rev = self._lookup_found_state(lookup_result)
+            l_state, l_rev = classify_lookup_result(lookup_result, confirm_mode=self.confirm_mode)
             if l_state == "APPLIED":
                 rev = l_rev if l_rev is not None else next_obs.state_rev
                 outcome = ReconcileOutcome(
@@ -693,17 +721,19 @@ class SwarmAdapter:
                 if self.ledger is not None:
                     self.ledger.update_status(aid, AckStatus.COMMITTED.value, rev, outcome.to_dict())
                 return outcome
-            if l_state == "NOT_APPLIED" or st in (AckStatus.PENDING.value, AckStatus.UNCERTAIN_TRANSPORT.value):
+            if l_state == "NOT_APPLIED":
+                rev = l_rev if l_rev is not None else next_obs.state_rev
                 outcome = ReconcileOutcome(
                     action_id=aid,
                     state=AckStatus.RECONCILED_NOT_APPLIED.value,
-                    reason_code="server_lookup_absent",
-                    server_revision=next_obs.state_rev,
+                    reason_code="server_lookup_rejected",
+                    server_revision=rev,
                     ack_ts_ms=next_obs.world_ts_ms,
+                    state_diff_evidence={"via": "server_lookup_rejected", **(lookup_result or {})},
                 )
                 del self.in_flight[aid]
                 if self.ledger is not None:
-                    self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, next_obs.state_rev, outcome.to_dict())
+                    self.ledger.update_status(aid, AckStatus.RECONCILED_NOT_APPLIED.value, rev, outcome.to_dict())
                 return outcome
 
         matched, evidence = self._matches_generic_nivel0_diff(cmd, next_obs)

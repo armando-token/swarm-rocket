@@ -44,12 +44,17 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _resolve_auth_token(auth_token: Optional[str] = None) -> Optional[str]:
+    return auth_token if auth_token is not None else os.environ.get("SWARM_AUTH_TOKEN")
+
+
 def resolve_runtime_defaults(
     policy: Optional[str] = None,
     swarm_mode: Optional[str] = None,
     auth_token: Optional[str] = None,
+    advisor_provider: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolve CLI defaults from env vars (PLANNER_MODE, SWARM_MODE, ADVISOR_ENABLED, ASYNC_FABLE, DURABLE_API_ENABLED)."""
+    """Resolve CLI public defaults from env vars without exposing secret credentials."""
     planner_mode = os.environ.get("PLANNER_MODE", "hybrid").strip().lower()
     if policy is None:
         eff_policy = "v1" if planner_mode == "fsm_only" else "v2"
@@ -63,37 +68,39 @@ def resolve_runtime_defaults(
     if eff_swarm_mode not in ("single-async", "swarm-3", "swarm-4"):
         raise ValueError(f"Unsupported SWARM_MODE / --swarm-mode: {eff_swarm_mode!r}")
 
-    eff_auth = auth_token if auth_token is not None else os.environ.get("SWARM_AUTH_TOKEN")
+    eff_prov = (advisor_provider or os.environ.get("ADVISOR_PROVIDER", "auto")).strip().lower()
     return {
         "policy": eff_policy,
         "swarm_mode": eff_swarm_mode,
         "planner_mode": planner_mode,
         "advisor_enabled": _env_bool("ADVISOR_ENABLED", default=False),
+        "advisor_provider": eff_prov,
         "async_fable": _env_bool("ASYNC_FABLE", default=False),
         "durable_api_enabled": _env_bool("DURABLE_API_ENABLED", default=False),
-        "auth_token": eff_auth,
+        "auth_configured": bool(_resolve_auth_token(auth_token)),
     }
 
 
 class _RunnerHybridPolicy:
     """Self-contained v2/v3/v5 mission+industry policy wrapper for live runner."""
 
-    def __init__(self, variant_id: str = "V2_RHC_ASTAR", fsm_only: bool = False) -> None:
+    def __init__(self, variant_id: str = "V2_RHC_ASTAR", fsm_only: bool = False, tick_ms: int = 1000) -> None:
         self.variant_id = variant_id
         self.fsm_only = fsm_only
-        self.tick_ms = 1000
+        self.tick_ms = max(1, int(tick_ms))
         self.max_stale_ticks = 0
         if fsm_only:
-            self.mission_policy: Any = FSMRulesPolicy()
-            self.industry_policy: Any = FSMRulesPolicy()
+            self.mission_policy: Any = FSMRulesPolicy(tick_ms=self.tick_ms)
+            self.industry_policy: Any = FSMRulesPolicy(tick_ms=self.tick_ms)
         else:
             from .planner_industry_milp import RHCMILPPolicy, ResidentMILPDaemon
             from .planner_mission_astar import RHCAStarPolicy
 
-            self.mission_policy = RHCAStarPolicy()
-            daemon = ResidentMILPDaemon()
+            self.mission_policy = RHCAStarPolicy(tick_ms=self.tick_ms)
+            eff_milp_ms = min(200.0, 0.35 * float(self.tick_ms))
+            daemon = ResidentMILPDaemon(time_limit_ms=eff_milp_ms, tick_ms=self.tick_ms)
             daemon.warmup()
-            self.industry_policy = RHCMILPPolicy(variant_id=variant_id, daemon=daemon)
+            self.industry_policy = RHCMILPPolicy(variant_id=variant_id, tick_ms=self.tick_ms, daemon=daemon)
 
     def reset(
         self,
@@ -128,8 +135,15 @@ class _RunnerHybridPolicy:
         if max_actions is not None and int(max_actions) <= 0:
             return []
         sub = self._pick(obs)
+        eff_tick = max(1, int(self.tick_ms))
         if hasattr(sub, "tick_ms"):
-            sub.tick_ms = self.tick_ms
+            sub.tick_ms = eff_tick
+        if hasattr(sub, "daemon") and sub.daemon is not None:
+            sub.daemon.tick_ms = eff_tick
+            if getattr(sub, "_explicit_time_limit_ms", None) is None:
+                eff_budget = min(200.0, 0.35 * float(eff_tick))
+                sub.time_limit_ms = eff_budget
+                sub.daemon.time_limit_ms = eff_budget
         if hasattr(sub, "max_stale_ticks"):
             sub.max_stale_ticks = self.max_stale_ticks
         props = dispatch_act_batch(sub, obs, max_actions=max_actions)
@@ -156,24 +170,74 @@ class _RunnerHybridPolicy:
         }
 
 
-def build_runner_policy(policy_name: str, advisor_enabled: bool = False) -> Any:
+def build_runner_policy(
+    policy_name: str,
+    advisor_enabled: bool = False,
+    *,
+    tick_ms: int = 1000,
+    advisor_provider: Optional[str] = None,
+) -> Any:
     """Resolve --policy [v1|v2|v3|v4b|v5] into a concrete PolicyProtocol instance."""
     p = policy_name.strip().lower()
+    eff_tick = max(1, int(tick_ms))
     if p == "v1":
-        pol = FSMRulesPolicy()
+        pol = FSMRulesPolicy(tick_ms=eff_tick)
         pol.variant_id = "V1_RULES_FSM"
         return pol
     if p == "v2":
-        return _RunnerHybridPolicy(variant_id="V2_RHC_ASTAR")
+        return _RunnerHybridPolicy(variant_id="V2_RHC_ASTAR", tick_ms=eff_tick)
     if p == "v3":
-        return _RunnerHybridPolicy(variant_id="V3_SWARM_COORD")
+        return _RunnerHybridPolicy(variant_id="V3_SWARM_COORD", tick_ms=eff_tick)
     if p == "v4b":
-        from .advisor import DeterministicLocalDouble, HybridAdvisorPolicy
+        from .advisor import (
+            Claude5Client,
+            DeterministicLocalDouble,
+            DurableProxyClient,
+            FoundryDecisionClient,
+            HybridAdvisorPolicy,
+            TypeSafeJevClient,
+        )
 
-        adv = DeterministicLocalDouble(fault_mode="nominal", model_id="jev-1.14.0-mock", bias_mode="state_aware")
-        return HybridAdvisorPolicy(advisor=adv, advisor_enabled=advisor_enabled)
+        if not advisor_enabled:
+            adv: Any = DeterministicLocalDouble(
+                fault_mode="nominal", model_id="jev-1.14.0-mock", bias_mode="state_aware"
+            )
+            pol = HybridAdvisorPolicy(advisor=adv, advisor_enabled=False, tick_ms=eff_tick)
+            pol.advisor_backend = "disabled_mock"
+            return pol
+
+        prov = (advisor_provider or os.environ.get("ADVISOR_PROVIDER", "auto")).strip().lower()
+        backend = "mock"
+        if prov == "jev" or (prov == "auto" and os.environ.get("TYPESAFE_API_KEY")):
+            adv = TypeSafeJevClient(model_id=os.environ.get("TYPESAFE_JEV_MODEL", "jev-1.14.0"))
+            backend = "jev"
+        elif prov in ("claude", "anthropic") or (prov == "auto" and os.environ.get("ANTHROPIC_API_KEY")):
+            adv = Claude5Client(
+                model_id=os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+                base_url=os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+                foundry_mode=_env_bool("ANTHROPIC_FOUNDRY_MODE", False),
+            )
+            backend = "claude"
+        elif prov == "foundry" or (
+            prov == "auto" and (os.environ.get("AZURE_FOUNDRY_ENDPOINT") or os.environ.get("FOUNDRY_ENDPOINT"))
+        ):
+            adv = FoundryDecisionClient(
+                endpoint=os.environ.get("AZURE_FOUNDRY_ENDPOINT") or os.environ.get("FOUNDRY_ENDPOINT")
+            )
+            backend = "foundry"
+        elif prov == "durable" or (prov == "auto" and _env_bool("DURABLE_API_ENABLED", False)):
+            adv = DurableProxyClient()
+            backend = "durable"
+        else:
+            adv = DeterministicLocalDouble(
+                fault_mode="nominal", model_id="jev-1.14.0-mock", bias_mode="state_aware"
+            )
+            backend = "mock"
+        pol = HybridAdvisorPolicy(advisor=adv, advisor_enabled=True, tick_ms=eff_tick)
+        pol.advisor_backend = backend
+        return pol
     if p == "v5":
-        return _RunnerHybridPolicy(variant_id="V5_FACTORY_SWARM")
+        return _RunnerHybridPolicy(variant_id="V5_FACTORY_SWARM", tick_ms=eff_tick)
     raise ValueError(f"Unsupported policy: {policy_name!r}")
 
 
@@ -628,9 +692,16 @@ async def run_live(
     async_fable: Optional[bool] = None,
     fable_advisor: Optional[Any] = None,
     fable_step_fn: Optional[Callable[..., Any]] = None,
+    advisor_provider: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run live async control loop (or --sniff-only) with SchemaSniffer, WAL reconcile, and graceful shutdown."""
-    cfg = resolve_runtime_defaults(policy=policy, swarm_mode=swarm_mode, auth_token=auth_token)
+    eff_auth = _resolve_auth_token(auth_token)
+    cfg = resolve_runtime_defaults(
+        policy=policy,
+        swarm_mode=swarm_mode,
+        auth_token=eff_auth,
+        advisor_provider=advisor_provider,
+    )
     eff_async_fable = bool(cfg["async_fable"]) if async_fable is None else bool(async_fable)
     cfg["async_fable"] = eff_async_fable
     eff_match_id = match_id or f"live-{scenario}-s{seed}"
@@ -653,13 +724,15 @@ async def run_live(
         transport = transport_instance
     elif transport_type == "local":
         world = _create_local_world(scenario, seed, eff_match_id)
+        if tick_ms is not None and hasattr(world, "clock"):
+            world.clock.tick_ms = max(1, int(tick_ms))
         transport = LocalSimTransport(world, supports_action_lookup=False)
     elif transport_type == "http":
         if not url:
             raise ValueError("--url is required for --transport http")
         transport = AsyncSDKHttpTransport(
             base_url=url,
-            auth_token=cfg["auth_token"],
+            auth_token=eff_auth,
             schema_mapper=mapper,
         )
     elif transport_type == "ws":
@@ -667,7 +740,7 @@ async def run_live(
             raise ValueError("--url is required for --transport ws")
         transport = AsyncWebSocketTransport(
             url=url,
-            auth_token=cfg["auth_token"],
+            auth_token=eff_auth,
             schema_mapper=mapper,
         )
     elif transport_type == "callback":
@@ -704,6 +777,7 @@ async def run_live(
     eff_fable_advisor: Any = fable_advisor
     fable_submitted = 0
     fable_active_task: Optional[asyncio.Task[None]] = None
+    policy_obj: Any = None
 
     try:
         step_fn = None
@@ -719,7 +793,8 @@ async def run_live(
 
         # Startup single-sample sniff (does not burn match ticks) + capability probe
         schema_report = await sniffer.sniff_async(transport, unit_id=eff_unit_id, n_samples=1)
-        eff_tick_ms = int(tick_ms or schema_report.get("empirical_tick_ms") or 1000)
+        eff_tick_ms = max(1, int(tick_ms or schema_report.get("empirical_tick_ms") or 1000))
+        cfg["tick_ms"] = eff_tick_ms
         caps = schema_report["capabilities"]
         if sniffer.samples:
             eff_match_id = str(sniffer.samples[0].get("match_id") or eff_match_id)
@@ -751,7 +826,13 @@ async def run_live(
         # Mandatory WAL startup reconciliation before entering tick loop
         startup_reconcile = await coordinator.reconcile_unresolved(eff_match_id, include_pre_dispatch=True)
 
-        policy_obj = build_runner_policy(cfg["policy"], advisor_enabled=cfg["advisor_enabled"])
+        policy_obj = build_runner_policy(
+            cfg["policy"],
+            advisor_enabled=cfg["advisor_enabled"],
+            tick_ms=eff_tick_ms,
+            advisor_provider=cfg["advisor_provider"],
+        )
+        cfg["advisor_backend"] = getattr(policy_obj, "advisor_backend", None)
         policy_obj.reset({"scenario_id": scenario}, seed=seed, cache_mode="cold")
 
         if eff_async_fable:
@@ -774,14 +855,19 @@ async def run_live(
             )
 
         ticks_executed = 0
+        polls_executed = 0
+        max_polls = max(max_ticks * 8, max_ticks + 32)
+        last_idle_sig: Optional[Tuple[int, int]] = None
         actions_approved = 0
         actions_rejected = 0
         reconciled_total: List[Tuple[str, str]] = list(startup_reconcile)
         last_obs: Optional[ObservationEnvelope] = None
+        idle_sleep_s = min(0.05, max(0.005, float(eff_tick_ms) / 4000.0))
 
-        while ticks_executed < max_ticks and not stop_event.is_set():
+        while ticks_executed < max_ticks and polls_executed < max_polls and not stop_event.is_set():
             if world is not None and world.state.get("done", False):
                 break
+            polls_executed += 1
             raw_obs = transport.observe(eff_unit_id)
             if inspect.isawaitable(raw_obs):
                 raw_obs = await raw_obs
@@ -795,6 +881,15 @@ async def run_live(
             last_obs = obs
             if obs.raw_state.get("done", False):
                 break
+
+            cur_sig = (int(obs.world_tick), int(obs.state_rev))
+            if world is None and last_idle_sig is not None and cur_sig == last_idle_sig:
+                rec_outcomes = await coordinator.reconcile_unresolved(
+                    eff_match_id, live_obs=obs, include_pre_dispatch=False
+                )
+                reconciled_total.extend(rec_outcomes)
+                await asyncio.sleep(idle_sleep_s)
+                continue
 
             if fable_worker is not None and (fable_active_task is None or fable_active_task.done()):
                 from .advisor import envelope_to_advisor_observation
@@ -817,16 +912,22 @@ async def run_live(
                 precomputed_props=pre_props,
             )
             cycle_res = await coordinator.execute_cycle(eff_match_id, spec_fns)
-            actions_approved += len(cycle_res.get("approved", ()))
-            actions_rejected += len(cycle_res.get("rejected", ()))
+            approved_n = len(cycle_res.get("approved", ()))
+            rejected_n = len(cycle_res.get("rejected", ()))
+            actions_approved += approved_n
+            actions_rejected += rejected_n
             for rcpt in cycle_res.get("receipts", ()):
                 if hasattr(policy_obj, "on_receipt"):
                     policy_obj.on_receipt(rcpt)
 
-            if world is not None and is_ind and hasattr(world, "step_tick") and not world.state.get("done", False):
-                world.step_tick()
-            elif world is not None and hasattr(world, "step_tick") and not cycle_res.get("approved") and not world.state.get("done", False):
-                world.step_tick()
+            if world is not None and not world.state.get("done", False):
+                if is_ind and hasattr(world, "step_tick"):
+                    world.step_tick()
+                elif hasattr(world, "step_tick") and not approved_n:
+                    world.step_tick()
+                elif not hasattr(world, "step_tick") and hasattr(world, "advance_world"):
+                    if int(world.clock.world_tick) == int(obs.world_tick):
+                        world.advance_world(eff_tick_ms)
 
             # Reconcile pending IN_FLIGHT_ACKED against post-action observation when confirm_mode == "next_obs"
             post_obs = await env_wrapper.snapshot()
@@ -843,7 +944,19 @@ async def run_live(
                 post_adv_obs = envelope_to_advisor_observation(post_obs, fixture_id=eff_match_id)
                 fable_worker.poll_ready(post_adv_obs, step_fn=fable_step_fn)
 
-            ticks_executed += 1
+            progressed = (
+                world is not None
+                or int(post_obs.world_tick) > int(obs.world_tick)
+                or int(post_obs.state_rev) > int(obs.state_rev)
+                or approved_n > 0
+                or rejected_n > 0
+            )
+            if progressed:
+                ticks_executed += 1
+                last_idle_sig = None
+            else:
+                last_idle_sig = (int(post_obs.world_tick), int(post_obs.state_rev))
+                await asyncio.sleep(idle_sleep_s)
 
         if fable_worker is not None and last_obs is not None:
             from .advisor import envelope_to_advisor_observation
@@ -870,7 +983,10 @@ async def run_live(
             "seed": seed,
             "config": cfg,
             "confirm_mode": confirm_mode,
+            "effective_tick_ms": eff_tick_ms,
             "ticks_executed": ticks_executed,
+            "polls_executed": polls_executed,
+            "world_tick_end": last_obs.world_tick if last_obs else 0,
             "actions_approved": actions_approved,
             "actions_rejected": actions_rejected,
             "startup_reconcile": startup_reconcile,
@@ -892,6 +1008,8 @@ async def run_live(
             await fable_worker.wait_pending()
         if owns_fable_advisor and eff_fable_advisor is not None and hasattr(eff_fable_advisor, "aclose"):
             await eff_fable_advisor.aclose()
+        if policy_obj is not None and hasattr(policy_obj, "advisor") and hasattr(policy_obj.advisor, "aclose"):
+            await policy_obj.advisor.aclose()
         if fable_archive is not None:
             fable_archive.close()
         for sig in installed_sigs:
@@ -924,6 +1042,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-ticks", type=int, default=100)
     parser.add_argument("--confirm-mode", default="next_obs", choices=["next_obs", "receipt"])
     parser.add_argument("--auth-token", default=None)
+    parser.add_argument("--advisor-provider", default=None, choices=["auto", "jev", "claude", "foundry", "durable", "mock"])
     parser.add_argument("--match-id", default=None)
     parser.add_argument("--unit-id", default=None)
     return parser
@@ -948,6 +1067,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_ticks=args.max_ticks,
             confirm_mode=args.confirm_mode,
             auth_token=args.auth_token,
+            advisor_provider=args.advisor_provider,
             match_id=args.match_id,
             unit_id=args.unit_id,
         )

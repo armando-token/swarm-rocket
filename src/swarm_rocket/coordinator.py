@@ -8,6 +8,7 @@ import inspect
 import json
 from typing import Any, Callable, Coroutine, Dict, List, Literal, Mapping, Optional, Protocol, Set, Tuple
 
+from .adapter import classify_lookup_result
 from .contracts import (
     AckStatus,
     ActionCommand,
@@ -298,26 +299,29 @@ class SingleWriterCoordinator:
             # Level 2b: Server GET /actions/{id} lookup
             if getattr(self.env, "supports_action_lookup", False):
                 found = await self.env.lookup_action(aid)
-                if found:
-                    new_rev = found.get("server_revision", found.get("new_revision", live_rev))
+                l_state, l_rev = classify_lookup_result(found, confirm_mode=self.confirm_mode)
+                if l_state == "APPLIED":
+                    new_rev = l_rev if l_rev is not None else live_rev
                     self.ledger.update_status(
                         aid,
                         AckStatus.COMMITTED.value,
                         new_rev,
-                        {"via": "SERVER_LOOKUP", **found},
+                        {"via": "SERVER_LOOKUP", **(found or {})},
                     )
                     self._clear_adapter_in_flight(aid)
                     outcomes.append((aid, AckStatus.RECONCILED_APPLIED.value))
-                else:
+                    continue
+                if l_state == "NOT_APPLIED":
+                    new_rev = l_rev if l_rev is not None else live_rev
                     self.ledger.update_status(
                         aid,
                         AckStatus.RECONCILED_NOT_APPLIED.value,
-                        live_rev,
-                        {"via": "SERVER_LOOKUP_ABSENT"},
+                        new_rev,
+                        {"via": "SERVER_LOOKUP_REJECTED", **(found or {})},
                     )
                     self._clear_adapter_in_flight(aid)
                     outcomes.append((aid, AckStatus.RECONCILED_NOT_APPLIED.value))
-                continue
+                    continue
 
             # Level 0/1 State-Diff fallback (Fix B5: energy_kj, Fix B7 + M3: solar & multi-action tolerance)
             pre_e_kj = _extract_energy_kj(pre)
