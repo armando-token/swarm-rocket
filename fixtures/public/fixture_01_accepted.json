@@ -1,0 +1,110 @@
+{
+  "fixture_id": "fixture_01_accepted_verifiable_change",
+  "schema_rev": "swarm-rocket/1.0",
+  "input": {
+    "observation_before": {
+      "match_id": "match-A-42",
+      "episode_id": "match-A-42-s42",
+      "scenario_id": "ScenarioA",
+      "seed": 42,
+      "state_rev": 2,
+      "world_tick": 1,
+      "world_ts_ms": 1000,
+      "observed_at_world_ms": 1000,
+      "obs_age_ms": 0,
+      "unit_id": "commander-1",
+      "phase": "PRE_LAUNCH",
+      "milestones": [],
+      "resources": {
+        "fuel_kg": 100.0,
+        "energy_kwh": 0.0
+      },
+      "state": {
+        "phase": "PRE_LAUNCH",
+        "milestones": [],
+        "furthest_idx": 0,
+        "fuel": 100.0,
+        "hull": 100,
+        "vehicle_ready": true,
+        "outpost_energy": 0,
+        "done": false,
+        "success": false,
+        "max_ticks": 12
+      },
+      "assets": {
+        "swarm-hq": {
+          "asset_id": "swarm-hq",
+          "kind": "program_controller",
+          "availability": "IDLE",
+          "cooldown_until_tick": 0,
+          "fault_code": null
+        }
+      },
+      "last_applied_action_ids": [],
+      "telemetry": null
+    },
+    "proposal": {
+      "proposal_id": "prop-A-42-r2-launch",
+      "origin": "commander-1",
+      "asset_id": "swarm-hq",
+      "action_type": "launch",
+      "params": {},
+      "resource_req": {"fuel_kg": 45.0},
+      "precondition": {"phase": "PRE_LAUNCH"},
+      "expected_rev": 2,
+      "expires_at_tick": 3,
+      "ttl_ms": 2000,
+      "priority": 90
+    },
+    "command_submitted": {
+      "match_id": "match-A-42",
+      "action_id": "act-ecd87fa5d5f08d18",
+      "proposal_id": "prop-A-42-r2-launch",
+      "origin": "commander-1",
+      "asset_id": "swarm-hq",
+      "action_type": "launch",
+      "expected_rev": 2,
+      "created_at_world_ms": 1000,
+      "expires_at_tick": 3,
+      "expires_at_ms": 3000
+    }
+  },
+  "output": {
+    "submit_receipt": {
+      "match_id": "match-A-42",
+      "action_id": "act-ecd87fa5d5f08d18",
+      "state": "ACCEPTED",
+      "server_revision": 3,
+      "server_world_tick": 2,
+      "reason_code": null,
+      "applied_delta": {
+        "phase": "LEO",
+        "fuel_kg_delta": -45.0,
+        "milestone": "LAUNCH"
+      }
+    },
+    "observation_after": {
+      "match_id": "match-A-42",
+      "state_rev": 3,
+      "world_tick": 2,
+      "world_ts_ms": 2000,
+      "observed_at_world_ms": 2000,
+      "obs_age_ms": 0,
+      "unit_id": "commander-1",
+      "phase": "LEO",
+      "milestones": ["LAUNCH"],
+      "resources": {
+        "fuel_kg": 55.0,
+        "energy_kj": 0.0
+      },
+      "last_applied_action_ids": ["act-ecd87fa5d5f08d18"]
+    },
+    "reconcile_outcomes": [
+      {
+        "action_id": "act-ecd87fa5d5f08d18",
+        "state": "RECONCILED_APPLIED",
+        "reason_code": "receipt_accepted"
+      }
+    ]
+  }
+}

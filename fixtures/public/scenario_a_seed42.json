@@ -1,0 +1,66 @@
+{
+  "fixture_id": "scenario_a_seed42",
+  "scenario": "ScenarioA",
+  "seed": 42,
+  "match_id": "match-A-42",
+  "tick_ms": 1000,
+  "max_ticks": 12,
+  "seed_params": {
+    "launch_fuel_cost_kg": 45.0,
+    "escape_fuel_cost_kg": 26.0,
+    "return_fuel_cost_kg": 10.0
+  },
+  "expected_steps": [
+    {
+      "step": 0,
+      "action_type": "build_vehicle",
+      "base_rev": 1,
+      "new_rev": 2,
+      "phase": "PRE_LAUNCH",
+      "milestones": []
+    },
+    {
+      "step": 1,
+      "action_type": "launch",
+      "base_rev": 2,
+      "new_rev": 3,
+      "phase": "LEO",
+      "milestones": ["LAUNCH"]
+    },
+    {
+      "step": 2,
+      "action_type": "burn_escape",
+      "base_rev": 3,
+      "new_rev": 4,
+      "phase": "DEEP_SPACE",
+      "milestones": ["LAUNCH", "ORBITAL_ESCAPE"]
+    },
+    {
+      "step": 3,
+      "action_type": "reenter_and_land",
+      "base_rev": 4,
+      "new_rev": 5,
+      "phase": "RETURNED",
+      "milestones": ["LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN"]
+    },
+    {
+      "step": 4,
+      "action_type": "establish_outpost",
+      "base_rev": 5,
+      "new_rev": 6,
+      "phase": "INDUSTRIAL",
+      "milestones": ["LAUNCH", "ORBITAL_ESCAPE", "SAFE_RETURN", "INDUSTRY_ONLINE"]
+    }
+  ],
+  "expected_summary": {
+    "final_milestone": 4,
+    "state_rev": 6,
+    "world_tick": 5,
+    "success": true,
+    "verifier_violations": 0,
+    "resources": {
+      "fuel_kg": 19.0,
+      "energy_kj": 36000.0
+    }
+  }
+}

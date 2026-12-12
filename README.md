@@ -67,7 +67,13 @@ To restore an immutable release/baseline tag into an isolated worktree and verif
 
 ```bash
 bash /home/user/swarm-rocket/scripts/rollback.sh \
-  --to-tag v0.1-baseline-fsm --worktree-dir ../wt-recovery
+  --to-tag freeze-eval-v1 --worktree-dir ../wt-recovery
+```
+
+To execute the real `kill -9` (`V2 -> V1`) SQLite WAL recovery drill (`<10s`):
+
+```bash
+bash /home/user/swarm-rocket/scripts/rollback.sh --kill9-drill
 ```
 
 ---
