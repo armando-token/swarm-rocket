@@ -165,6 +165,7 @@ DEFAULT_MARKET_POLL_INTERVAL_S: float = 15.0
 DEFAULT_RFP_REEVAL_INTERVAL_S: float = 60.0
 DEFAULT_ACK_TIMEOUT_TICKS: int = 8
 
+PRELAUNCH_STATES: frozenset[str] = frozenset({"PLANNED", "PAD_BUILD", "FUELED", "VM_UPLOADED", "AWAITING_WEATHER"})
 PAYLOAD_PREP_STEPS: frozenset[str] = frozenset({"register_payload_bp", "build_payload_kit"})
 BOOSTER_VM_STEPS: frozenset[str] = frozenset({"upload_booster_vm", "bind_booster_vm"})
 PRELAUNCH_META_STEPS: frozenset[str] = PAYLOAD_PREP_STEPS | BOOSTER_VM_STEPS
@@ -247,6 +248,13 @@ def _extract_home_weather(state: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
             return {"clearance": sp_w.strip().lower()}
 
     return {"clearance": "unknown"}
+
+
+def _has_token(text: str, token: str) -> bool:
+    """Exact id/label match inside free text ('power-sat-1' must not match 'power-sat-10')."""
+    if not token:
+        return False
+    return re.search(r"(?<![\w-])" + re.escape(token.lower()) + r"(?![\w-])", text.lower()) is not None
 
 
 def _source_digest(source: str) -> str:
@@ -889,22 +897,22 @@ class MissionStateMachine:
         msg = str(data.get("message", ""))
         text_blob = f"{summary} {msg}".lower()
 
-        if rec.assembly_id.lower() in text_blob:
+        if _has_token(text_blob, rec.assembly_id):
             return True
 
         deployed_asm = str(rec.metadata.get("deployed_assembly_id") or "")
-        if deployed_asm and deployed_asm.lower() in text_blob:
+        if deployed_asm and _has_token(text_blob, deployed_asm):
             return True
 
         if rec.transit_id and (
             str(data.get("created_id") or "") == rec.transit_id
             or str(data.get("transit_id") or "") == rec.transit_id
-            or rec.transit_id.lower() in text_blob
+            or _has_token(text_blob, rec.transit_id)
         ):
             return True
 
         if rec.kit_id and (
-            str(data.get("kit_id") or "") == rec.kit_id or rec.kit_id.lower() in text_blob
+            str(data.get("kit_id") or "") == rec.kit_id or _has_token(text_blob, rec.kit_id)
         ):
             return True
 
@@ -1888,6 +1896,14 @@ class DaemonConfig:
     # Optional override of the Flight-1 destination shell (e.g. "sso_polar", "leo_return").
     payload_destination: str = ""
     payload_max_t: float = MAX_REUSABLE_PAYLOAD_T
+    # Growth loop: after Flight 1, keep building launchers (recovered-booster discount) and flying
+    # beamed-energy satellites while it pays back before match end.
+    growth_enabled: bool = True
+    growth_payload_max_t: float = 12.0  # HITL-verified: 11.6 t orbit + booster recovery
+    growth_min_cash_usd: float = 750_000.0
+    growth_match_end_tick: int = 10_080
+    growth_min_ticks_left: int = 600
+    growth_max_flights: int = 40
 
 
 class SpaceRaceDaemon:
@@ -2565,6 +2581,13 @@ class SpaceRaceDaemon:
 
         transitions = self.state_machine.apply_verified_packet(packet, stream_epoch=epoch)
         self.metrics["transitions_applied"] += len(transitions)
+        if kind == "action_receipt" and isinstance(data, Mapping):
+            try:
+                pkt_tick = packet.tick if isinstance(packet, StreamPacket) else int(packet.get("tick", 0) or 0)
+                self._growth_on_receipt(data, int(pkt_tick))
+            except Exception as exc:
+                self.metrics["errors_count"] += 1
+                self.metrics["last_error"] = sanitize_telemetry(f"growth_receipt:{exc}")
 
         # Populate reusable uploaded program cache when receipt includes created_id + name/program
         if kind == "action_receipt" and isinstance(data, Mapping) and data.get("ok") and data.get("created_id"):
@@ -3151,6 +3174,154 @@ class SpaceRaceDaemon:
 
         return sorted(missions, key=_rank)
 
+    # ------------------------------------------------------------------
+    # Growth loop (deterministic, persisted in SQLite)
+    # ------------------------------------------------------------------
+    def _growth_get(self) -> Dict[str, Any]:
+        sm = self.state_machine
+        with sm._lock:
+            sm._conn.execute(
+                "CREATE TABLE IF NOT EXISTS growth_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            row = sm._conn.execute("SELECT value FROM growth_state WHERE key = 'growth'").fetchone()
+        if not row:
+            return {}
+        try:
+            return dict(json.loads(row[0]))
+        except Exception:
+            return {}
+
+    def _growth_put(self, state: Mapping[str, Any]) -> None:
+        sm = self.state_machine
+        with sm._tx():
+            sm._conn.execute(
+                "CREATE TABLE IF NOT EXISTS growth_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            sm._conn.execute(
+                "INSERT INTO growth_state(key, value) VALUES('growth', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(dict(state), sort_keys=True),),
+            )
+
+    def _mission_is_prelaunch(self, m: MissionRecord) -> bool:
+        if m.state in PRELAUNCH_STATES:
+            return True
+        return m.state == "QUEUED_COMMS" and str(m.metadata.get("pre_comms_state") or "") in PRELAUNCH_STATES
+
+    def _growth_should_build(self, tick: int, state: Mapping[str, Any]) -> Tuple[bool, str]:
+        if not self.config.growth_enabled or self.config.dry_run or self.client is None:
+            return False, "disabled"
+        missions = self.state_machine.list_missions()
+        if not missions:
+            return False, "no_flight1_yet"
+        if any(self._mission_is_prelaunch(m) for m in missions):
+            return False, "pad_busy"
+        g = self._growth_get()
+        if g.get("pending_build"):
+            return False, "build_pending"
+        if int(g.get("flights_seeded", 0)) >= int(self.config.growth_max_flights):
+            return False, "max_flights"
+        if tick <= 0 or (int(self.config.growth_match_end_tick) - tick) < int(self.config.growth_min_ticks_left):
+            return False, "too_late"
+        if int(g.get("next_attempt_tick", 0)) > tick:
+            return False, "backoff"
+        cash = float(state.get("cash_usd", state.get("cash", 0.0)) or 0.0)
+        if cash < float(self.config.growth_min_cash_usd):
+            return False, "cash"
+        return True, "ok"
+
+    async def _growth_step(self, tick: int, state: Mapping[str, Any]) -> bool:
+        ok, reason = self._growth_should_build(tick, state)
+        self.metrics["growth_last_reason"] = reason
+        if not ok:
+            g = self._growth_get()
+            pend = g.get("pending_build")
+            if pend and tick - int(pend.get("sent_tick", tick)) > 3 * int(self.config.ack_timeout_ticks):
+                # Lost receipt: clear and retry later (idempotency key prevents double builds per tick).
+                g["pending_build"] = None
+                g["next_attempt_tick"] = tick + 2
+                self._growth_put(g)
+                self._log_json("growth_build_timeout", level="WARN", label=pend.get("label"))
+            return False
+        g = self._growth_get()
+        n = int(g.get("flights_seeded", 1)) + 1
+        label = f"lifter-{n}"
+        spaceport_id = self.home_spaceport_id
+        act = validate_action(
+            {
+                "kind": "build_assembly",
+                "blueprint_id": "bp_starter_lifter_mk1",
+                "node_id": spaceport_id,
+                "label": label,
+            }
+        )
+        idem = make_idempotency_key(f"growth-{n}", "build_launcher", tick, actions=[act])
+        g["pending_build"] = {"n": n, "label": label, "sent_tick": tick, "spaceport_id": spaceport_id}
+        self._growth_put(g)
+        await self._dispatch_batch([act], mission_id=f"growth-{n}", step_name="build_launcher", tick=tick, idempotency_key=idem)
+        self._log_json("growth_build_launcher", n=n, label=label, tick=tick)
+        return True
+
+    def _growth_on_receipt(self, data: Mapping[str, Any], tick: int) -> None:
+        g = self._growth_get()
+        pend = g.get("pending_build")
+        if not pend:
+            return
+        label = str(pend.get("label") or "")
+        summary = str(data.get("summary") or "")
+        created = str(data.get("created_id") or "")
+        if not _has_token(summary, label):
+            return
+        if not data.get("ok"):
+            fails = int(g.get("build_failures", 0)) + 1
+            g["build_failures"] = fails
+            g["pending_build"] = None
+            g["next_attempt_tick"] = tick + min(32, 2 ** min(fails, 5))
+            g["last_build_error"] = summary[:200]
+            self._growth_put(g)
+            self._log_json("growth_build_failed", level="WARN", label=label, detail=summary[:200])
+            return
+        if not created:
+            return
+        n = int(pend["n"])
+        spaceport_id = str(pend.get("spaceport_id") or self.home_spaceport_id)
+        shell_id, target_inc, ranking = self._plan_flight1_destination(spaceport_id)
+        plan = build_power_sat_plan(
+            destination_node=shell_id,
+            target_inc_deg=target_inc,
+            catalog=self.catalog or None,
+            max_payload_t=float(self.config.growth_payload_max_t),
+            label=f"power-sat-{n}",
+            blueprint_name="sr_power_sat_v2" if self.config.growth_payload_max_t >= 11.6 else "sr_power_sat_v1",
+        )
+        meta: Dict[str, Any] = {"payload_plan": plan.to_metadata(), "payload_mass_t": plan.mass_t, "flight_n": n}
+        if ranking:
+            meta["destination_ranking"] = ranking[:4]
+        for other in self.state_machine.list_missions():
+            op = other.metadata.get("payload_plan") or {}
+            if op.get("blueprint_name") == plan.blueprint_name and other.metadata.get("payload_bp_registered"):
+                meta["payload_bp_registered"] = True
+                if other.metadata.get("payload_blueprint_id"):
+                    meta["payload_blueprint_id"] = other.metadata["payload_blueprint_id"]
+                break
+        self.state_machine.create_mission(
+            f"m-{shell_id}-f{n}",
+            assembly_id=created,
+            destination_node=shell_id,
+            spaceport_id=spaceport_id,
+            target_inc_deg=target_inc,
+            kit_id=plan.label,
+            metadata=meta,
+        )
+        g["pending_build"] = None
+        g["flights_seeded"] = n
+        g["build_failures"] = 0
+        self._growth_put(g)
+        self._log_json(
+            "growth_mission_seeded", n=n, assembly_id=created, destination_node=shell_id,
+            payload_t=plan.mass_t, transmitters=plan.notes.get("transmitters"),
+        )
+
     async def tick_once(self) -> Dict[str, Any]:
         """Run one deterministic control loop tick (0 ms LLM blocking, coalesced single batch)."""
         t0 = time.perf_counter()
@@ -3395,6 +3566,14 @@ class SpaceRaceDaemon:
 
             if directives_applied > 0:
                 self.metrics["directives_applied"] += directives_applied
+
+            # 6. Growth loop: queue the next launcher once the pad is free
+            try:
+                if await self._growth_step(tick, latest_state):
+                    dispatched_count += 1
+            except Exception as exc:
+                self.metrics["errors_count"] += 1
+                self.metrics["last_error"] = sanitize_telemetry(f"growth:{exc}")
 
             self.strategist.maybe_trigger(self.store, event_kind="periodic")
         except Exception as exc:

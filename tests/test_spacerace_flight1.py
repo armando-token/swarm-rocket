@@ -462,3 +462,85 @@ def test_payload_build_failures_fall_back_to_bare_flight(tmp_path: Any) -> None:
          "data": {"ok": False, "summary": "blueprint sr_power_sat_v1 already exists"}}
     )
     assert sm2.get_mission(mid2).metadata["payload_bp_registered"] is True  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# growth loop: Flight N after Flight 1 is deployed
+# ---------------------------------------------------------------------------
+
+
+def test_growth_loop_builds_launcher_and_seeds_two_transmitter_flight(tmp_path: Any) -> None:
+    from swarm_rocket.spacerace.daemon import DaemonConfig, SpaceRaceDaemon, _has_token
+    from swarm_rocket.spacerace.protocol import SpaceRaceClient
+
+    assert _has_token("packed payload kit 'power-sat-1' (kit-1)", "power-sat-1")
+    assert not _has_token("packed payload kit 'power-sat-10' (kit-1)", "power-sat-1")
+
+    submitted: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/company/actions":
+            body = json.loads(request.content.decode("utf-8"))
+            submitted.append(body)
+            return httpx.Response(200, json={"ok": True, "queued": len(body["actions"])})
+        return httpx.Response(404, json={})
+
+    async def _run() -> None:
+        http_client = httpx.AsyncClient(base_url="https://sim.local", transport=httpx.MockTransport(handler))
+        client = SpaceRaceClient(base_url="https://sim.local", token="sr-test-token-123", http_client=http_client)
+        cfg = DaemonConfig(
+            api_url="https://sim.local", db_path=str(tmp_path / "g.sqlite"), enable_http=False, emit_logs=False,
+            verify_rk4_seeds=(0,),
+        )
+        daemon = SpaceRaceDaemon(cfg, client=client)
+        daemon.home_spaceport_id = "earth_invercargill"
+        daemon.spaceports["earth_invercargill"] = INVERCARGILL
+        sm = daemon.state_machine
+        sm.create_mission(
+            "m-leo_return-starter", assembly_id="asm_starter_lifter_1", destination_node="leo_return",
+            spaceport_id="earth_invercargill", target_inc_deg=51.64, kit_id="power-sat-1",
+            metadata={"payload_plan": {"blueprint_name": "sr_power_sat_v1"}, "payload_bp_registered": True},
+        )
+        with sm._tx():
+            sm._conn.execute("UPDATE mission_workflows SET state='DEPLOYED'")
+
+        # pad busy check: a prelaunch mission blocks growth; deployed one does not
+        state = {"tick": 3200, "cash_usd": 3_800_000.0}
+        ok, reason = daemon._growth_should_build(3200, state)
+        assert ok, reason
+        assert daemon._growth_should_build(3200, {"tick": 3200, "cash_usd": 100_000.0}) == (False, "cash")
+        assert daemon._growth_should_build(9700, state) == (False, "too_late")
+
+        assert await daemon._growth_step(3200, state) is True
+        build = submitted[-1]["actions"][0]
+        assert build == {"kind": "build_assembly", "blueprint_id": "bp_starter_lifter_mk1",
+                         "node_id": "earth_invercargill", "label": "lifter-2"}
+        # pending build -> no duplicate
+        assert await daemon._growth_step(3201, state) is False
+
+        daemon.on_stream_packet({"seq": 900, "tick": 3201, "kind": "action_receipt", "data": {
+            "ok": True, "summary": "built assembly 'lifter-2' (asm-500) at earth_invercargill for $90000",
+            "created_id": "asm-500"}})
+        f2 = [m for m in sm.list_missions() if m.assembly_id == "asm-500"]
+        assert len(f2) == 1
+        m2 = f2[0]
+        assert m2.kit_id == "power-sat-2" and m2.state == "PLANNED"
+        assert m2.metadata["payload_mass_t"] == pytest.approx(11.6)
+        assert m2.metadata["payload_plan"]["modules"].count("solar_power_transmitter") == 2
+        assert m2.metadata["payload_plan"]["blueprint_name"] == "sr_power_sat_v2"
+        assert not m2.metadata.get("payload_bp_registered")  # v2 differs from v1 -> register once
+        # pad now busy with the new prelaunch mission
+        assert daemon._growth_should_build(3202, state) == (False, "pad_busy")
+        g = daemon._growth_get()
+        assert g["flights_seeded"] == 2 and g["pending_build"] is None
+
+        # a failed build backs off instead of spamming
+        with sm._tx():
+            sm._conn.execute("UPDATE mission_workflows SET state='DEPLOYED'")
+        assert await daemon._growth_step(3210, state) is True
+        daemon.on_stream_packet({"seq": 901, "tick": 3211, "kind": "action_receipt", "data": {
+            "ok": False, "summary": "insufficient cash to build 'lifter-3'"}})
+        assert daemon._growth_should_build(3212, state) == (False, "backoff")
+        await daemon.aclose()
+
+    asyncio.run(_run())
